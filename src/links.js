@@ -53,7 +53,19 @@ function parseUrlLink(link) {
   const security = (q.get("security") || (proto === "trojan" ? "tls" : "none")).toLowerCase();
   ob.tls = tlsBlock(sni, net, q.get("alpn"), q.get("fp"), security === "tls");
   ob.transport = transportBlock(net, host, q.get("path"), q.get("serviceName"), q.get("mode"));
+  // Panelin okul pini (pcs) yalnizca Xray'e giden XHTTP hattinda tutulur; sing-box bu alani tanimaz.
+  const pins = parsePins(q.get("pcs"));
+  if (net === "xhttp" && ob.tls && pins.length) ob.tls.pins = pins;
   return { name, ob, meta: { proto, net, server, cred } };
+}
+
+function parsePins(raw) {
+  const out = [];
+  for (const s of String(raw || "").split(/[\s,;]+/)) {
+    const pin = s.trim().toLowerCase().replace(/:/g, "");
+    if (/^[0-9a-f]{64}$/.test(pin) && !out.includes(pin)) out.push(pin);
+  }
+  return out;
 }
 
 // sing-box'in VMess AES-128-GCM uygulamasi Xray 26 sunucusuyla uyumsuz ("unknown security type"),
@@ -123,6 +135,21 @@ function normalizeSubscription(input, defaultServer) {
   const token = t.replace(/^\/?sub\//, "").trim();
   if (!/^[A-Za-z0-9_-]{8,64}$/.test(token)) throw new Error("Geçersiz abonelik kodu");
   return `https://${defaultServer}/sub/${token}`;
+}
+
+function migrateSubscriptionUrl(url, defaultServer, legacyServers = []) {
+  if (!url || !defaultServer) return url;
+  try {
+    const u = new URL(url);
+    const legacy = legacyServers.map((s) => String(s || "").toLowerCase());
+    if (legacy.includes(u.hostname.toLowerCase())) {
+      u.hostname = defaultServer;
+      return u.href;
+    }
+    return url;
+  } catch {
+    return url;
+  }
 }
 
 function parseSubscription(text) {
@@ -216,6 +243,8 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
       default_domain_resolver: "local",
     },
   };
+  // QUIC (udp/443) XHTTP'nin kucuk POST'larina bolunurse tarayici takilir; reddedilince aninda TCP'ye duser.
+  if (viaXray) cfg.route.rules.push({ network: "udp", port: 443, action: "reject" });
   if (tun) {
     cfg.inbounds.unshift({
       type: "tun", tag: "tun-in", interface_name: "aether-tun",
@@ -237,8 +266,20 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
   return cfg;
 }
 
+// Xray 26'da allowInsecure yok: ya tam dogrulama ya pin. Sira: SSL denetimi varsa agin CA'lari,
+// zincir gelmediyse sunucu sertifikasi, o da yoksa abonelikteki okul pini. Yoklama basarisizsa
+// yalnizca abonelik pini (panel gercek Cloudflare zincirini de ekler); o da yoksa tam dogrulama.
+function xrayPins(outbound, network) {
+  const linkPins = (outbound.tls && outbound.tls.pins) || [];
+  if (!network) return linkPins;
+  if (!network.mitm) return [];
+  if (network.pins && network.pins.length) return network.pins;
+  if (network.leaf) return [network.leaf];
+  return linkPins;
+}
+
 // Xray: 127.0.0.1:socksPort SOCKS -> VLESS XHTTP. SSL denetimi (MITM) olan agda allowInsecure
-// Xray 26'da kaldirildigi icin agin sertifika zinciri pinlenir (pins: CA SHA-256 listesi).
+// Xray 26'da kaldirildigi icin sertifika pinlenir (pins: xrayPins'in SHA-256 listesi).
 function buildXrayConfig(outbound, { pins, uplink, socksPort }) {
   const t = outbound.transport || {};
   const tls = outbound.tls;
@@ -282,6 +323,7 @@ module.exports = {
   buildCoreConfig,
   buildXrayConfig,
   makeProfile,
+  migrateSubscriptionUrl,
   needsXray,
   normalizeSubscription,
   parseIp,
@@ -289,4 +331,5 @@ module.exports = {
   parseSubscription,
   pickProfile,
   proxyOutboundFromConfig,
+  xrayPins,
 };

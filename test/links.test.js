@@ -65,6 +65,24 @@ test("abonelik kodu normallestirme", () => {
   assert.strictEqual(L.normalizeSubscription(`http://${D}/sub/abcdefgh?format=json#x`, "x"), `https://${D}/sub/abcdefgh`);
   assert.throws(() => L.normalizeSubscription("admin", D));
 });
+test("eski alan adi gecisi (vpn.geldesat.com -> 12bmuminleri.geldesat.com)", () => {
+  const next = "12bmuminleri.geldesat.com";
+  const legacy = ["vpn.geldesat.com"];
+  assert.strictEqual(
+    L.migrateSubscriptionUrl("https://vpn.geldesat.com/sub/1_Du84Bvh5-TaW_UmlCzeg", next, legacy),
+    "https://12bmuminleri.geldesat.com/sub/1_Du84Bvh5-TaW_UmlCzeg",
+  );
+  assert.strictEqual(
+    L.migrateSubscriptionUrl("https://VPN.GELDESAT.COM/sub/abcdefgh", next, legacy),
+    "https://12bmuminleri.geldesat.com/sub/abcdefgh",
+  );
+  assert.strictEqual(
+    L.migrateSubscriptionUrl("https://other.example.com/sub/abcdefgh", next, legacy),
+    "https://other.example.com/sub/abcdefgh",
+  );
+  assert.strictEqual(L.migrateSubscriptionUrl("", next, legacy), "");
+  assert.strictEqual(L.migrateSubscriptionUrl("not-a-url", next, legacy), "not-a-url");
+});
 test("ip ayristirma (cloudflare trace / duz metin / IPv6)", () => {
   assert.strictEqual(L.parseIp("fl=1\nh=x\nip=88.1.2.3\nts=1"), "88.1.2.3");
   assert.strictEqual(L.parseIp("188.119.8.194\n"), "188.119.8.194");
@@ -117,6 +135,35 @@ test("sing-box: xhttp hattinda socks -> Xray, TUN'da Xray sureci dogrudan", () =
   const iProc = cfg.route.rules.findIndex((r) => r.process_name);
   const iDns = cfg.route.rules.findIndex((r) => r.action === "hijack-dns");
   assert.ok(iProc > 0 && iProc < iDns, "Xray DNS'i hijack'ten once dogrudan cikmali");
+});
+test("xhttp: QUIC (udp/443) reddedilir, diger hatlarda dokunulmaz", () => {
+  const quic = (r) => r.network === "udp" && r.port === 443 && r.action === "reject";
+  const x = L.buildCoreConfig(xh.outbound, { tun: true, insecure: false, uplink: null, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray.exe" });
+  assert.ok(x.route.rules.some(quic));
+  const iProc = x.route.rules.findIndex((r) => r.process_name);
+  assert.ok(iProc < x.route.rules.findIndex(quic), "Xray sureci kuraldan once dogrudan cikmali");
+  const ws = L.buildCoreConfig(profiles[1].outbound, { tun: true, insecure: false, uplink: null, localPort: 17890 });
+  assert.ok(!ws.route.rules.some(quic));
+});
+const PIN_A = "a".repeat(64);
+const PIN_B = "B".repeat(64);
+const [xhPinned] = L.parseSubscription(
+  `vless://${UUID}@${D}:443?type=xhttp&path=%2Fp-xh&security=tls&sni=${D}&pcs=${PIN_A}%2C${PIN_B}%2Czz#XH`,
+);
+test("xhttp: linkteki pcs gecerli pinlere ayrilir, sing-box hatlarina eklenmez", () => {
+  assert.deepStrictEqual(xhPinned.outbound.tls.pins, [PIN_A, PIN_B.toLowerCase()]);
+  assert.ok(!("pins" in xh.outbound.tls), "gecersiz pcs (ab) yok sayilir");
+  const [grpc] = L.parseSubscription(`trojan://${UUID}@${D}:443?type=grpc&security=tls&pcs=${PIN_A}#G`);
+  assert.ok(!("pins" in grpc.outbound.tls));
+});
+test("xray pin secimi: ag CA'lari > yaprak > abonelik pini; normal agda tam dogrulama", () => {
+  const o = xhPinned.outbound;
+  assert.deepStrictEqual(L.xrayPins(o, { mitm: true, pins: ["ca"], leaf: "lf" }), ["ca"]);
+  assert.deepStrictEqual(L.xrayPins(o, { mitm: true, pins: [], leaf: "lf" }), ["lf"]);
+  assert.deepStrictEqual(L.xrayPins(o, { mitm: true, pins: [], leaf: "" }), o.tls.pins);
+  assert.deepStrictEqual(L.xrayPins(o, { mitm: false, pins: [], leaf: "" }), []);
+  assert.deepStrictEqual(L.xrayPins(o, null), o.tls.pins, "yoklama basarisiz: abonelik pini");
+  assert.deepStrictEqual(L.xrayPins(xh.outbound, null), [], "pin yoksa tam dogrulama");
 });
 test("kardes hat secimi: XH", () => {
   const upg = profiles.find((p) => p.meta.proto === "vless" && p.meta.net === "httpupgrade");

@@ -20,6 +20,7 @@ const {
   buildCoreConfig,
   buildXrayConfig,
   makeProfile,
+  migrateSubscriptionUrl,
   needsXray,
   normalizeSubscription,
   parseIp,
@@ -27,12 +28,14 @@ const {
   parseSubscription,
   pickProfile,
   proxyOutboundFromConfig,
+  xrayPins,
 } = require("./links");
 
 const LOCAL_PORT = 17890;
 // XHTTP hatlarinda sing-box trafigi bu yerel SOCKS portundan Xray'e verir.
 const XRAY_PORT = 17891;
-const DEFAULT_SERVER = "vpn.geldesat.com";
+const DEFAULT_SERVER = "12bmuminleri.geldesat.com";
+const LEGACY_SERVERS = ["vpn.geldesat.com"];
 // Ana alan adi engellenirse abonelik bu aynalardan da denenir (vlist/ nginx /sub/ proxy'si).
 const SUB_MIRRORS = ["vlist.geldesat.com"];
 
@@ -100,6 +103,15 @@ function migrateStore(s) {
     remoteAt: s.remoteAt || null,
     network: s.network || null,
   };
+  if (store.subscription && store.subscription.url) {
+    const migratedUrl = migrateSubscriptionUrl(store.subscription.url, DEFAULT_SERVER, LEGACY_SERVERS);
+    if (migratedUrl !== store.subscription.url) {
+      store.subscription = { ...store.subscription, url: migratedUrl };
+    }
+  }
+  if (store.network && store.network.host && LEGACY_SERVERS.includes(String(store.network.host).toLowerCase())) {
+    store.network = null;
+  }
   for (const p of Array.isArray(s.profiles) ? s.profiles : []) {
     if (!p || typeof p !== "object") continue;
     // Eski uzak profiller paylasilan (iptal edilen) anahtari tasir; abonelikten yeniden cekilir.
@@ -464,20 +476,30 @@ function openTls(host, port, uplink, cb) {
   req.end();
 }
 
+// pins: zincirdeki CA'lar (telefon icin panele girilecek parmak izleri).
+// leaf: sunucu sertifikasi; bazi denetim cihazlari zinciri gondermez (CA'nin cihazda yuklu
+// oldugunu varsayar), o zaman Xray yalnizca bunu pinleyebilir. Her baglantida yeniden yoklanir.
 function chainInfo(socket) {
   const pins = [];
+  let leaf = "";
   let issuer = "";
   const seen = new Set();
   let cert = socket.getPeerCertificate(true);
   let depth = 0;
   while (cert && cert.raw && !seen.has(cert.fingerprint256)) {
     seen.add(cert.fingerprint256);
-    if (depth === 1) issuer = (cert.subject && (cert.subject.CN || cert.subject.O)) || "";
-    if (depth > 0) pins.push(crypto.createHash("sha256").update(cert.raw).digest("hex"));
+    const hash = crypto.createHash("sha256").update(cert.raw).digest("hex");
+    if (depth === 0) {
+      leaf = hash;
+      issuer = (cert.issuer && (cert.issuer.CN || cert.issuer.O)) || "";
+    } else {
+      if (depth === 1) issuer = (cert.subject && (cert.subject.CN || cert.subject.O)) || issuer;
+      pins.push(hash);
+    }
     cert = cert.issuerCertificate;
     depth += 1;
   }
-  return { pins, issuer };
+  return { pins, leaf, issuer };
 }
 
 function recordNetwork(host, socket) {
@@ -488,6 +510,7 @@ function recordNetwork(host, socket) {
     error: socket.authorized ? "" : String(socket.authorizationError || ""),
     issuer: info.issuer,
     pins: socket.authorized ? [] : info.pins,
+    leaf: socket.authorized ? "" : info.leaf,
     checkedAt: new Date().toISOString(),
   };
   const store = loadStore();
@@ -589,7 +612,7 @@ async function pullSubscription() {
 }
 
 async function setSubscription(input) {
-  const url = normalizeSubscription(input, DEFAULT_SERVER);
+  const url = migrateSubscriptionUrl(normalizeSubscription(input, DEFAULT_SERVER), DEFAULT_SERVER, LEGACY_SERVERS);
   const store = loadStore();
   const previous = store.subscription;
   store.subscription = { url };
@@ -722,7 +745,10 @@ async function startCore(id, transport) {
   // Bu agda sunucu sertifikasi dogrulanabiliyor mu? (MEB FATIH gibi SSL denetimi yapan aglarda hayir)
   const sni = (profile.outbound.tls && profile.outbound.tls.server_name) || profile.outbound.server;
   const network = await probeNetwork(sni);
-  const insecure = !network || network.mitm;
+  // Yalnizca SSL denetimi gercekten goruldugunde dogrulama atlanir. Yoklama basarisizsa dogrulama
+  // acik kalir: aksi halde ilk baglantiyi dusuren bir ag ikincisini dinleyebilirdi.
+  const insecure = Boolean(network && network.mitm);
+  const explain = (msg) => (network ? msg : `${msg} (Ağ yoklanamadı; güvenlik için sertifika doğrulaması açık tutuldu.)`);
   if (seq !== connectSeq) throw new Error("iptal edildi");
 
   const uplink = detectUplink();
@@ -736,12 +762,11 @@ async function startCore(id, transport) {
   if (viaXray) {
     const xbin = xrayPath();
     if (!fs.existsSync(xbin)) throw new Error("Xray çekirdeği bulunamadı — GitHub Release paketini kullanın");
-    const mitm = Boolean(network && network.mitm);
-    if (mitm && !(network.pins && network.pins.length)) {
-      throw new Error("Ağın sertifika zinciri okunamadı; XHTTP bu ağda kullanılamıyor. HTTPUpgrade hattını deneyin.");
+    const pins = xrayPins(profile.outbound, network);
+    if (insecure && !pins.length) {
+      throw new Error("Ağın sertifikası okunamadı; XHTTP bu ağda kullanılamıyor. HTTPUpgrade hattını deneyin.");
     }
-    // SSL denetimi varsa agin CA'larini pinle (Xray 26'da allowInsecure yok); yoksa tam dogrulama.
-    const xcfg = buildXrayConfig(profile.outbound, { pins: mitm ? network.pins : [], uplink, socksPort: XRAY_PORT });
+    const xcfg = buildXrayConfig(profile.outbound, { pins, uplink, socksPort: XRAY_PORT });
     const xcfgPath = dataPath("xray.json");
     writeAtomic(xcfgPath, JSON.stringify(xcfg, null, 2));
     const xproc = spawn(xbin, ["run", "-c", xcfgPath], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
@@ -755,14 +780,14 @@ async function startCore(id, transport) {
       if (!child) return;
       const raw = stripAnsi(errBuf);
       stopCore();
-      send("status", statusPayload({ lastError: friendlyErr(raw || `xray cikis ${code}`) }));
+      send("status", statusPayload({ lastError: explain(friendlyErr(raw || `xray cikis ${code}`)) }));
     });
     try {
       await waitPort(XRAY_PORT, 8000, () => xrayChild === xproc && seq === connectSeq);
     } catch (e) {
       const raw = stripAnsi(errBuf);
       if (xrayChild === xproc) stopCore();
-      throw new Error(raw ? `${friendlyErr(raw)} | ${raw.slice(-240)}` : friendlyErr(e));
+      throw new Error(raw ? `${explain(friendlyErr(raw))} | ${raw.slice(-240)}` : explain(friendlyErr(e)));
     }
   }
 
@@ -788,7 +813,7 @@ async function startCore(id, transport) {
     tunActive = false;
     try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
     clearSystemProxy();
-    send("status", statusPayload({ lastError: code ? friendlyErr(stripAnsi(errBuf) || `cikis ${code}`) : "" }));
+    send("status", statusPayload({ lastError: code ? explain(friendlyErr(stripAnsi(errBuf) || `cikis ${code}`)) : "" }));
   });
 
   try {
@@ -805,7 +830,7 @@ async function startCore(id, transport) {
     if (child !== proc) throw new Error("iptal edildi");
     const raw = stripAnsi(errBuf);
     stopCore();
-    throw new Error(raw ? `${friendlyErr(raw)} | ${raw.slice(-240)}` : friendlyErr(e));
+    throw new Error(raw ? `${explain(friendlyErr(raw))} | ${raw.slice(-240)}` : explain(friendlyErr(e)));
   }
 }
 

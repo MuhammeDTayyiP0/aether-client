@@ -22,12 +22,66 @@ function tlsBlock(sni, net, alpnRaw, fp, enabled) {
   };
 }
 
-function transportBlock(net, host, pathValue, serviceName, mode) {
+function realityTlsBlock(sni, fp, pbk, sid) {
+  return {
+    enabled: true,
+    server_name: sni,
+    utls: { enabled: true, fingerprint: fp || "chrome" },
+    reality: {
+      enabled: true,
+      public_key: pbk,
+      short_id: sid || "",
+    },
+  };
+}
+
+function isReality(outbound) {
+  return Boolean(outbound && outbound.tls && outbound.tls.reality && outbound.tls.reality.enabled);
+}
+
+function parseExtra(raw) {
+  if (!raw) return undefined;
+  try {
+    const o = JSON.parse(raw);
+    return o && typeof o === "object" && !Array.isArray(o) ? o : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+function splitWsEarlyData(rawPath) {
+  const p = rawPath || "/";
+  const idx = p.indexOf("?");
+  if (idx < 0) return { path: p, ed: 0 };
+  const base = p.slice(0, idx) || "/";
+  const params = new URLSearchParams(p.slice(idx + 1));
+  const edRaw = params.get("ed");
+  if (!edRaw) return { path: p, ed: 0 };
+  const ed = Number(edRaw);
+  if (!Number.isFinite(ed) || ed <= 0) return { path: p, ed: 0 };
+  params.delete("ed");
+  const rest = params.toString();
+  return { path: rest ? `${base}?${rest}` : base, ed: Math.min(65536, Math.floor(ed)) };
+}
+
+function transportBlock(net, host, pathValue, serviceName, mode, extra) {
   // xhttp sing-box'ta yok; bu hatlar Xray cekirdegiyle calisir (buildXrayConfig).
-  if (net === "xhttp") return { type: "xhttp", host, path: pathValue || "/", mode: mode || "packet-up" };
+  if (net === "xhttp") {
+    const t = { type: "xhttp", host, path: pathValue || "/", mode: mode || "packet-up" };
+    if (extra) t.extra = extra;
+    return t;
+  }
   if (net === "grpc") return { type: "grpc", service_name: serviceName || "aether-grpc" };
   if (net === "httpupgrade") return { type: "httpupgrade", host, path: pathValue || "/" };
-  if (net === "ws") return { type: "ws", path: pathValue || "/", headers: { Host: host } };
+  if (net === "ws") {
+    const { path, ed } = splitWsEarlyData(pathValue || "/");
+    const t = { type: "ws", path, headers: { Host: host } };
+    if (ed > 0) {
+      t.max_early_data = ed;
+      t.early_data_header_name = "Sec-WebSocket-Protocol";
+    }
+    return t;
+  }
   return undefined;
 }
 
@@ -47,16 +101,26 @@ function parseUrlLink(link) {
     ob.uuid = cred;
     ob.packet_encoding = "xudp";
     if (q.get("flow")) ob.flow = q.get("flow");
+    const enc = (q.get("encryption") || "").trim();
+    if (enc && enc !== "none") ob.encryption = enc;
   } else {
     ob.password = cred;
   }
   const security = (q.get("security") || (proto === "trojan" ? "tls" : "none")).toLowerCase();
-  ob.tls = tlsBlock(sni, net, q.get("alpn"), q.get("fp"), security === "tls");
-  ob.transport = transportBlock(net, host, q.get("path"), q.get("serviceName"), q.get("mode"));
-  // Panelin okul pini (pcs) yalnizca Xray'e giden XHTTP hattinda tutulur; sing-box bu alani tanimaz.
+  if (security === "reality") {
+    const pbk = (q.get("pbk") || "").trim();
+    if (!pbk) throw new Error("Reality linkinde pbk eksik");
+    ob.tls = realityTlsBlock(sni, q.get("fp"), pbk, (q.get("sid") || "").trim());
+  } else {
+    ob.tls = tlsBlock(sni, net, q.get("alpn"), q.get("fp"), security === "tls");
+  }
+  ob.transport = transportBlock(net, host, q.get("path"), q.get("serviceName"), q.get("mode"), parseExtra(q.get("extra")));
+  // Panelin okul pini (pcs) yalnizca Xray'e giden hatlarda tutulur; sing-box bu alani tanimaz.
   const pins = parsePins(q.get("pcs"));
-  if (net === "xhttp" && ob.tls && pins.length) ob.tls.pins = pins;
-  return { name, ob, meta: { proto, net, server, cred } };
+  if (needsXray(ob) && ob.tls && !isReality(ob) && pins.length) ob.tls.pins = pins;
+  const metaNet = security === "reality" ? "reality" : net;
+  const encrypted = Boolean((proto === "vless" && ob.encryption) || security === "reality");
+  return { name, ob, meta: { proto, net: metaNet, server, cred, encrypted } };
 }
 
 function parsePins(raw) {
@@ -103,11 +167,18 @@ function profileId(meta) {
 }
 
 function makeProfile(ob, name, source, id) {
+  const netType = isReality(ob) ? "reality" : ((ob.transport && ob.transport.type) || "tcp");
+  const encrypted = Boolean(
+    ob.type === "vmess"
+    || (ob.type === "vless" && ob.encryption && ob.encryption !== "none")
+    || netType === "reality",
+  );
   const meta = {
     proto: ob.type,
-    net: (ob.transport && ob.transport.type) || "tcp",
+    net: netType,
     server: ob.server,
     cred: ob.uuid || ob.password || "",
+    encrypted,
   };
   return { id: id || profileId(meta), name: name || ob.server, domain: ob.server, outbound: ob, meta, source };
 }
@@ -190,26 +261,37 @@ function parseSubscription(text) {
 // sing-box yapilandirmasi (1.12+ bicimi)
 // ---------------------------------------------------------------------------
 
-const TRANSPORT_FOR = { xh: "xhttp", upg: "httpupgrade", ws: "ws", grpc: "grpc" };
+const TRANSPORT_FOR = { xh: "xhttp", direct: "reality", upg: "httpupgrade", ws: "ws", grpc: "grpc" };
 
 function needsXray(outbound) {
-  return Boolean(outbound && outbound.transport && outbound.transport.type === "xhttp");
+  if (!outbound) return false;
+  if (outbound.transport && outbound.transport.type === "xhttp") return true;
+  if (outbound.type === "vless" && outbound.encryption && outbound.encryption !== "none") return true;
+  return false;
 }
 
 // Protokol secimi: ayni abonelikteki (ayni sunucu + anahtar) istenen tasiyicili kardes hat.
+// Direkt IP (Reality) farkli sunucu adresi tasidigindan ayni anahtarla eslesir.
 function pickProfile(store, id, transport) {
   const base = store.profiles.find((p) => p.id === id);
   if (!base) throw new Error("Düğüm yok");
   const want = TRANSPORT_FOR[transport];
   if (!want || base.meta.net === want) return base;
+  if (want === "reality") {
+    const direct = store.profiles.find((p) => p.meta.net === "reality" && p.meta.cred === base.meta.cred)
+      || store.profiles.find((p) => p.meta.net === "reality");
+    if (!direct) throw new Error("Abonelikte Direkt IP (Reality) hattı yok; panelden sunucu IP'sini girin.");
+    return direct;
+  }
   const sibling = store.profiles.find((p) => p.meta.proto === base.meta.proto && p.meta.server === base.meta.server
-    && p.meta.cred === base.meta.cred && p.meta.net === want);
+    && p.meta.cred === base.meta.cred && p.meta.net === want)
+    || (base.meta.net === "reality" && store.profiles.find((p) => p.meta.cred === base.meta.cred && p.meta.net === want));
   if (!sibling) throw new Error(`Bu düğüm için ${transport.toUpperCase()} hattı yok; listeden başka bir hat seçin.`);
   return sibling;
 }
 
-// sing-box her zaman on yuzdedir (proxy/TUN, DNS, yonlendirme). XHTTP hatlarinda trafik yerel
-// SOCKS ile Xray'e verilir; sunucuya Xray baglanir (kurum proxy'si de Xray tarafinda).
+// sing-box her zaman on yuzdedir (proxy/TUN, DNS, yonlendirme). XHTTP ve VLESS Encryption
+// hatlarinda trafik yerel SOCKS ile Xray'e verilir; sunucuya Xray baglanir.
 function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess }) {
   const viaXray = needsXray(outbound);
   let ob;
@@ -218,7 +300,7 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
   } else {
     ob = JSON.parse(JSON.stringify(outbound));
     ob.tag = "proxy";
-    if (ob.tls) ob.tls.insecure = Boolean(insecure);
+    if (ob.tls && !isReality(ob)) ob.tls.insecure = Boolean(insecure);
     if (uplink) ob.detour = "uplink";
   }
   const outbounds = [ob, { type: "direct", tag: "direct" }];
@@ -278,29 +360,42 @@ function xrayPins(outbound, network) {
   return linkPins;
 }
 
-// Xray: 127.0.0.1:socksPort SOCKS -> VLESS XHTTP. SSL denetimi (MITM) olan agda allowInsecure
-// Xray 26'da kaldirildigi icin sertifika pinlenir (pins: xrayPins'in SHA-256 listesi).
+// Xray: 127.0.0.1:socksPort SOCKS -> VLESS XHTTP (veya VLESS Encryption). SSL denetimi (MITM)
+// olan agda allowInsecure Xray 26'da kaldirildigi icin sertifika pinlenir.
 function buildXrayConfig(outbound, { pins, uplink, socksPort }) {
   const t = outbound.transport || {};
   const tls = outbound.tls;
+  const netType = t.type || "xhttp";
   const stream = {
-    network: "xhttp",
-    xhttpSettings: { path: t.path || "/", host: t.host || outbound.server, mode: t.mode || "packet-up" },
+    network: netType,
     security: tls ? "tls" : "none",
   };
+  if (netType === "xhttp") {
+    stream.xhttpSettings = { path: t.path || "/", host: t.host || outbound.server, mode: t.mode || "packet-up" };
+    if (t.extra) stream.xhttpSettings.extra = t.extra;
+  } else if (netType === "httpupgrade") {
+    stream.httpupgradeSettings = { path: t.path || "/", host: t.host || outbound.server };
+  } else if (netType === "ws") {
+    const wsPath = t.max_early_data ? `${t.path || "/"}?ed=${t.max_early_data}` : (t.path || "/");
+    stream.wsSettings = { path: wsPath, host: (t.headers && t.headers.Host) || outbound.server };
+  } else if (netType === "grpc") {
+    stream.grpcSettings = { serviceName: t.service_name || "" };
+  }
   if (tls) {
     stream.tlsSettings = {
       serverName: tls.server_name || outbound.server,
       fingerprint: (tls.utls && tls.utls.fingerprint) || "chrome",
-      alpn: tls.alpn && tls.alpn.length ? tls.alpn : ["h2", "http/1.1"],
+      alpn: tls.alpn && tls.alpn.length ? tls.alpn : (netType === "xhttp" ? ["h2", "http/1.1"] : ["http/1.1"]),
     };
     if (pins && pins.length) stream.tlsSettings.pinnedPeerCertSha256 = pins.join(",");
   }
   if (uplink) stream.sockopt = { dialerProxy: "uplink" };
+  const user = { id: outbound.uuid, encryption: outbound.encryption || "none" };
+  if (outbound.flow) user.flow = outbound.flow;
   const outbounds = [{
     tag: "proxy",
     protocol: "vless",
-    settings: { vnext: [{ address: outbound.server, port: outbound.server_port, users: [{ id: outbound.uuid, encryption: "none" }] }] },
+    settings: { vnext: [{ address: outbound.server, port: outbound.server_port, users: [user] }] },
     streamSettings: stream,
   }];
   if (uplink) outbounds.push({ tag: "uplink", protocol: "http", settings: { servers: [{ address: uplink.server, port: uplink.server_port }] } });
@@ -322,6 +417,7 @@ module.exports = {
   LINK_SCHEMES,
   buildCoreConfig,
   buildXrayConfig,
+  isReality,
   makeProfile,
   migrateSubscriptionUrl,
   needsXray,

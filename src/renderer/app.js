@@ -21,9 +21,11 @@ const copy = {
     tunOff: "Sistem proxy'si",
     netOk: "Normal",
     netMitm: "Denetleniyor",
-    mitm: (issuer) => `Bu ağ HTTPS trafiğini denetliyor (sertifika: ${issuer || "bilinmiyor"}). Bağlantı çalışır, ancak ağ yöneticisi VLESS/Trojan hatlarının içeriğini görebilir; VMess hatları içeriği ayrıca şifreler. Telefonlar için bu parmak izini panele (Telefon & Okul Ağı) girin:`,
+    mitm: (issuer, encrypted) => (encrypted
+      ? `Bu ağ HTTPS trafiğini denetliyor (sertifika: ${issuer || "bilinmiyor"}). Seçili hat iç şifreleme (VLESS Encryption / VMess AEAD) kullandığı için ağ yöneticisi hedef siteleri ve içeriği göremez. Telefonlar için bu parmak izini panele girin:`
+      : `Bu ağ HTTPS trafiğini denetliyor (sertifika: ${issuer || "bilinmiyor"}). Tam gizlilik için XHTTP (Şifreli) veya VMess hatlarını seçin. Telefonlar için bu parmak izini panele girin:`),
     browser: "Tarayıcıyı tünel ile aç",
-    proto: { auto: "Seçili hat", xh: "XHTTP (okul ağı)", upg: "HTTPUpgrade", ws: "WebSocket", grpc: "gRPC (HTTP/2)" },
+    proto: { auto: "Seçili hat", xh: "XHTTP (MEB · Şifreli)", direct: "Direkt IP (Reality)", upg: "HTTPUpgrade", ws: "WebSocket", grpc: "gRPC (HTTP/2)" },
   },
   en: {
     down: "DISCONNECTED",
@@ -47,9 +49,11 @@ const copy = {
     tunOff: "System proxy",
     netOk: "Normal",
     netMitm: "Inspected",
-    mitm: (issuer) => `This network inspects HTTPS (certificate: ${issuer || "unknown"}). The tunnel works, but the network admin can read VLESS/Trojan contents; VMess lines add their own encryption. For phones, enter this fingerprint in the panel:`,
+    mitm: (issuer, encrypted) => (encrypted
+      ? `This network inspects HTTPS (certificate: ${issuer || "unknown"}). The selected line uses inner end-to-end encryption (VLESS Encryption / VMess AEAD), so the network cannot read targets or contents. For phones, enter this fingerprint in the panel:`
+      : `This network inspects HTTPS (certificate: ${issuer || "unknown"}). For full privacy, select XHTTP (Encrypted) or VMess lines. For phones, enter this fingerprint in the panel:`),
     browser: "Open browser through tunnel",
-    proto: { auto: "Selected line", xh: "XHTTP (school networks)", upg: "HTTPUpgrade", ws: "WebSocket", grpc: "gRPC (HTTP/2)" },
+    proto: { auto: "Selected line", xh: "XHTTP (MEB · Encrypted)", direct: "Direct IP (Reality)", upg: "HTTPUpgrade", ws: "WebSocket", grpc: "gRPC (HTTP/2)" },
   },
 };
 
@@ -74,10 +78,11 @@ function selectedProfile() {
 
 function protoLabel(p) {
   const net = (p.meta && p.meta.net) || "";
-  if (net === "xhttp") return ["XHTTP", "upg"];
+  if (net === "reality") return ["REALITY", "grpc"];
+  if (net === "xhttp") return [p.meta && p.meta.encrypted ? "XHTTP🔒" : "XHTTP", "upg"];
   if (net === "grpc") return ["gRPC", "grpc"];
-  if (net === "httpupgrade") return ["UPG", "upg"];
-  if (net === "ws") return ["WS", ""];
+  if (net === "httpupgrade") return [p.meta && p.meta.encrypted ? "UPG🔒" : "UPG", "upg"];
+  if (net === "ws") return [p.meta && p.meta.encrypted ? "WS🔒" : "WS", ""];
   return [net.toUpperCase() || "TCP", ""];
 }
 
@@ -89,7 +94,7 @@ function paint() {
   $("modeHint").textContent = tunMode ? T.tunOn : T.tunOff;
   $("modeTun").classList.toggle("on", tunMode);
   $("modeProxy").classList.toggle("on", !tunMode);
-  for (const key of ["auto", "xh", "upg", "ws", "grpc"]) {
+  for (const key of ["auto", "xh", "direct", "upg", "ws", "grpc"]) {
     $(`proto${key[0].toUpperCase()}${key.slice(1)}`).classList.toggle("on", selectedProto === key);
   }
   $("protoHint").textContent = T.proto[selectedProto];
@@ -102,16 +107,17 @@ function paint() {
   $("pingValue").textContent = running && latencyMs ? `${latencyMs} ms` : "—";
   $("netValue").textContent = network ? (mitm ? T.netMitm : T.netOk) : "—";
 
+  const p = selectedProfile();
+  const isEncrypted = Boolean(p && p.meta && p.meta.encrypted);
   const notice = $("netNotice");
   const pins = (network && network.pins) || [];
   notice.hidden = !mitm;
   if (mitm) {
-    $("netNoticeText").textContent = T.mitm(network.issuer);
+    $("netNoticeText").textContent = T.mitm(network.issuer, isEncrypted);
     $("netPins").textContent = pins.join("\n");
     $("copyPins").hidden = !pins.length;
   }
 
-  const p = selectedProfile();
   $("nodeName").textContent = p ? p.name : T.pick;
   const ring = $("ring");
   const pill = $("pill");
@@ -249,7 +255,7 @@ async function setTun(on) {
 $("modeTun").addEventListener("click", () => setTun(true));
 $("modeProxy").addEventListener("click", () => setTun(false));
 
-for (const key of ["auto", "xh", "upg", "ws", "grpc"]) {
+for (const key of ["auto", "xh", "direct", "upg", "ws", "grpc"]) {
   $(`proto${key[0].toUpperCase()}${key.slice(1)}`).addEventListener("click", () => {
     selectedProto = key;
     paint();

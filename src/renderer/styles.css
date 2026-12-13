@@ -440,6 +440,9 @@ html, body {
   font-weight: 600;
   border: 1px solid var(--border-muted);
 }
+.proto-segmented .cockpit-tab {
+  font-size: 10px;
+}
 
 /* ---------------- Quick Browser Launcher ---------------- */
 .browser-row {

@@ -170,6 +170,55 @@ test("kardes hat secimi: XH", () => {
   assert.strictEqual(L.pickProfile({ profiles }, upg.id, "xh").meta.net, "xhttp");
 });
 
+const VLESS_ENC = "mlkem768x25519plus.native.0rtt.TEST_PUB_KEY_123";
+const EXTRA_OBJ = { xPaddingBytes: "100-500", xmux: { maxConcurrency: "16-32", hKeepAlivePeriod: 30 } };
+const [xhEnc] = L.parseSubscription(
+  `vless://${UUID}@104.16.132.229:443?encryption=${encodeURIComponent(VLESS_ENC)}&type=xhttp&host=${D}&path=%2Fp-xh&mode=packet-up&extra=${encodeURIComponent(JSON.stringify(EXTRA_OBJ))}&security=tls&sni=${D}&fp=chrome&alpn=h2%2Chttp%2F1.1#XH%20Enc`,
+);
+test("vless encryption + xhttp extra + clean IP ayristirma ve xray config", () => {
+  assert.strictEqual(xhEnc.outbound.server, "104.16.132.229");
+  assert.strictEqual(xhEnc.outbound.tls.server_name, D);
+  assert.strictEqual(xhEnc.outbound.encryption, VLESS_ENC);
+  assert.strictEqual(xhEnc.meta.encrypted, true);
+  assert.ok(L.needsXray(xhEnc.outbound));
+  const x = L.buildXrayConfig(xhEnc.outbound, { pins: [], uplink: null, socksPort: 17891 });
+  assert.strictEqual(x.outbounds[0].settings.vnext[0].users[0].encryption, VLESS_ENC);
+  assert.strictEqual(x.outbounds[0].settings.vnext[0].address, "104.16.132.229");
+  assert.strictEqual(x.outbounds[0].streamSettings.tlsSettings.serverName, D);
+  assert.deepStrictEqual(x.outbounds[0].streamSettings.xhttpSettings.extra, EXTRA_OBJ);
+});
+
+const [realityNode] = L.parseSubscription(
+  `vless://${UUID}@203.0.113.10:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=TEST_PBK_KEY&sid=0123456789abcdef&type=tcp#Direkt%20IP`,
+);
+test("direkt IP reality ayristirma ve sing-box config (insecure eklenmez)", () => {
+  assert.ok(L.isReality(realityNode.outbound));
+  assert.ok(!L.needsXray(realityNode.outbound));
+  assert.strictEqual(realityNode.meta.net, "reality");
+  assert.strictEqual(realityNode.meta.encrypted, true);
+  assert.strictEqual(realityNode.outbound.server, "203.0.113.10");
+  assert.strictEqual(realityNode.outbound.server_port, 8443);
+  assert.strictEqual(realityNode.outbound.flow, "xtls-rprx-vision");
+  assert.strictEqual(realityNode.outbound.tls.reality.public_key, "TEST_PBK_KEY");
+  assert.strictEqual(realityNode.outbound.tls.reality.short_id, "0123456789abcdef");
+  const cfg = L.buildCoreConfig(realityNode.outbound, { tun: false, insecure: true, uplink: null, localPort: 17890 });
+  assert.ok(!("insecure" in cfg.outbounds[0].tls), "Reality TLS bloguna insecure eklenmemeli");
+});
+
+test("kardes hat secimi: Cloudflare <-> Direkt IP (Reality)", () => {
+  const all = [xhEnc, realityNode, ...profiles];
+  const upg = profiles.find((p) => p.meta.proto === "vless" && p.meta.net === "httpupgrade");
+  assert.strictEqual(L.pickProfile({ profiles: all }, upg.id, "direct").meta.net, "reality");
+  assert.strictEqual(L.pickProfile({ profiles: all }, realityNode.id, "xh").meta.net, "xhttp");
+});
+
+test("websocket ?ed=2048 sing-box early data alanlarina ayrilir", () => {
+  const [wsEd] = L.parseSubscription(`vless://${UUID}@${D}:443?type=ws&host=${D}&path=%2Fp%3Fed%3D2048&security=tls&sni=${D}#WS-ED`);
+  assert.strictEqual(wsEd.outbound.transport.path, "/p");
+  assert.strictEqual(wsEd.outbound.transport.max_early_data, 2048);
+  assert.strictEqual(wsEd.outbound.transport.early_data_header_name, "Sec-WebSocket-Protocol");
+});
+
 if (failed) {
   console.log(`\n${failed} test basarisiz`);
   process.exit(1);

@@ -19,6 +19,7 @@ const {
   LINK_SCHEMES,
   buildCoreConfig,
   buildXrayConfig,
+  isReality,
   makeProfile,
   migrateSubscriptionUrl,
   needsXray,
@@ -453,9 +454,9 @@ function detectUplink() {
 
 // Sunucuya (gerekirse kurum proxy'si uzerinden) TLS ile baglanir.
 // Dogrulamayi biz yapariz: authorized=false ise ag sertifikayi degistiriyordur.
-function openTls(host, port, uplink, cb) {
+function openTls(host, port, uplink, cb, servername) {
   const done = (rawSocket) => {
-    const opts = { host, port, servername: host, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] };
+    const opts = { host, port, servername: servername || host, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] };
     if (rawSocket) opts.socket = rawSocket;
     cb(null, tls.connect(opts));
   };
@@ -519,19 +520,19 @@ function recordNetwork(host, socket) {
   return network;
 }
 
-function probeNetwork(host) {
+function probeNetwork(host, servername, port = 443) {
   return new Promise((resolve) => {
-    openTls(host, 443, detectUplink(), (err, socket) => {
+    openTls(host, port, detectUplink(), (err, socket) => {
       if (err) return resolve(null);
       const timer = setTimeout(() => { socket.destroy(); resolve(null); }, 8000);
       socket.on("secureConnect", () => {
         clearTimeout(timer);
-        const n = recordNetwork(host, socket);
+        const n = recordNetwork(servername || host, socket);
         socket.end();
         resolve(n);
       });
       socket.on("error", () => { clearTimeout(timer); resolve(null); });
-    });
+    }, servername);
   });
 }
 
@@ -743,12 +744,16 @@ async function startCore(id, transport) {
   }
 
   // Bu agda sunucu sertifikasi dogrulanabiliyor mu? (MEB FATIH gibi SSL denetimi yapan aglarda hayir)
+  // Reality (Direkt IP) kendi public_key'i ile dogrulama yapar; HTTPS sertifika yoklamasi yapilmaz.
+  const reality = isReality(profile.outbound);
   const sni = (profile.outbound.tls && profile.outbound.tls.server_name) || profile.outbound.server;
-  const network = await probeNetwork(sni);
+  const network = reality
+    ? null
+    : await probeNetwork(profile.outbound.server, sni, profile.outbound.server_port || 443);
   // Yalnizca SSL denetimi gercekten goruldugunde dogrulama atlanir. Yoklama basarisizsa dogrulama
   // acik kalir: aksi halde ilk baglantiyi dusuren bir ag ikincisini dinleyebilirdi.
-  const insecure = Boolean(network && network.mitm);
-  const explain = (msg) => (network ? msg : `${msg} (Ağ yoklanamadı; güvenlik için sertifika doğrulaması açık tutuldu.)`);
+  const insecure = Boolean(!reality && network && network.mitm);
+  const explain = (msg) => (reality || network ? msg : `${msg} (Ağ yoklanamadı; güvenlik için sertifika doğrulaması açık tutuldu.)`);
   if (seq !== connectSeq) throw new Error("iptal edildi");
 
   const uplink = detectUplink();

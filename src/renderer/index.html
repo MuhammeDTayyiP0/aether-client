@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="tr">
+<html lang="tr" data-theme="dark">
   <head>
     <meta charset="utf-8" />
     <meta
@@ -11,187 +11,291 @@
     <link rel="stylesheet" href="styles.css" />
   </head>
   <body>
-    <div class="shell">
-      <div id="ambientTop" hidden></div>
-      <div id="ambientBottom" hidden></div>
-
-      <!-- Clean Minimal Titlebar -->
+    <div class="app-shell">
+      <!-- Titlebar -->
       <header class="titlebar">
         <div class="brand">
-          <div class="brand-crest">
+          <div class="brand-mark" aria-hidden="true">
             <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-              <path d="M12 2L3 7v6c0 5.5 3.8 10.7 9 12 5.2-1.3 9-6.5 9-12V7l-9-5z" />
+              <path d="M12 2L4 6v6c0 5.25 3.4 10.1 8 11.5 4.6-1.4 8-6.25 8-11.5V6l-8-4z" />
+              <path d="M9.5 12.2l1.8 1.8 3.7-4" />
             </svg>
           </div>
-          <div class="brand-meta">
-            <span class="brand-name">AETHER</span>
-            <span class="brand-tag">SHIELD</span>
-          </div>
+          <span class="brand-name">Aether</span>
+          <span class="version-pill" id="versionTag"></span>
         </div>
 
-        <div class="titlebar-controls">
-          <div class="shield-badge" id="pill">
-            <span class="shield-dot"></span>
-            <span class="shield-text">KESİK</span>
-          </div>
-          <button type="button" id="lang" class="lang-switch" title="Dili Değiştir">TR</button>
+        <div class="titlebar-actions">
+          <button type="button" id="themeToggle" class="chrome-btn icon-only" aria-label="Tema değiştir">
+            <svg class="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="4" />
+              <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+            </svg>
+            <svg class="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+            </svg>
+          </button>
+          <button type="button" id="lang" class="chrome-btn" aria-label="Dili değiştir">TR</button>
         </div>
       </header>
 
-      <!-- Main Stage -->
-      <main class="main">
-        <!-- Flat Minimalist Core Stage -->
-        <section class="core-stage">
-          <div class="power-dock">
-            <button type="button" class="power-btn" id="ring" data-state="down" aria-label="Bağlantı Anahtarı">
-              <svg class="power-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
-                <line x1="12" y1="2" x2="12" y2="12" />
-              </svg>
-            </button>
+      <!-- Main Two-Pane Workspace -->
+      <main class="workspace">
+        <!-- LEFT PANE: Hero Connection Stage -->
+        <section class="hero-pane" id="heroPane" data-state="down">
+          <div class="hero-top">
+            <div class="privacy-pill" id="privacyBadge" data-tone="neutral">
+              <span class="privacy-icon" id="privacyIcon" aria-hidden="true"></span>
+              <span id="privacyText">—</span>
+            </div>
           </div>
 
-          <!-- Status & Node Info -->
-          <div class="core-meta">
-            <div class="status-lead">
-              <span class="pulse-beacon" id="beacon"></span>
-              <span class="status-title" id="stateLabel">BAĞLANTI BEKLENİYOR</span>
-            </div>
-            <div class="node-showcase">
-              <span class="node-display" id="nodeName">Sunucu Seçilmedi</span>
+          <div class="hero-center">
+            <div class="orb-stage">
+              <div class="orb-aura" aria-hidden="true"></div>
+              <button type="button" class="connect-orb" id="go" data-state="down" aria-label="Bağlan">
+                <svg class="orb-ring-svg" viewBox="0 0 140 140" aria-hidden="true">
+                  <circle class="orb-track" cx="70" cy="70" r="64" />
+                  <circle class="orb-arc" cx="70" cy="70" r="64" />
+                </svg>
+                <span class="orb-core">
+                  <svg class="orb-power" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M18.36 6.64a9 9 0 1 1-12.73 0" />
+                    <line x1="12" y1="2" x2="12" y2="12" />
+                  </svg>
+                  <span class="orb-action-label" id="goText">Bağlan</span>
+                </span>
+              </button>
             </div>
 
-            <!-- Flat Telemetry Bar -->
-            <div class="telemetry-bar" id="telemetryBar">
-              <div class="telemetry-item" id="ipBadge" title="Aktif Dış IP">
-                <span class="t-icon">IP</span>
-                <span class="t-val" id="ipValue">127.0.0.1</span>
+            <div class="hero-meta">
+              <h1 class="status-heading" id="stateLabel" aria-live="polite">BAĞLI DEĞİL</h1>
+              <p class="active-node-name" id="nodeName">—</p>
+              <p class="connecting-note" id="connectingNote" hidden></p>
+            </div>
+
+            <!-- Tabular Telemetry -->
+            <div class="telemetry-strip" id="telemetryBar">
+              <button type="button" class="telemetry-chip clickable" id="ipBadge" title="IP adresini kopyala">
+                <span class="t-label" id="ipLabel">DIŞ IP</span>
+                <span class="t-value" id="ipValue">—</span>
+              </button>
+              <div class="telemetry-chip">
+                <span class="t-label" id="pingLabel">GECİKME</span>
+                <span class="t-value" id="pingValue">—</span>
               </div>
-              <div class="telemetry-sep"></div>
-              <div class="telemetry-item" title="Tünel üzerinden ölçülen gecikme">
-                <span class="t-icon">PING</span>
-                <span class="t-val" id="pingValue">—</span>
+            </div>
+
+            <!-- Browser Launcher & Proxy Note (shown in Proxy mode when connected) -->
+            <div class="proxy-assist" id="browserRow" hidden>
+              <p class="proxy-assist-note" id="proxyAssistNote" hidden></p>
+              <button type="button" class="browser-launch-btn" id="launchBrowserBtn">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <circle cx="12" cy="12" r="10" />
+                  <line x1="2" y1="12" x2="22" y2="12" />
+                  <path d="M12 2a15.3 15.3 0 0 1 4 10 15.3 15.3 0 0 1-4 10 15.3 15.3 0 0 1-4-10 15.3 15.3 0 0 1 4-10z" />
+                </svg>
+                <span id="launchBrowserText">İzole Tarayıcıyı Aç</span>
+                <span class="browser-tag" id="browserTag">Proxy</span>
+              </button>
+            </div>
+          </div>
+
+          <!-- Bottom Connection Controls -->
+          <div class="hero-controls">
+            <div class="control-group">
+              <div class="control-head">
+                <span class="control-label" id="modeTitle">Tünel Modu</span>
+                <span class="control-hint" id="modeHint">Sistem proxy'si</span>
               </div>
-              <div class="telemetry-sep"></div>
-              <div class="telemetry-item" title="Ağın HTTPS denetimi yapıp yapmadığı">
-                <span class="t-icon">AĞ</span>
-                <span class="t-val" id="netValue">—</span>
+              <div class="segmented-two" role="group" aria-label="Tünel modu">
+                <button type="button" class="seg-btn on" id="modeProxy" aria-pressed="true">Proxy</button>
+                <button type="button" class="seg-btn" id="modeTun" aria-pressed="false">TUN</button>
+              </div>
+            </div>
+
+            <div class="control-group proto-picker-wrap">
+              <div class="control-head">
+                <span class="control-label" id="protoTitle">Hat / Protokol</span>
+                <span class="control-hint" id="protoHint">Akıllı otomatik</span>
+              </div>
+              <button
+                type="button"
+                class="proto-trigger"
+                id="protoTrigger"
+                aria-haspopup="listbox"
+                aria-expanded="false"
+                aria-controls="protoMenu"
+              >
+                <span class="proto-trigger-main">
+                  <span class="proto-trigger-name" id="protoTriggerName">Otomatik</span>
+                  <span class="proto-trigger-badge" id="protoTriggerBadge" hidden></span>
+                </span>
+                <svg class="chevron-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <polyline points="6 9 12 15 18 9" />
+                </svg>
+              </button>
+
+              <!-- 6-row spacious protocol popover -->
+              <div class="proto-popover" id="protoMenu" role="listbox" hidden>
+                <button type="button" class="proto-option on" role="option" aria-selected="true" data-proto="auto">
+                  <div class="proto-opt-top">
+                    <span class="proto-opt-title" data-i18n="protoName.auto">Otomatik</span>
+                    <span class="proto-opt-badge sky" data-i18n="protoBadge.auto">Akıllı</span>
+                  </div>
+                  <span class="proto-opt-desc" data-i18n="protoDesc.auto">Seçili hattan başlar, gerekirse yedek hatları dener</span>
+                </button>
+                <button type="button" class="proto-option" role="option" aria-selected="false" data-proto="xh">
+                  <div class="proto-opt-top">
+                    <span class="proto-opt-title" data-i18n="protoName.xh">XHTTP (Şifreli)</span>
+                    <span class="proto-opt-badge emerald" data-i18n="protoBadge.xh">MEB Önerilen</span>
+                  </div>
+                  <span class="proto-opt-desc" data-i18n="protoDesc.xh">SSL denetimine karşı uçtan uca iç şifreleme</span>
+                </button>
+                <button type="button" class="proto-option" role="option" aria-selected="false" data-proto="direct">
+                  <div class="proto-opt-top">
+                    <span class="proto-opt-title" data-i18n="protoName.direct">Direkt IP (Reality)</span>
+                    <span class="proto-opt-badge sky" data-i18n="protoBadge.direct">Maks. Hız</span>
+                  </div>
+                  <span class="proto-opt-desc" data-i18n="protoDesc.direct">Cloudflare'i atlayıp sunucu IP'sine doğrudan bağlanır</span>
+                </button>
+                <button type="button" class="proto-option" role="option" aria-selected="false" data-proto="upg">
+                  <div class="proto-opt-top">
+                    <span class="proto-opt-title" data-i18n="protoName.upg">HTTPUpgrade</span>
+                    <span class="proto-opt-badge" data-i18n="protoBadge.upg">CDN Hızlı</span>
+                  </div>
+                  <span class="proto-opt-desc" data-i18n="protoDesc.upg">Düşük gecikmeli Cloudflare TCP tüneli</span>
+                </button>
+                <button type="button" class="proto-option" role="option" aria-selected="false" data-proto="ws">
+                  <div class="proto-opt-top">
+                    <span class="proto-opt-title" data-i18n="protoName.ws">WebSocket</span>
+                  </div>
+                  <span class="proto-opt-desc" data-i18n="protoDesc.ws">0-RTT erken verili evrensel yedek hat</span>
+                </button>
+                <button type="button" class="proto-option" role="option" aria-selected="false" data-proto="grpc">
+                  <div class="proto-opt-top">
+                    <span class="proto-opt-title" data-i18n="protoName.grpc">gRPC (HTTP/2)</span>
+                  </div>
+                  <span class="proto-opt-desc" data-i18n="protoDesc.grpc">Çoklu akışlı HTTP/2 tüneli</span>
+                </button>
               </div>
             </div>
           </div>
         </section>
 
-        <!-- Master Action Button -->
-        <div class="action-dock">
-          <button type="button" class="master-btn" id="go">
-            <span class="btn-text" id="goText">Bağlantıyı Başlat</span>
-          </button>
-        </div>
-
-        <!-- Cockpit Controls (Mode & Protocol) -->
-        <div class="cockpit-deck">
-          <!-- Proxy / TUN Card -->
-          <div class="cockpit-card">
-            <div class="card-caption">
-              <span class="caption-title">Tünel Modu</span>
-              <span class="caption-desc" id="modeHint">Sistem Proxy</span>
+        <!-- RIGHT PANE: Nodes, Subscription & Contextual Alerts -->
+        <section class="nodes-pane">
+          <div class="nodes-header">
+            <div class="nodes-title-row">
+              <h2 class="section-title" id="nodesTitle">Düğümler</h2>
+              <span class="count-pill" id="serverCount">0</span>
             </div>
-            <div class="cockpit-segmented">
-              <button type="button" class="cockpit-tab on" id="modeProxy">
-                <span>Proxy</span>
+            <div class="nodes-toolbar">
+              <button type="button" class="tool-btn" id="reload" title="Aboneliği yenile">
+                <svg class="refresh-svg" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M21 2v6h-6" />
+                  <path d="M3 12a9 9 0 0 1 15-6.7L21 8" />
+                  <path d="M3 22v-6h6" />
+                  <path d="M21 12a9 9 0 0 1-15 6.7L3 16" />
+                </svg>
+                <span id="reloadText">Yenile</span>
               </button>
-              <button type="button" class="cockpit-tab" id="modeTun">
-                <span>TUN</span>
+              <button type="button" class="tool-btn accent" id="manualToggle">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="12" y1="5" x2="12" y2="19" />
+                  <line x1="5" y1="12" x2="19" y2="12" />
+                </svg>
+                <span id="manualTitle">Ekle</span>
               </button>
             </div>
           </div>
 
-          <!-- Protocol Selector Card -->
-          <div class="cockpit-card">
-            <div class="card-caption">
-              <span class="caption-title">Protokol</span>
-              <span class="caption-desc" id="protoHint">Otomatik</span>
-            </div>
-            <div class="cockpit-segmented proto-segmented">
-              <button type="button" class="cockpit-tab on" id="protoAuto" data-proto="auto" title="Otomatik Tünel">Oto</button>
-              <button type="button" class="cockpit-tab" id="protoXh" data-proto="xh" title="XHTTP (Şifreli) - MEB / SSL denetimine en dayanıklı">XH</button>
-              <button type="button" class="cockpit-tab" id="protoDirect" data-proto="direct" title="Direkt IP (Reality) - Cloudflare'siz maksimum hız">IP</button>
-              <button type="button" class="cockpit-tab" id="protoUpg" data-proto="upg" title="HTTPUpgrade - MEB & CDN Hızlı">UPG</button>
-              <button type="button" class="cockpit-tab" id="protoWs" data-proto="ws" title="WebSocket - Standart">WS</button>
-              <button type="button" class="cockpit-tab" id="protoGrpc" data-proto="grpc" title="gRPC - HTTP/2 Akış">gRPC</button>
+          <div class="sub-bar" id="subBar">
+            <span class="sub-info" id="fetchHint"></span>
+            <span class="sub-time" id="remoteTime"></span>
+            <button type="button" class="sub-clear-btn" id="clearSubBtn" hidden>Kaldır</button>
+          </div>
+
+          <!-- Slide-down Subscription / Link Import Panel -->
+          <div class="import-panel" id="manual" hidden>
+            <label class="import-label" for="paste" id="importLabel">Abonelik kodu veya profil linki</label>
+            <textarea
+              id="paste"
+              rows="3"
+              spellcheck="false"
+              placeholder="Abonelik kodu, https://…/sub/… veya vless:// / trojan:// / vmess:// linkleri"
+            ></textarea>
+            <div class="import-actions">
+              <button type="button" class="btn-ghost" id="cancelImport">İptal</button>
+              <button type="button" class="btn-solid" id="add">İçe Aktar</button>
             </div>
           </div>
-        </div>
 
-        <!-- Quick Browser Launcher (Linux/Windows) -->
-        <div id="browserRow" class="browser-row" hidden>
-          <button type="button" class="chrome-launch-btn" id="launchBrowserBtn">
-            <span class="launch-icon">🌐</span>
-            <span id="launchBrowserText">Tarayıcıyı tünel ile aç</span>
-            <span class="launch-tag">İzole</span>
-          </button>
-        </div>
-
-        <!-- Okul / kurum agi SSL denetimi uyarisi -->
-        <div class="net-notice" id="netNotice" hidden>
-          <p class="net-notice-text" id="netNoticeText"></p>
-          <div class="net-notice-pins" id="netPins"></div>
-          <button type="button" class="net-notice-btn" id="copyPins">Parmak izini kopyala</button>
-        </div>
-
-        <!-- Error Notification Toast -->
-        <div class="alert-toast" id="errBox" hidden>
-          <div class="alert-icon">!</div>
-          <div class="alert-content">
-            <p class="err-text" id="err"></p>
-            <button type="button" class="net-notice-btn" id="elevateBtn" hidden>Yönetici olarak yeniden başlat</button>
+          <!-- Scrollable Node List -->
+          <div class="nodes-list-wrap">
+            <ul class="nodes-list" id="nodes" role="list"></ul>
           </div>
-        </div>
 
-        <!-- Server List Section -->
-        <section class="blade-section">
-          <div class="blade-header">
-            <div class="blade-headline">
-              <h2 id="nodesTitle">Düğümler</h2>
-              <span class="blade-counter" id="serverCount">0</span>
+          <!-- Contextual Notices Dock (MITM + Errors) -->
+          <div class="notices-dock">
+            <!-- Collapsible MITM / SSL Inspection Banner -->
+            <div class="mitm-banner" id="netNotice" hidden>
+              <div class="mitm-head">
+                <div class="mitm-lead">
+                  <svg class="mitm-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M12 2L4 6v6c0 5.25 3.4 10.1 8 11.5 4.6-1.4 8-6.25 8-11.5V6l-8-4z" />
+                    <line x1="12" y1="9" x2="12" y2="13" />
+                    <line x1="12" y1="17" x2="12.01" y2="17" />
+                  </svg>
+                  <div class="mitm-titles">
+                    <span class="mitm-title" id="mitmTitle">SSL Denetimi Tespit Edildi</span>
+                    <span class="mitm-issuer" id="mitmIssuer"></span>
+                  </div>
+                </div>
+                <div class="mitm-head-actions">
+                  <button type="button" class="mini-btn" id="switchXhBtn" hidden>XHTTP Seç</button>
+                  <button type="button" class="mini-btn" id="copyPins" hidden>Pin Kopyala</button>
+                  <button type="button" class="mini-btn ghost" id="netNoticeToggle" aria-expanded="false">Detay</button>
+                </div>
+              </div>
+              <div class="mitm-body" id="netNoticeBody" hidden>
+                <p class="mitm-text" id="netNoticeText"></p>
+                <pre class="mitm-pins" id="netPins" hidden></pre>
+              </div>
             </div>
-            <div class="blade-actions">
-              <span class="hub-url" id="fetchHint"></span>
-              <button type="button" class="blade-refresh-btn" id="reload" title="Düğümleri Güncelle">
-                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
-                  <path d="M21.5 2v6h-6M2.5 22v-6h6M2 11.5a10 10 0 0 1 18.8-4.3M22 12.5a10 10 0 0 1-18.8 4.2" />
+
+            <!-- Dismissible Error Banner -->
+            <div class="error-banner" id="errBox" role="alert" hidden>
+              <svg class="error-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <circle cx="12" cy="12" r="10" />
+                <line x1="12" y1="8" x2="12" y2="12" />
+                <line x1="12" y1="16" x2="12.01" y2="16" />
+              </svg>
+              <div class="error-body">
+                <p class="error-text" id="err"></p>
+                <button type="button" class="mini-btn danger" id="elevateBtn" hidden>Yönetici Olarak Yeniden Başlat</button>
+              </div>
+              <button type="button" class="icon-close" id="errClose" aria-label="Kapat">
+                <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <line x1="18" y1="6" x2="6" y2="18" />
+                  <line x1="6" y1="6" x2="18" y2="18" />
                 </svg>
               </button>
-            </div>
-          </div>
-
-          <div class="nodes-scroller">
-            <ul class="blade-list" id="nodes"></ul>
-          </div>
-
-          <!-- Manual Import Drawer -->
-          <div class="manual-drawer">
-            <button type="button" class="drawer-trigger" id="manualToggle">
-              <span class="drawer-title" id="manualTitle">+ Abonelik kodu veya profil ekle</span>
-              <span class="drawer-arrow">▾</span>
-            </button>
-            <div id="manual" class="drawer-body" hidden>
-              <textarea id="paste" rows="2" spellcheck="false" placeholder="Abonelik kodu / linki (https://…/sub/…) ya da vless:// trojan:// vmess:// linki"></textarea>
-              <button type="button" class="drawer-add-btn" id="add">İçe Aktar</button>
             </div>
           </div>
         </section>
       </main>
 
-      <!-- Clean Flat Footer -->
-      <footer class="footbar">
-        <div class="footbar-left">
-          <span class="port-indicator"></span>
-          <span id="proxyHint" class="port-label">Proxy: 127.0.0.1:17890</span>
+      <!-- Minimal Status Footer -->
+      <footer class="statusbar">
+        <div class="status-left">
+          <span class="live-dot" id="liveDot"></span>
+          <span id="proxyHint">Proxy: 127.0.0.1:17890</span>
         </div>
-        <div class="footbar-right">
-          <span class="edition-tag">Aether</span>
-          <span class="version-tag" id="versionTag"></span>
+        <div class="status-right">
+          <span class="net-chip" id="netValue">—</span>
+          <span class="status-sep">·</span>
+          <button type="button" class="log-btn" id="copyLogsBtn">Log Kopyala</button>
         </div>
       </footer>
     </div>

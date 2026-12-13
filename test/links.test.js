@@ -63,6 +63,7 @@ test("kardes hat secimi (UPG -> WS / gRPC)", () => {
 test("abonelik kodu normallestirme", () => {
   assert.strictEqual(L.normalizeSubscription("sub/1_Du84Bvh5-TaW_UmlCzeg", D), `https://${D}/sub/1_Du84Bvh5-TaW_UmlCzeg`);
   assert.strictEqual(L.normalizeSubscription(`http://${D}/sub/abcdefgh?format=json#x`, "x"), `https://${D}/sub/abcdefgh`);
+  assert.strictEqual(L.normalizeSubscription(`http://${D}/api?token=abc123&format=json`, "x"), `https://${D}/api?token=abc123`);
   assert.throws(() => L.normalizeSubscription("admin", D));
 });
 test("eski alan adi gecisi (vpn.geldesat.com -> 12bmuminleri.geldesat.com)", () => {
@@ -128,20 +129,29 @@ test("xray config: normal agda pin yok (tam dogrulama)", () => {
   const x = L.buildXrayConfig(xh.outbound, { pins: [], uplink: null, socksPort: 17891 });
   assert.ok(!("pinnedPeerCertSha256" in x.outbounds[0].streamSettings.tlsSettings));
 });
-test("sing-box: xhttp hattinda socks -> Xray, TUN'da Xray sureci dogrudan", () => {
-  const cfg = L.buildCoreConfig(xh.outbound, { tun: true, insecure: true, uplink: { server: "10.0.0.1", server_port: 8080 }, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray.exe" });
+test("sing-box: xhttp hattinda socks -> Xray, TUN'da hijack-dns Xray kuralindan once + directHosts", () => {
+  const cfg = L.buildCoreConfig(xh.outbound, {
+    tun: true, insecure: true, uplink: { server: "proxy.school.local", server_port: 8080 },
+    localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray.exe", xrayPath: "C:\\aether\\aether-xray.exe", platform: "win32",
+  });
   assert.deepStrictEqual(cfg.outbounds[0], { type: "socks", tag: "proxy", server: "127.0.0.1", server_port: 17891, version: "5" });
   assert.ok(!cfg.outbounds.some((o) => o.tag === "uplink"), "kurum proxy'si Xray tarafinda");
-  const iProc = cfg.route.rules.findIndex((r) => r.process_name);
+  assert.strictEqual(cfg.inbounds[0].stack, "gvisor", "Windows TUN gvisor stack kullanmali");
+  assert.deepStrictEqual(cfg.inbounds[0].address, ["198.18.0.1/30", "fdfe:dcba:9876::1/126"]);
+  assert.strictEqual(cfg.route.find_process, true);
   const iDns = cfg.route.rules.findIndex((r) => r.action === "hijack-dns");
-  assert.ok(iProc > 0 && iProc < iDns, "Xray DNS'i hijack'ten once dogrudan cikmali");
+  const iProc = cfg.route.rules.findIndex((r) => r.process_path || r.process_name);
+  assert.ok(iDns > 0 && iDns < iProc, "hijack-dns Xray bypass kuralindan once gelmeli (TUN DNS karadeligini onler)");
+  assert.ok(cfg.dns.rules[0].domain.includes(D) && cfg.dns.rules[0].domain.includes("proxy.school.local"), "upstream alan adlari local DNS ile cozulmeli");
+  assert.ok(cfg.dns.rules.some((r) => r.query_type === "AAAA" && r.rcode === "NOERROR"), "AAAA sizintisi engellenmeli");
+  assert.ok(cfg.route.rules.some((r) => r.ip_version === 6 && r.action === "reject"), "IPv6 sizintisi engellenmeli");
 });
 test("xhttp: QUIC (udp/443) reddedilir, diger hatlarda dokunulmaz", () => {
   const quic = (r) => r.network === "udp" && r.port === 443 && r.action === "reject";
   const x = L.buildCoreConfig(xh.outbound, { tun: true, insecure: false, uplink: null, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray.exe" });
   assert.ok(x.route.rules.some(quic));
-  const iProc = x.route.rules.findIndex((r) => r.process_name);
-  assert.ok(iProc < x.route.rules.findIndex(quic), "Xray sureci kuraldan once dogrudan cikmali");
+  const iProc = x.route.rules.findIndex((r) => r.process_path || r.process_name);
+  assert.ok(iProc < x.route.rules.findIndex(quic), "Xray sureci QUIC kuralindan once dogrudan cikmali");
   const ws = L.buildCoreConfig(profiles[1].outbound, { tun: true, insecure: false, uplink: null, localPort: 17890 });
   assert.ok(!ws.route.rules.some(quic));
 });
@@ -223,6 +233,42 @@ test("websocket ?ed=2048 sing-box early data alanlarina ayrilir", () => {
   assert.strictEqual(wsEd.outbound.transport.path, "/p");
   assert.strictEqual(wsEd.outbound.transport.max_early_data, 2048);
   assert.strictEqual(wsEd.outbound.transport.early_data_header_name, "Sec-WebSocket-Protocol");
+});
+
+test("kardes hat secimi: VMess'ten XH gecisi ve MITM'de sifreli onceligi", () => {
+  const vmUpg = profiles.find((p) => p.meta.proto === "vmess" && p.meta.net === "httpupgrade");
+  const vlUpg = profiles.find((p) => p.meta.proto === "vless" && p.meta.net === "httpupgrade");
+  assert.strictEqual(L.pickProfile({ profiles }, vmUpg.id, "xh").meta.net, "xhttp");
+  assert.strictEqual(L.pickProfile({ profiles }, vlUpg.id, "upg", { preferEncrypted: true }).id, vlUpg.id);
+  const vlWs = profiles.find((p) => p.meta.proto === "vless" && p.meta.net === "ws");
+  assert.strictEqual(L.pickProfile({ profiles }, vlWs.id, "upg", { preferEncrypted: true }).meta.proto, "vmess");
+});
+
+test("akilli otomatik yedekleme sirasi (MITM vs Normal)", () => {
+  const all = [xhEnc, realityNode, ...profiles];
+  const vlWs = profiles.find((p) => p.meta.proto === "vless" && p.meta.net === "ws");
+  const mitmOrder = L.fallbackCandidates({ profiles: all }, vlWs.id, { mitm: true });
+  assert.strictEqual(mitmOrder[0].id, vlWs.id);
+  assert.strictEqual(mitmOrder[1].meta.net, "xhttp");
+  const normalOrder = L.fallbackCandidates({ profiles: all }, vlWs.id, { mitm: false });
+  assert.strictEqual(normalOrder[1].meta.net, "reality");
+});
+
+test("profileId farkli port/SNI/sifreleme icin cakismaz ve % karakteri linki bozmaz", () => {
+  const [a, b] = L.parseSubscription([
+    `VLESS://${UUID}@104.16.1.1:443?type=ws&sni=a.example.com&path=%2Fa#100% Fast`,
+    `vless://${UUID}@104.16.1.1:443?type=ws&sni=b.example.com&path=%2Fb#Node B`,
+  ].join("\n"));
+  assert.notStrictEqual(a.id, b.id);
+  assert.strictEqual(a.name, "100% Fast");
+});
+
+test("buildXrayConfig: non-xhttp TCP VLESS Encryption agi tcp kalir", () => {
+  const [tcpEnc] = L.parseSubscription(`vless://${UUID}@${D}:443?encryption=${encodeURIComponent(VLESS_ENC)}&security=tls&sni=${D}#TCP-Enc`);
+  assert.ok(L.needsXray(tcpEnc.outbound));
+  const x = L.buildXrayConfig(tcpEnc.outbound, { pins: [], uplink: null, socksPort: 17891 });
+  assert.strictEqual(x.outbounds[0].streamSettings.network, "tcp");
+  assert.strictEqual(x.outbounds[0].settings.vnext[0].users[0].encryption, VLESS_ENC);
 });
 
 if (failed) {

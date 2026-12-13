@@ -16,9 +16,10 @@ const tls = require("tls");
 const crypto = require("crypto");
 const { spawn, execFileSync } = require("child_process");
 const {
-  LINK_SCHEMES,
   buildCoreConfig,
   buildXrayConfig,
+  fallbackCandidates,
+  hasLinkScheme,
   isReality,
   makeProfile,
   migrateSubscriptionUrl,
@@ -32,26 +33,53 @@ const {
   xrayPins,
 } = require("./links");
 
+// Windows UAC ile farkli bir yonetici hesabina yukselindiginde orijinal kullanicinin userData klasorunu koru.
+const dataDirArg = process.argv.find((a) => a.startsWith("--aether-data-dir="));
+if (dataDirArg) {
+  const customDir = dataDirArg.slice("--aether-data-dir=".length).trim();
+  if (customDir) {
+    try { app.setPath("userData", customDir); } catch { /* yoksay */ }
+  }
+}
+
+// Tek ornek kilidi: ikinci ornek HICBIR hook (before-quit, whenReady) kaydedilmeden cikmali;
+// aksi halde birinci ornegin aktif VPN'ini ve proxy-prev.json'unu siler.
+const gotLock = app.requestSingleInstanceLock();
+if (!gotLock) {
+  app.quit();
+  process.exit(0);
+}
+
 const LOCAL_PORT = 17890;
-// XHTTP hatlarinda sing-box trafigi bu yerel SOCKS portundan Xray'e verir.
-const XRAY_PORT = 17891;
 const DEFAULT_SERVER = "12bmuminleri.geldesat.com";
 const LEGACY_SERVERS = ["vpn.geldesat.com"];
-// Ana alan adi engellenirse abonelik bu aynalardan da denenir (vlist/ nginx /sub/ proxy'si).
+// Ana alan adi engellenirse yalnizca kendi sunucumuz icin bu aynadan abonelik denenir.
 const SUB_MIRRORS = ["vlist.geldesat.com"];
+const MAX_LOGS = 200;
 
 let win = null;
 let tray = null;
 let child = null;
+let childViaPkexec = false;
 let xrayChild = null;
 let activeId = null;
 let lastExitIp = "";
 let lastLatencyMs = 0;
 let proxyArmed = false;
+let proxyNote = "";
 let tunActive = false;
 let quitting = false;
-// Her baglanti denemesi/iptal bu sayaci arttirir; bekleyen eski deneme kendini iptal eder.
 let connectSeq = 0;
+let stopPromise = null;
+let startupVlistErr = null;
+const logRing = [];
+
+function pushLog(tag, msg) {
+  const line = `${new Date().toISOString().slice(11, 19)} [${tag}] ${String(msg || "").replace(/\s+/g, " ").trim()}`;
+  if (!line) return;
+  logRing.push(line);
+  if (logRing.length > MAX_LOGS) logRing.shift();
+}
 
 // ---------------------------------------------------------------------------
 // Depolama
@@ -75,7 +103,7 @@ function iconFile() {
 
 function writeAtomic(file, text) {
   fs.mkdirSync(path.dirname(file), { recursive: true });
-  const tmp = `${file}.tmp`;
+  const tmp = `${file}.${process.pid}.tmp`;
   fs.writeFileSync(tmp, text);
   fs.renameSync(tmp, file);
 }
@@ -94,12 +122,14 @@ function saveStore(data) {
   writeAtomic(storePath(), JSON.stringify(data, null, 2));
 }
 
-// Eski surum (tum kullanicilarin paylastigi gomulu anahtar + tam sing-box config'i) -> yeni bicim.
 function migrateStore(s) {
   const store = {
     profiles: [],
     locale: s.locale === "en" ? "en" : "tr",
+    theme: s.theme === "light" ? "light" : "dark",
     tunMode: Boolean(s.tunMode),
+    selectedId: typeof s.selectedId === "string" ? s.selectedId : null,
+    selectedProto: ["auto", "xh", "direct", "upg", "ws", "grpc"].includes(s.selectedProto) ? s.selectedProto : "auto",
     subscription: s.subscription || null,
     remoteAt: s.remoteAt || null,
     network: s.network || null,
@@ -115,13 +145,12 @@ function migrateStore(s) {
   }
   for (const p of Array.isArray(s.profiles) ? s.profiles : []) {
     if (!p || typeof p !== "object") continue;
-    // Eski uzak profiller paylasilan (iptal edilen) anahtari tasir; abonelikten yeniden cekilir.
     if (p.source !== "local" && !store.subscription) continue;
-    if (p.outbound) {
+    if (p.outbound && p.meta && p.meta.net) {
       store.profiles.push(p);
       continue;
     }
-    const ob = p.config && proxyOutboundFromConfig(p.config);
+    const ob = p.outbound || (p.config && proxyOutboundFromConfig(p.config));
     if (ob) store.profiles.push(makeProfile(ob, p.name, p.source === "remote" ? "remote" : "local", p.id));
   }
   return store;
@@ -130,7 +159,6 @@ function migrateStore(s) {
 function binPath(base) {
   const name = process.platform === "win32" ? `${base}.exe` : base;
   if (app.isPackaged) return path.join(process.resourcesPath, "bin", name);
-  // Gelistirme: electron-builder'in extraResources kaynagi resources/bin/<win|linux|mac>
   const osDir = { win32: "win", darwin: "mac" }[process.platform] || "linux";
   return path.join(__dirname, "..", "resources", "bin", osDir, name);
 }
@@ -140,6 +168,33 @@ const xrayPath = () => binPath("aether-xray");
 // ---------------------------------------------------------------------------
 // Durum / IPC yardimcilari
 // ---------------------------------------------------------------------------
+
+function detectDesktopEnv() {
+  if (process.platform !== "linux") return process.platform;
+  const raw = `${process.env.XDG_CURRENT_DESKTOP || ""} ${process.env.DESKTOP_SESSION || ""}`.toLowerCase();
+  if (raw.includes("gnome") || raw.includes("cinnamon") || raw.includes("budgie") || raw.includes("pantheon") || raw.includes("unity")) return "gnome";
+  if (raw.includes("kde") || raw.includes("plasma")) return "kde";
+  if (raw.includes("xfce")) return "xfce";
+  if (raw.includes("mate")) return "mate";
+  if (raw.includes("lxqt") || raw.includes("lxde")) return "lxqt";
+  return raw.trim() || "linux";
+}
+
+function systemProxySupportInfo() {
+  if (process.platform === "win32") {
+    const policy = checkWindowsProxyPolicy();
+    if (policy) return { supported: false, reason: policy, desktop: "win32" };
+    return { supported: true, reason: proxyNote || "", desktop: "win32" };
+  }
+  if (process.platform === "darwin") return { supported: false, reason: "macOS sistem proxy desteği sınırlı; TUN modu önerilir.", desktop: "darwin" };
+  const de = detectDesktopEnv();
+  if (de === "gnome" || de === "kde") return { supported: true, reason: proxyNote || "", desktop: de };
+  return {
+    supported: false,
+    reason: `Bu masaüstünde (${de.toUpperCase()}) Chrome/tarayıcılar sistem proxy ayarını otomatik okumaz. Normal tarayıcılar için TUN modunu açın veya "İzole Tarayıcıyı Aç" kullanın.`,
+    desktop: de,
+  };
+}
 
 function send(channel, payload) {
   if (win && !win.isDestroyed()) win.webContents.send(channel, payload);
@@ -152,7 +207,10 @@ function statusPayload(extra) {
     running: Boolean(child),
     activeId,
     coreOk: fs.existsSync(corePath()),
+    xrayOk: fs.existsSync(xrayPath()),
     platform: process.platform,
+    desktopEnv: detectDesktopEnv(),
+    systemProxy: systemProxySupportInfo(),
     version: app.getVersion(),
     exitIp: lastExitIp || "",
     latencyMs: lastLatencyMs || 0,
@@ -174,67 +232,202 @@ function maskSubscription(url) {
   }
 }
 
+function stripAnsi(s) {
+  return String(s || "").replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\s+/g, " ").trim();
+}
+
+function extractCoreError(buf) {
+  const lines = String(buf || "")
+    .split(/\r?\n/)
+    .map((l) => stripAnsi(l))
+    .filter(Boolean);
+  // Xray acilis banner'i ("Xray 26.9.9 ... started") hata degildir; gercek hata satirlarini sec.
+  const errLines = lines.filter((l) => (
+    /error|fatal|failed|denied|refused|reset|invalid|panic|unable|cannot|wintun|address already in use|not permitted/i.test(l)
+    && !/^Xray\s+\d/i.test(l)
+    && !/started$/i.test(l)
+  ));
+  if (errLines.length) return errLines.slice(-2).join(" | ").slice(-260);
+  const nonBanner = lines.filter((l) => !/^Xray\s+\d|^A unified platform/i.test(l) && !/started$/i.test(l));
+  return nonBanner.slice(-2).join(" | ").slice(-220);
+}
+
 function friendlyErr(e) {
   const raw = String((e && e.message) || e || "");
   const s = raw.toLowerCase();
+  if (s.includes("wintun")) {
+    return "wintun.dll bulunamadı veya antivirüs tarafından engellendi. Windows Defender karantinasını kontrol edin.";
+  }
   if (s.includes("certificate") || s.includes("x509") || s.includes("self-signed") || s.includes("self signed")) {
     return "Sunucu sertifikası doğrulanamadı. Ağ SSL denetimi yapıyor olabilir; Yenile'ye basıp tekrar deneyin.";
   }
-  if (s.includes("operation not permitted") || s.includes("access is denied") || s.includes("erişim engellendi")) {
+  if (s.includes("operation not permitted") || s.includes("access is denied") || s.includes("erişim engellendi") || s.includes("pkexec") || s.includes("dismissed")) {
     return "TUN modu yönetici yetkisi ister.";
   }
-  if (s.includes("zaman asimi") || s.includes("timeout") || s.includes("tunel yok")) {
-    return "Tünel zaman aşımı: hat engelleniyor olabilir. Başka bir protokol (UPG/WS/gRPC) veya düğüm deneyin.";
+  if (s.includes("reality verification failed")) {
+    return "Direkt IP (Reality) doğrulaması başarısız: okul ağı port 8443'ü engelliyor olabilir. XHTTP hattını deneyin.";
   }
-  return raw;
+  if (s.includes("address already in use") || s.includes("eaddrinuse")) {
+    return "Yerel proxy portu (17890) başka bir uygulama tarafından kullanılıyor.";
+  }
+  if (s.includes("zaman asimi") || s.includes("timeout") || s.includes("tunel yok")) {
+    return "Tünel zaman aşımı: bu hat ağda engelleniyor olabilir. XHTTP veya başka bir protokol deneyin.";
+  }
+  return raw.length > 260 ? `${raw.slice(0, 260)}…` : raw;
 }
 
 // ---------------------------------------------------------------------------
-// Cekirdek sureci
+// Cekirdek sureci (guvenli, async durdurma ve PID dogrulama)
 // ---------------------------------------------------------------------------
 
-function killPid(pid) {
+function tryExec(cmd, args, timeout = 2500) {
+  try {
+    return execFileSync(cmd, args, { timeout, windowsHide: true, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
+  } catch {
+    return null;
+  }
+}
+
+function pidMatchesExpected(pid, expectedName) {
+  if (!pid || pid === process.pid) return false;
+  if (process.platform === "win32") {
+    const out = tryExec("tasklist", ["/FI", `PID eq ${pid}`, "/FO", "CSV", "/NH"]);
+    return Boolean(out && out.toLowerCase().includes(expectedName.toLowerCase()));
+  }
+  try {
+    const cmdline = fs.readFileSync(`/proc/${pid}/cmdline`, "utf8").replace(/\0/g, " ");
+    return cmdline.toLowerCase().includes(expectedName.toLowerCase());
+  } catch {
+    return false;
+  }
+}
+
+function killPidForce(pid) {
   if (!pid) return;
   try {
     if (process.platform === "win32") {
       execFileSync("taskkill", ["/pid", String(pid), "/f", "/t"], { windowsHide: true, stdio: "ignore", timeout: 4000 });
     } else {
       try { process.kill(pid, "SIGTERM"); } catch { /* yok */ }
-      setTimeout(() => { try { process.kill(pid, "SIGKILL"); } catch { /* yok */ } }, 800);
+      setTimeout(() => { try { process.kill(pid, "SIGKILL"); } catch { /* yok */ } }, 600);
     }
   } catch { /* zaten kapanmis */ }
 }
 
+function terminateChild(proc, viaPkexec = false) {
+  if (!proc) return Promise.resolve();
+  if (proc.exitCode !== null || proc.killed) return Promise.resolve();
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(hardTimer);
+      clearTimeout(doneTimer);
+      resolve();
+    };
+    proc.once("close", finish);
+    proc.once("exit", finish);
+
+    if (viaPkexec) {
+      // pkexec watchdog: stdin kapaninca root aether-core'a SIGTERM gonderir.
+      try { if (proc.stdin && !proc.stdin.destroyed) proc.stdin.end(); } catch { /* yok */ }
+    } else if (process.platform === "win32") {
+      // Once nazik kapatma (/t, /f olmadan); 1.2sn icinde kapanmazsa /f.
+      try {
+        execFileSync("taskkill", ["/pid", String(proc.pid), "/t"], { windowsHide: true, stdio: "ignore", timeout: 2500 });
+      } catch {
+        try { execFileSync("taskkill", ["/pid", String(proc.pid), "/f", "/t"], { windowsHide: true, stdio: "ignore", timeout: 3500 }); } catch { /* yok */ }
+      }
+    } else {
+      try { proc.kill("SIGTERM"); } catch { /* yok */ }
+    }
+
+    const hardTimer = setTimeout(() => {
+      if (settled) return;
+      if (process.platform === "win32") {
+        try { execFileSync("taskkill", ["/pid", String(proc.pid), "/f", "/t"], { windowsHide: true, stdio: "ignore", timeout: 3500 }); } catch { /* yok */ }
+      } else if (!viaPkexec) {
+        try { proc.kill("SIGKILL"); } catch { /* yok */ }
+      }
+    }, 1200);
+
+    const doneTimer = setTimeout(finish, 2200);
+  });
+}
+
 function killStale() {
-  for (const file of [pidPath(), xrayPidPath()]) {
+  const pairs = [
+    [pidPath(), "aether-core"],
+    [xrayPidPath(), "aether-xray"],
+  ];
+  for (const [file, expected] of pairs) {
     try {
       const pid = parseInt(fs.readFileSync(file, "utf8"), 10);
-      if (pid && pid !== process.pid) killPid(pid);
+      if (pid && pidMatchesExpected(pid, expected)) {
+        pushLog("core", `eski surec temizleniyor: ${expected} (pid=${pid})`);
+        killPidForce(pid);
+      }
     } catch { /* pid dosyasi yok */ }
     try { fs.unlinkSync(file); } catch { /* yok */ }
   }
 }
 
-function stopCore() {
+async function stopCore() {
+  if (stopPromise) return stopPromise;
   connectSeq += 1;
   const proc = child;
+  const pkexec = childViaPkexec;
+  const xproc = xrayChild;
   child = null;
+  childViaPkexec = false;
+  xrayChild = null;
   activeId = null;
   lastExitIp = "";
   lastLatencyMs = 0;
   tunActive = false;
-  if (proc && proc.pid) killPid(proc.pid);
+
+  stopPromise = (async () => {
+    try {
+      await Promise.all([terminateChild(proc, pkexec), terminateChild(xproc, false)]);
+    } finally {
+      try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
+      try { fs.unlinkSync(xrayPidPath()); } catch { /* yok */ }
+      clearSystemProxy();
+      stopPromise = null;
+      send("status", statusPayload());
+    }
+  })();
+  return stopPromise;
+}
+
+function stopCoreSync() {
+  connectSeq += 1;
+  const proc = child;
+  const pkexec = childViaPkexec;
   const xproc = xrayChild;
+  child = null;
+  childViaPkexec = false;
   xrayChild = null;
-  if (xproc && xproc.pid) killPid(xproc.pid);
+  activeId = null;
+  lastExitIp = "";
+  lastLatencyMs = 0;
+  tunActive = false;
+  if (proc) {
+    if (pkexec) {
+      try { if (proc.stdin && !proc.stdin.destroyed) proc.stdin.end(); } catch { /* yok */ }
+    } else if (proc.pid) {
+      killPidForce(proc.pid);
+    }
+  }
+  if (xproc && xproc.pid) killPidForce(xproc.pid);
   try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
   try { fs.unlinkSync(xrayPidPath()); } catch { /* yok */ }
   clearSystemProxy();
-  send("status", statusPayload());
 }
 
 // ---------------------------------------------------------------------------
-// Sistem proxy'si (Windows / GNOME / KDE)
+// Sistem proxy'si (Windows WinINet + Linux GNOME / KDE / XFCE tespiti)
 // ---------------------------------------------------------------------------
 
 const WIN_INET_KEY = "HKCU\\Software\\Microsoft\\Windows\\CurrentVersion\\Internet Settings";
@@ -248,8 +441,8 @@ function winReg(args) {
   }
 }
 
-function winRegGet(name) {
-  const out = winReg(["query", WIN_INET_KEY, "/v", name]);
+function winRegGet(name, key = WIN_INET_KEY) {
+  const out = winReg(["query", key, "/v", name]);
   const m = out.match(new RegExp(`${name}\\s+(REG_\\w+)\\s+(.*)`, "i"));
   if (!m) return null;
   const value = m[2].trim();
@@ -264,19 +457,105 @@ function winRegSet(name, type, value) {
   }
 }
 
-function refreshWinInet() {
-  try {
-    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command",
-      "Add-Type -TypeDefinition 'using System.Runtime.InteropServices;public class A{[DllImport(\"wininet.dll\")]public static extern bool InternetSetOption(int h,int o,int l,int s);};' ; [A]::InternetSetOption(0,39,0,0)|Out-Null; [A]::InternetSetOption(0,37,0,0)|Out-Null"],
-    { windowsHide: true, timeout: 5000 });
-  } catch { /* ayar yine de uygulanir, sadece tarayicilar gec gorur */ }
+function checkWindowsProxyPolicy() {
+  if (process.platform !== "win32") return "";
+  const perUser = winRegGet("ProxySettingsPerUser", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Windows\\CurrentVersion\\Internet Settings");
+  if (perUser === "0") return "Okul/sistem Grup İlkesi (ProxySettingsPerUser=0) kullanıcı proxy ayarını kilitliyor; tüm tarayıcılar için TUN modunu kullanın.";
+  for (const [label, key] of [
+    ["Chrome", "HKLM\\SOFTWARE\\Policies\\Google\\Chrome"],
+    ["Edge", "HKLM\\SOFTWARE\\Policies\\Microsoft\\Edge"],
+  ]) {
+    if (winRegGet("ProxyMode", key) || winRegGet("ProxySettings", key)) {
+      return `${label} proxy ayarı sistem ilkesiyle kilitli; tüm tarayıcılar için TUN modunu veya İzole Tarayıcıyı kullanın.`;
+    }
+  }
+  return "";
 }
 
-function tryExec(cmd, args) {
+// Windows WinINet: DefaultConnectionSettings + AutoDetect(WPAD) + canli Chrome/Edge/Firefox yenileme.
+// 64-bit guvenli IntPtr imzasiyla INTERNET_OPTION_PER_CONNECTION_OPTION(75) + SETTINGS_CHANGED(39) + REFRESH(37) cagirir.
+function applyWinInetOptions({ enable, server, bypass, autoDetect, pacUrl }) {
+  if (process.platform !== "win32") return true;
+  const flags = (enable ? 0x03 : 0x01) | (autoDetect ? 0x08 : 0) | (pacUrl ? 0x04 : 0);
+  const esc = (s) => String(s || "").replace(/'/g, "''");
+  const ps = `
+$ErrorActionPreference = 'Stop'
+$src = @'
+using System;
+using System.Runtime.InteropServices;
+public static class AetherWinInet {
+  [StructLayout(LayoutKind.Explicit)]
+  public struct OptVal {
+    [FieldOffset(0)] public int dwValue;
+    [FieldOffset(0)] public IntPtr pszValue;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct Opt {
+    public int dwOption;
+    public OptVal Value;
+  }
+  [StructLayout(LayoutKind.Sequential)]
+  public struct OptList {
+    public int dwSize;
+    public IntPtr pszConnection;
+    public int dwOptionCount;
+    public int dwOptionError;
+    public IntPtr pOptions;
+  }
+  [DllImport("wininet.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  public static extern bool InternetSetOptionW(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
+
+  public static void Apply(int flags, string server, string bypass, string pacUrl) {
+    int count = 4;
+    int optSize = Marshal.SizeOf(typeof(Opt));
+    IntPtr optsPtr = Marshal.AllocHGlobal(optSize * count);
+    IntPtr pServer = Marshal.StringToHGlobalUni(server ?? "");
+    IntPtr pBypass = Marshal.StringToHGlobalUni(bypass ?? "");
+    IntPtr pPac = Marshal.StringToHGlobalUni(pacUrl ?? "");
+    try {
+      Opt[] opts = new Opt[4];
+      opts[0].dwOption = 1; opts[0].Value.dwValue = flags;
+      opts[1].dwOption = 2; opts[1].Value.pszValue = pServer;
+      opts[2].dwOption = 3; opts[2].Value.pszValue = pBypass;
+      opts[3].dwOption = 4; opts[3].Value.pszValue = pPac;
+      for (int i = 0; i < count; i++) {
+        Marshal.StructureToPtr(opts[i], IntPtr.Add(optsPtr, i * optSize), false);
+      }
+      OptList list = new OptList();
+      list.dwSize = Marshal.SizeOf(typeof(OptList));
+      list.pszConnection = IntPtr.Zero;
+      list.dwOptionCount = count;
+      list.dwOptionError = 0;
+      list.pOptions = optsPtr;
+      IntPtr listPtr = Marshal.AllocHGlobal(list.dwSize);
+      try {
+        Marshal.StructureToPtr(list, listPtr, false);
+        InternetSetOptionW(IntPtr.Zero, 75, listPtr, list.dwSize);
+      } finally {
+        Marshal.FreeHGlobal(listPtr);
+      }
+      InternetSetOptionW(IntPtr.Zero, 39, IntPtr.Zero, 0);
+      InternetSetOptionW(IntPtr.Zero, 37, IntPtr.Zero, 0);
+    } finally {
+      Marshal.FreeHGlobal(pServer);
+      Marshal.FreeHGlobal(pBypass);
+      Marshal.FreeHGlobal(pPac);
+      Marshal.FreeHGlobal(optsPtr);
+    }
+  }
+}
+'@
+Add-Type -TypeDefinition $src -Language CSharp
+[AetherWinInet]::Apply(${flags}, '${esc(server)}', '${esc(bypass)}', '${esc(pacUrl)}')
+`;
   try {
-    return execFileSync(cmd, args, { timeout: 2000, stdio: ["ignore", "pipe", "pipe"] }).toString().trim();
-  } catch {
-    return null;
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps], {
+      windowsHide: true, timeout: 15000, stdio: ["ignore", "pipe", "pipe"],
+    });
+    return true;
+  } catch (e) {
+    pushLog("proxy", `WinINet guncelleme uyarisi: ${stripAnsi(e.stderr || e.message).slice(0, 180)}`);
+    return false;
   }
 }
 
@@ -288,95 +567,168 @@ function readPrevProxy() {
   }
 }
 
+function snapshotSystemProxy() {
+  if (readPrevProxy()) return;
+  if (process.platform === "win32") {
+    const prev = {
+      platform: "win32",
+      ProxyEnable: winRegGet("ProxyEnable"),
+      ProxyServer: winRegGet("ProxyServer"),
+      ProxyOverride: winRegGet("ProxyOverride"),
+      AutoConfigURL: winRegGet("AutoConfigURL"),
+      AutoDetect: winRegGet("AutoDetect"),
+    };
+    writeAtomic(proxyPrevPath(), JSON.stringify(prev));
+    return;
+  }
+  if (process.platform !== "linux") return;
+  const prev = { platform: "linux", gnome: null, kde5: null, kde6: null };
+  const mode = tryExec("gsettings", ["get", "org.gnome.system.proxy", "mode"]);
+  if (mode !== null) {
+    prev.gnome = {
+      mode,
+      same: tryExec("gsettings", ["get", "org.gnome.system.proxy", "use-same-proxy"]),
+      ignore: tryExec("gsettings", ["get", "org.gnome.system.proxy", "ignore-hosts"]),
+    };
+    for (const k of ["http", "https", "socks"]) {
+      prev.gnome[k] = {
+        host: tryExec("gsettings", ["get", `org.gnome.system.proxy.${k}`, "host"]),
+        port: tryExec("gsettings", ["get", `org.gnome.system.proxy.${k}`, "port"]),
+      };
+    }
+  }
+  for (const v of ["5", "6"]) {
+    const type = tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]);
+    if (type !== null) {
+      prev[`kde${v}`] = {
+        ProxyType: type,
+        httpProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy"]),
+        httpsProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy"]),
+        socksProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy"]),
+        NoProxyFor: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor"]),
+        ReversedException: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException"]),
+      };
+    }
+  }
+  writeAtomic(proxyPrevPath(), JSON.stringify(prev));
+}
+
+function reloadKdeProxy() {
+  tryExec("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
+}
+
 function applySystemProxy() {
   if (proxyArmed) return;
+  proxyNote = "";
   const local = `127.0.0.1:${LOCAL_PORT}`;
   if (process.platform === "win32") {
-    // Onceki degerleri yalnizca ilk kez sakla (cokme sonrasi bizim degerlerimizi "onceki" sanmamak icin).
-    if (!readPrevProxy()) {
-      const prev = {
-        platform: "win32",
-        ProxyEnable: winRegGet("ProxyEnable"),
-        ProxyServer: winRegGet("ProxyServer"),
-        ProxyOverride: winRegGet("ProxyOverride"),
-        AutoConfigURL: winRegGet("AutoConfigURL"),
-      };
-      writeAtomic(proxyPrevPath(), JSON.stringify(prev));
-    }
+    snapshotSystemProxy();
+    const proxySpec = `http=${local};https=${local}`;
+    // Registry yedegi + WinINet PER_CONNECTION_OPTION (DefaultConnectionSettings + WPAD kapatma).
     winRegSet("ProxyEnable", "REG_DWORD", 1);
-    winRegSet("ProxyServer", "REG_SZ", local);
+    winRegSet("AutoDetect", "REG_DWORD", 0);
+    winRegSet("ProxyServer", "REG_SZ", proxySpec);
     winRegSet("ProxyOverride", "REG_SZ", WIN_BYPASS);
-    // PAC betigi elle girilen proxy'den once gelir; bagli kaldigimiz surece kaldir.
     winRegSet("AutoConfigURL", "REG_SZ", null);
-    refreshWinInet();
+    const ok = applyWinInetOptions({ enable: true, server: proxySpec, bypass: WIN_BYPASS, autoDetect: false, pacUrl: "" });
+    if (!ok) proxyNote = "WinINet canlı bildirimi engellendi; açık tarayıcıyı yeniden başlatmanız veya TUN kullanmanız gerekebilir.";
+    proxyArmed = true;
+    pushLog("proxy", `Windows sistem proxy uygulandi (${proxySpec}, wininet=${ok})`);
+    return;
+  }
+  if (process.platform !== "linux") {
     proxyArmed = true;
     return;
   }
 
-  if (!readPrevProxy()) {
-    const prev = { platform: process.platform, gnome: null, kde5: null, kde6: null };
-    const mode = tryExec("gsettings", ["get", "org.gnome.system.proxy", "mode"]);
-    if (mode !== null) {
-      prev.gnome = { mode };
-      for (const k of ["http", "https", "socks"]) {
-        prev.gnome[k] = {
-          host: tryExec("gsettings", ["get", `org.gnome.system.proxy.${k}`, "host"]),
-          port: tryExec("gsettings", ["get", `org.gnome.system.proxy.${k}`, "port"]),
-        };
-      }
-      prev.gnome.ignore = tryExec("gsettings", ["get", "org.gnome.system.proxy", "ignore-hosts"]);
-    }
-    for (const v of ["5", "6"]) {
-      const type = tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]);
-      if (type !== null) {
-        prev[`kde${v}`] = {
-          ProxyType: type,
-          httpProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy"]),
-          httpsProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy"]),
-        };
-      }
-    }
-    writeAtomic(proxyPrevPath(), JSON.stringify(prev));
-  }
-
+  snapshotSystemProxy();
+  const de = detectDesktopEnv();
   const gs = (schema, key, value) => tryExec("gsettings", ["set", schema, key, value]);
   if (gs("org.gnome.system.proxy", "mode", "manual") !== null) {
+    gs("org.gnome.system.proxy", "use-same-proxy", "true");
     for (const k of ["http", "https", "socks"]) {
       gs(`org.gnome.system.proxy.${k}`, "host", "127.0.0.1");
       gs(`org.gnome.system.proxy.${k}`, "port", String(LOCAL_PORT));
     }
     gs("org.gnome.system.proxy", "ignore-hosts", "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']");
-    proxyArmed = true;
   }
+  let kdeSet = false;
   for (const v of ["5", "6"]) {
     const kw = (key, value) => tryExec(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
     if (kw("ProxyType", "1") !== null) {
-      kw("httpProxy", `http://${local}`);
-      kw("httpsProxy", `http://${local}`);
-      proxyArmed = true;
+      // KIO bosluklu bicim bekler ("http://127.0.0.1 17890"), Chromium da bunu otomatik :17890'a cevirir.
+      kw("httpProxy", `http://127.0.0.1 ${LOCAL_PORT}`);
+      kw("httpsProxy", `http://127.0.0.1 ${LOCAL_PORT}`);
+      kw("socksProxy", `socks://127.0.0.1 ${LOCAL_PORT}`);
+      kw("NoProxyFor", "localhost,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16");
+      kw("ReversedException", "false");
+      kdeSet = true;
     }
   }
+  if (kdeSet) reloadKdeProxy();
   process.env.http_proxy = `http://${local}`;
   process.env.https_proxy = `http://${local}`;
   process.env.all_proxy = `socks5://${local}`;
   proxyArmed = true;
+  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, kde=${kdeSet})`);
+}
+
+// TUN modunda mevcut kurum/okul sistem proxy'si aciksa tarayicilar 10.x.x.x:8080'e gidip TUN'u atlar.
+// detectUplink() okuduktan sonra gecici olarak kapatip baglanti kesilince geri yukleriz.
+function disableSystemProxyForTun() {
+  if (process.platform === "win32") {
+    const enabled = winRegGet("ProxyEnable");
+    const pac = winRegGet("AutoConfigURL");
+    if (enabled !== "1" && !pac) return;
+    snapshotSystemProxy();
+    winRegSet("ProxyEnable", "REG_DWORD", 0);
+    winRegSet("AutoDetect", "REG_DWORD", 0);
+    winRegSet("AutoConfigURL", "REG_SZ", null);
+    applyWinInetOptions({ enable: false, server: "", bypass: "", autoDetect: false, pacUrl: "" });
+    proxyArmed = true;
+    pushLog("proxy", "TUN modu icin mevcut Windows proxy gecici olarak kapatildi");
+    return;
+  }
+  if (process.platform !== "linux") return;
+  const mode = tryExec("gsettings", ["get", "org.gnome.system.proxy", "mode"]);
+  const kde5 = tryExec("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]);
+  const kde6 = tryExec("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]);
+  if (!(mode && mode.includes("manual")) && kde5 !== "1" && kde6 !== "1") return;
+  snapshotSystemProxy();
+  if (mode && mode.includes("manual")) tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]);
+  if (kde5 === "1") tryExec("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+  if (kde6 === "1") tryExec("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+  if (kde5 === "1" || kde6 === "1") reloadKdeProxy();
+  proxyArmed = true;
+  pushLog("proxy", "TUN modu icin mevcut Linux proxy gecici olarak kapatildi");
 }
 
 function clearSystemProxy() {
   const prev = readPrevProxy();
+  proxyNote = "";
   if (!prev && !proxyArmed) return;
   if (process.platform === "win32") {
     const p = prev || {};
-    winRegSet("ProxyEnable", "REG_DWORD", p.ProxyEnable || "0");
+    const wasEnabled = String(p.ProxyEnable || "0") === "1";
+    const wasAutoDetect = p.AutoDetect !== null && p.AutoDetect !== undefined ? String(p.AutoDetect) === "1" : true;
+    winRegSet("ProxyEnable", "REG_DWORD", wasEnabled ? 1 : 0);
+    winRegSet("AutoDetect", "REG_DWORD", wasAutoDetect ? 1 : 0);
     winRegSet("ProxyServer", "REG_SZ", p.ProxyServer || null);
     winRegSet("ProxyOverride", "REG_SZ", p.ProxyOverride || null);
     winRegSet("AutoConfigURL", "REG_SZ", p.AutoConfigURL || null);
-    refreshWinInet();
-  } else {
+    applyWinInetOptions({
+      enable: wasEnabled,
+      server: p.ProxyServer || "",
+      bypass: p.ProxyOverride || "",
+      autoDetect: wasAutoDetect,
+      pacUrl: p.AutoConfigURL || "",
+    });
+  } else if (process.platform === "linux") {
     const p = prev || {};
     if (p.gnome) {
       const unq = (v) => String(v || "").replace(/^'|'$/g, "");
       tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", unq(p.gnome.mode) || "none"]);
+      if (p.gnome.same) tryExec("gsettings", ["set", "org.gnome.system.proxy", "use-same-proxy", p.gnome.same]);
       for (const k of ["http", "https", "socks"]) {
         const o = p.gnome[k] || {};
         if (o.host !== null && o.host !== undefined) tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", unq(o.host)]);
@@ -386,6 +738,7 @@ function clearSystemProxy() {
     } else {
       tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]);
     }
+    let kdeRestored = false;
     for (const v of ["5", "6"]) {
       const o = p[`kde${v}`];
       const kw = (key, value) => tryExec(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
@@ -393,10 +746,15 @@ function clearSystemProxy() {
         kw("ProxyType", o.ProxyType || "0");
         kw("httpProxy", o.httpProxy || "");
         kw("httpsProxy", o.httpsProxy || "");
-      } else {
-        kw("ProxyType", "0");
+        if (o.socksProxy !== null && o.socksProxy !== undefined) kw("socksProxy", o.socksProxy);
+        if (o.NoProxyFor !== null && o.NoProxyFor !== undefined) kw("NoProxyFor", o.NoProxyFor);
+        if (o.ReversedException !== null && o.ReversedException !== undefined) kw("ReversedException", o.ReversedException);
+        kdeRestored = true;
+      } else if (kw("ProxyType", "0") !== null) {
+        kdeRestored = true;
       }
     }
+    if (kdeRestored) reloadKdeProxy();
     delete process.env.http_proxy;
     delete process.env.https_proxy;
     delete process.env.all_proxy;
@@ -413,6 +771,8 @@ function parseProxyHostPort(raw) {
   if (!raw) return null;
   let s = String(raw).trim().replace(/^["']|["']$/g, "");
   if (!s) return null;
+  // KDE kioslaverc bosluklu bicim: "http://10.0.0.1 8080" -> "http://10.0.0.1:8080"
+  s = s.replace(/^(https?:\/\/[^\s:]+)\s+(\d+)$/i, "$1:$2");
   try {
     if (!s.includes("://")) s = `http://${s}`;
     const u = new URL(s);
@@ -424,11 +784,12 @@ function parseProxyHostPort(raw) {
 }
 
 function detectUplink() {
-  const env = process.env.HTTPS_PROXY || process.env.HTTP_PROXY || process.env.ALL_PROXY;
+  const env = process.env.HTTPS_PROXY || process.env.https_proxy
+    || process.env.HTTP_PROXY || process.env.http_proxy
+    || process.env.ALL_PROXY || process.env.all_proxy;
   const fromEnv = parseProxyHostPort(env);
   if (fromEnv) return fromEnv;
 
-  // Biz proxy'yi ayarladiysak gercek (onceki) degerler proxy-prev.json'dadir.
   const prev = readPrevProxy();
   if (process.platform === "win32") {
     const enabled = prev ? prev.ProxyEnable : winRegGet("ProxyEnable");
@@ -438,12 +799,26 @@ function detectUplink() {
     const httpP = raw.match(/http=([^;]+)/i);
     return parseProxyHostPort((httpsP && httpsP[1]) || (httpP && httpP[1]) || raw);
   }
+  if (process.platform !== "linux") return null;
   const g = prev && prev.gnome;
   const mode = g ? g.mode : tryExec("gsettings", ["get", "org.gnome.system.proxy", "mode"]);
   if (mode && mode.includes("manual")) {
     const host = (g ? g.https.host : tryExec("gsettings", ["get", "org.gnome.system.proxy.https", "host"])) || "";
     const port = (g ? g.https.port : tryExec("gsettings", ["get", "org.gnome.system.proxy.https", "port"])) || "";
-    return parseProxyHostPort(`${host.replace(/['"\s]/g, "")}:${port.replace(/[^0-9]/g, "") || "8080"}`);
+    const parsed = parseProxyHostPort(`${host.replace(/['"\s]/g, "")}:${port.replace(/[^0-9]/g, "") || "8080"}`);
+    if (parsed) return parsed;
+  }
+  for (const v of ["6", "5"]) {
+    const ko = prev && prev[`kde${v}`];
+    const type = ko ? ko.ProxyType : tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]);
+    if (type === "1") {
+      const raw = (ko ? (ko.httpsProxy || ko.httpProxy) : (
+        tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy"])
+        || tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy"])
+      ));
+      const parsed = parseProxyHostPort(raw);
+      if (parsed) return parsed;
+    }
   }
   return null;
 }
@@ -452,8 +827,6 @@ function detectUplink() {
 // TLS: ag SSL denetimi (MITM) tespiti
 // ---------------------------------------------------------------------------
 
-// Sunucuya (gerekirse kurum proxy'si uzerinden) TLS ile baglanir.
-// Dogrulamayi biz yapariz: authorized=false ise ag sertifikayi degistiriyordur.
 function openTls(host, port, uplink, cb, servername) {
   const done = (rawSocket) => {
     const opts = { host, port, servername: servername || host, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] };
@@ -463,7 +836,7 @@ function openTls(host, port, uplink, cb, servername) {
   if (!uplink) return done(null);
   const req = http.request({
     host: uplink.server, port: uplink.server_port, method: "CONNECT", path: `${host}:${port}`,
-    headers: { Host: `${host}:${port}` }, timeout: 10000,
+    headers: { Host: `${host}:${port}` }, timeout: 8000,
   });
   req.on("connect", (res, socket) => {
     if (res.statusCode !== 200) {
@@ -477,9 +850,6 @@ function openTls(host, port, uplink, cb, servername) {
   req.end();
 }
 
-// pins: zincirdeki CA'lar (telefon icin panele girilecek parmak izleri).
-// leaf: sunucu sertifikasi; bazi denetim cihazlari zinciri gondermez (CA'nin cihazda yuklu
-// oldugunu varsayar), o zaman Xray yalnizca bunu pinleyebilir. Her baglantida yeniden yoklanir.
 function chainInfo(socket) {
   const pins = [];
   let leaf = "";
@@ -504,6 +874,8 @@ function chainInfo(socket) {
 }
 
 function recordNetwork(host, socket) {
+  // TUN aktifken gelen sertifika tunelin icinden gecer; gercek yerel ag durumunu bozmamak icin kaydetme.
+  if (tunActive) return loadStore().network || null;
   const info = chainInfo(socket);
   const network = {
     host,
@@ -520,13 +892,17 @@ function recordNetwork(host, socket) {
   return network;
 }
 
-function probeNetwork(host, servername, port = 443) {
+function probeNetwork(host, servername, port = 443, seq = null) {
   return new Promise((resolve) => {
     openTls(host, port, detectUplink(), (err, socket) => {
       if (err) return resolve(null);
-      const timer = setTimeout(() => { socket.destroy(); resolve(null); }, 8000);
+      const timer = setTimeout(() => { socket.destroy(); resolve(null); }, 6000);
       socket.on("secureConnect", () => {
         clearTimeout(timer);
+        if (seq !== null && seq !== connectSeq) {
+          socket.destroy();
+          return resolve(null);
+        }
         const n = recordNetwork(servername || host, socket);
         socket.end();
         resolve(n);
@@ -547,7 +923,10 @@ function fetchText(url, timeoutMs = 12000, hops = 0) {
     }
     if (u.protocol !== "https:") return reject(new Error("abonelik linki https:// olmali"));
     const port = Number(u.port) || 443;
-    openTls(u.hostname, port, detectUplink(), (err, socket) => {
+    // VPN bagliysa (ve TUN degilse) abonelik yenilemesini yerel proxy ustunden gecir ki engelli agda da calissin.
+    const uplink = (child && !tunActive) ? { server: "127.0.0.1", server_port: LOCAL_PORT } : detectUplink();
+    const viaLocalVpn = Boolean(child && !tunActive);
+    openTls(u.hostname, port, uplink, (err, socket) => {
       if (err) return reject(err);
       const req = http.request({
         host: u.hostname, port, path: `${u.pathname}${u.search}`, method: "GET",
@@ -555,7 +934,7 @@ function fetchText(url, timeoutMs = 12000, hops = 0) {
         headers: { Host: u.host, "User-Agent": `AetherClient/${app.getVersion()}`, Accept: "application/json, text/plain, */*", Connection: "close" },
         timeout: timeoutMs,
       }, (res) => {
-        recordNetwork(u.hostname, socket);
+        if (!viaLocalVpn) recordNetwork(u.hostname, socket);
         const loc = res.headers.location;
         if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
           res.resume();
@@ -585,10 +964,17 @@ function fetchText(url, timeoutMs = 12000, hops = 0) {
 
 function subscriptionCandidates(url) {
   const u = new URL(url);
-  const list = [`${u.href}?format=json`];
-  for (const mirror of SUB_MIRRORS) {
-    if (mirror === u.hostname) continue;
-    list.push(`https://${mirror}${u.pathname}?format=json`);
+  const primary = new URL(u.href);
+  primary.searchParams.set("format", "json");
+  const list = [primary.href];
+  const ownHosts = [DEFAULT_SERVER, ...LEGACY_SERVERS].map((h) => h.toLowerCase());
+  if (ownHosts.includes(u.hostname.toLowerCase())) {
+    for (const mirror of SUB_MIRRORS) {
+      if (mirror.toLowerCase() === u.hostname.toLowerCase()) continue;
+      const m = new URL(primary.href);
+      m.hostname = mirror;
+      list.push(m.href);
+    }
   }
   return list;
 }
@@ -631,51 +1017,103 @@ async function setSubscription(input) {
 function addFromText(raw) {
   const text = String(raw || "").trim();
   if (!text) throw new Error("Boş");
-  if (/^https?:\/\//i.test(text) || /^(sub\/)?[A-Za-z0-9_-]{8,64}$/.test(text)) {
+  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 1 && (/^https?:\/\//i.test(text) || /^(sub\/)?[A-Za-z0-9_-]{8,64}$/.test(text))) {
     return setSubscription(text).then((r) => r.profiles);
   }
   const store = loadStore();
-  let profile;
-  if (LINK_SCHEMES.some((p) => text.startsWith(p))) {
-    const { name, ob } = parseLink(text);
-    profile = makeProfile(ob, name, "local");
-  } else {
-    const ob = proxyOutboundFromConfig(JSON.parse(text));
-    if (!ob) throw new Error("sing-box JSON içinde sunucu bulunamadı");
-    profile = makeProfile(ob, ob.server, "local");
+  const linkLines = lines.filter((l) => hasLinkScheme(l));
+  if (linkLines.length) {
+    for (const l of linkLines) {
+      const { name, ob } = parseLink(l);
+      const profile = makeProfile(ob, name, "local");
+      store.profiles = store.profiles.filter((p) => p.id !== profile.id).concat(profile);
+    }
+    saveStore(store);
+    return Promise.resolve(store.profiles);
   }
+  const ob = proxyOutboundFromConfig(JSON.parse(text));
+  if (!ob) throw new Error("sing-box JSON içinde sunucu bulunamadı");
+  const profile = makeProfile(ob, ob.server, "local");
   store.profiles = store.profiles.filter((p) => p.id !== profile.id).concat(profile);
   saveStore(store);
   return Promise.resolve(store.profiles);
 }
 
+// ---------------------------------------------------------------------------
+// Yetki kontrolu (Windows fltmc + Linux root/setcap/pkexec)
+// ---------------------------------------------------------------------------
+
 function isElevated() {
   if (process.platform === "win32") {
     try {
-      execFileSync("net", ["session"], { windowsHide: true, stdio: "ignore", timeout: 4000 });
+      execFileSync("fltmc", [], { windowsHide: true, stdio: "ignore", timeout: 4000 });
       return true;
     } catch {
-      return false;
+      try {
+        execFileSync("net", ["session"], { windowsHide: true, stdio: "ignore", timeout: 4000 });
+        return true;
+      } catch {
+        return false;
+      }
     }
   }
-  return typeof process.getuid === "function" && process.getuid() === 0;
+  if (typeof process.getuid === "function" && process.getuid() === 0) return true;
+  if (process.platform === "linux") {
+    const caps = tryExec("getcap", [corePath()]);
+    if (caps && caps.includes("cap_net_admin")) return true;
+  }
+  return false;
+}
+
+function hasPkexec() {
+  return process.platform === "linux" && Boolean(tryExec("which", ["pkexec"]));
 }
 
 // ---------------------------------------------------------------------------
-// Tunel dogrulama
+// Port & Tunel dogrulama (hizli paralel yoklama)
 // ---------------------------------------------------------------------------
 
-function probeOne(url) {
+function allocateLoopbackPort() {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.on("error", reject);
+    srv.listen(0, "127.0.0.1", () => {
+      const { port } = srv.address();
+      srv.close(() => resolve(port));
+    });
+  });
+}
+
+function isPortFree(port) {
+  return new Promise((resolve) => {
+    const srv = net.createServer();
+    srv.unref();
+    srv.once("error", () => resolve(false));
+    srv.listen(port, "127.0.0.1", () => srv.close(() => resolve(true)));
+  });
+}
+
+function probeOne(url, viaProxy = true) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
-    const req = http.request({
-      host: "127.0.0.1", port: LOCAL_PORT, path: url, method: "GET",
-      // Host verilmezse Node "127.0.0.1:17890" yazar; Cloudflare/icanhazip bu istegi keser (ECONNRESET).
-      headers: { Host: new URL(url).host, Connection: "close", "User-Agent": "Aether" }, timeout: 8000,
-    }, (res) => {
+    const u = new URL(url);
+    const opts = viaProxy
+      ? {
+        host: "127.0.0.1", port: LOCAL_PORT, path: url, method: "GET",
+        headers: { Host: u.host, Connection: "close", "User-Agent": "Aether" }, timeout: 4500,
+      }
+      : {
+        host: u.hostname, port: Number(u.port) || 80, path: `${u.pathname}${u.search}`, method: "GET",
+        headers: { Host: u.host, Connection: "close", "User-Agent": "Aether" }, timeout: 4500,
+      };
+    const req = http.request(opts, (res) => {
       let d = "";
       res.on("data", (c) => { d += c; });
+      res.on("error", reject);
       res.on("end", () => {
+        if (res.statusCode < 200 || res.statusCode >= 400) return reject(new Error(`HTTP ${res.statusCode}`));
         const ip = parseIp(d);
         if (ip) resolve({ ip, ms: Date.now() - started });
         else reject(new Error("ip alinamadi"));
@@ -688,159 +1126,293 @@ function probeOne(url) {
 }
 
 function probeViaProxy() {
-  // Not: http://1.1.1.1/cdn-cgi/trace artik https'e yonlendiriyor (301).
-  return probeOne("http://cloudflare.com/cdn-cgi/trace")
-    .catch(() => probeOne("http://ipv4.icanhazip.com/"))
-    .catch(() => probeOne("http://checkip.amazonaws.com/"));
+  return Promise.any([
+    probeOne("http://cloudflare.com/cdn-cgi/trace", true),
+    probeOne("http://ipv4.icanhazip.com/", true),
+    probeOne("http://checkip.amazonaws.com/", true),
+  ]).catch(() => { throw new Error("tunel zaman asimi"); });
 }
 
 function waitPort(port, ms, alive) {
   return new Promise((resolve, reject) => {
     const start = Date.now();
     const once = () => {
-      if (!alive()) return reject(new Error("iptal edildi"));
+      if (!alive()) return reject(new Error("surec kapandi"));
       const s = net.connect({ host: "127.0.0.1", port }, () => {
         s.end();
         resolve();
       });
       s.on("error", () => {
         if (Date.now() - start > ms) reject(new Error("cekirdek portu acilmadi"));
-        else setTimeout(once, 180);
+        else setTimeout(once, 150);
       });
     };
     once();
   });
 }
 
-async function waitForTunnel(proc) {
+async function waitForTunnel(proc, seq) {
   let last = new Error("tunel yok");
-  await waitPort(LOCAL_PORT, 8000, () => child === proc);
-  for (let i = 0; i < 12; i++) {
-    if (child !== proc) throw new Error("iptal edildi");
+  await waitPort(LOCAL_PORT, 7000, () => child === proc && seq === connectSeq);
+  for (let i = 0; i < 4; i++) {
+    if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
+    if (child !== proc) throw new Error("cekirdek beklenmedik sekilde kapandi");
     try {
       return await probeViaProxy();
     } catch (e) {
       last = e;
     }
-    await new Promise((r) => setTimeout(r, 300 + i * 150));
+    await new Promise((r) => setTimeout(r, 350 + i * 250));
   }
   throw last;
 }
 
-async function startCore(id, transport) {
-  if (child || xrayChild) stopCore();
-  const seq = ++connectSeq;
-  const store = loadStore();
-  const profile = pickProfile(store, id, transport);
-  const bin = corePath();
-  if (!fs.existsSync(bin)) throw new Error("Çekirdek bulunamadı — GitHub Release paketini kullanın");
-  const isTun = Boolean(store.tunMode);
-  if (isTun && !isElevated()) {
-    const e = new Error(process.platform === "win32"
-      ? "TUN modu yönetici yetkisi ister."
-      : `TUN modu root ister. Alternatif: sudo setcap cap_net_admin,cap_net_bind_service+ep "${bin}"`);
-    e.code = "NEED_ADMIN";
-    throw e;
-  }
+// ---------------------------------------------------------------------------
+// Tek bir profili baslatma + akilli otomatik yedekleme
+// ---------------------------------------------------------------------------
 
-  // Bu agda sunucu sertifikasi dogrulanabiliyor mu? (MEB FATIH gibi SSL denetimi yapan aglarda hayir)
-  // Reality (Direkt IP) kendi public_key'i ile dogrulama yapar; HTTPS sertifika yoklamasi yapilmaz.
+async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, uplink }) {
   const reality = isReality(profile.outbound);
   const sni = (profile.outbound.tls && profile.outbound.tls.server_name) || profile.outbound.server;
   const network = reality
     ? null
-    : await probeNetwork(profile.outbound.server, sni, profile.outbound.server_port || 443);
-  // Yalnizca SSL denetimi gercekten goruldugunde dogrulama atlanir. Yoklama basarisizsa dogrulama
-  // acik kalir: aksi halde ilk baglantiyi dusuren bir ag ikincisini dinleyebilirdi.
+    : await probeNetwork(profile.outbound.server, sni, profile.outbound.server_port || 443, seq);
+  if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
+
   const insecure = Boolean(!reality && network && network.mitm);
   const explain = (msg) => (reality || network ? msg : `${msg} (Ağ yoklanamadı; güvenlik için sertifika doğrulaması açık tutuldu.)`);
-  if (seq !== connectSeq) throw new Error("iptal edildi");
 
-  const uplink = detectUplink();
   const viaXray = needsXray(profile.outbound);
-  let errBuf = "";
-  const collect = (d) => {
-    errBuf += d.toString();
-    if (errBuf.length > 4000) errBuf = errBuf.slice(-2000);
+  let xrayPort = 0;
+  let xrayBuf = "";
+  let coreBuf = "";
+  const appendTo = (setter, getter) => (d) => {
+    const text = d.toString();
+    pushLog(setter === "xray" ? "xray" : "core", text);
+    const next = getter() + text;
+    if (setter === "xray") xrayBuf = next.length > 6000 ? next.slice(-3000) : next;
+    else coreBuf = next.length > 6000 ? next.slice(-3000) : next;
   };
 
   if (viaXray) {
-    const xbin = xrayPath();
     if (!fs.existsSync(xbin)) throw new Error("Xray çekirdeği bulunamadı — GitHub Release paketini kullanın");
-    const pins = xrayPins(profile.outbound, network);
+    const pins = reality ? [] : xrayPins(profile.outbound, network);
     if (insecure && !pins.length) {
-      throw new Error("Ağın sertifikası okunamadı; XHTTP bu ağda kullanılamıyor. HTTPUpgrade hattını deneyin.");
+      throw new Error("Ağın sertifikası okunamadı; XHTTP bu ağda kullanılamıyor. VMess HTTPUpgrade hattını deneyin.");
     }
-    const xcfg = buildXrayConfig(profile.outbound, { pins, uplink, socksPort: XRAY_PORT });
+    xrayPort = await allocateLoopbackPort();
+    const xcfg = buildXrayConfig(profile.outbound, { pins, uplink, socksPort: xrayPort });
     const xcfgPath = dataPath("xray.json");
     writeAtomic(xcfgPath, JSON.stringify(xcfg, null, 2));
-    const xproc = spawn(xbin, ["run", "-c", xcfgPath], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+
+    const xproc = spawn(xbin, ["run", "-c", xcfgPath], {
+      cwd: path.dirname(xbin),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
     xrayChild = xproc;
     try { fs.writeFileSync(xrayPidPath(), String(xproc.pid)); } catch { /* yok */ }
-    xproc.stdout.on("data", collect);
-    xproc.stderr.on("data", collect);
-    xproc.on("exit", (code) => {
+    xproc.stdout.on("data", appendTo("xray", () => xrayBuf));
+    xproc.stderr.on("data", appendTo("xray", () => xrayBuf));
+    xproc.on("error", (err) => {
+      pushLog("xray", `spawn hatasi: ${err.message}`);
+      xrayBuf += `\n${err.message}\n`;
+    });
+    xproc.on("close", (code, signal) => {
       if (xrayChild !== xproc) return;
       xrayChild = null;
       if (!child) return;
-      const raw = stripAnsi(errBuf);
-      stopCore();
-      send("status", statusPayload({ lastError: explain(friendlyErr(raw || `xray cikis ${code}`)) }));
+      const errMsg = extractCoreError(xrayBuf) || `xray cikis ${code ?? signal ?? "?"}`;
+      stopCore().then(() => {
+        send("status", statusPayload({ lastError: explain(friendlyErr(errMsg)) }));
+      });
     });
+
     try {
-      await waitPort(XRAY_PORT, 8000, () => xrayChild === xproc && seq === connectSeq);
+      await waitPort(xrayPort, 7000, () => xrayChild === xproc && seq === connectSeq);
     } catch (e) {
-      const raw = stripAnsi(errBuf);
-      if (xrayChild === xproc) stopCore();
-      throw new Error(raw ? `${explain(friendlyErr(raw))} | ${raw.slice(-240)}` : explain(friendlyErr(e)));
+      if (seq !== connectSeq) {
+        await stopCore();
+        throw Object.assign(new Error("iptal edildi"), { cancelled: true });
+      }
+      const errMsg = extractCoreError(xrayBuf);
+      await stopCore();
+      throw new Error(errMsg ? explain(friendlyErr(errMsg)) : explain(friendlyErr(e)));
+    }
+    if (seq !== connectSeq) {
+      await stopCore();
+      throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     }
   }
 
+  if (!(await isPortFree(LOCAL_PORT))) {
+    await stopCore();
+    throw new Error(`Yerel proxy portu (${LOCAL_PORT}) başka bir uygulama tarafından kullanılıyor.`);
+  }
+
   const cfg = buildCoreConfig(profile.outbound, {
-    tun: isTun, insecure, uplink, localPort: LOCAL_PORT,
-    xrayPort: XRAY_PORT, xrayProcess: path.basename(xrayPath()),
+    tun: isTun,
+    insecure,
+    uplink,
+    localPort: LOCAL_PORT,
+    xrayPort,
+    xrayProcess: path.basename(xbin),
+    xrayPath: xbin,
+    platform: process.platform,
   });
   const cfgPath = dataPath("active.json");
   writeAtomic(cfgPath, JSON.stringify(cfg, null, 2));
 
-  const proc = spawn(bin, ["run", "-c", cfgPath], { stdio: ["ignore", "pipe", "pipe"], windowsHide: true });
+  let proc;
+  if (isTun && usePkexec) {
+    // Stdin kapaninca root aether-core'a SIGTERM gonderen koruyucu kabuk (ikinci sifre istemez).
+    const wrapper = 'exec 3<&0; "$1" run -c "$2" & P=$!; trap "kill -TERM $P 2>/dev/null" TERM INT; cat <&3 >/dev/null 2>&1; kill -TERM $P 2>/dev/null; wait $P';
+    proc = spawn("pkexec", ["sh", "-c", wrapper, "_", bin, cfgPath], {
+      cwd: path.dirname(bin),
+      stdio: ["pipe", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    childViaPkexec = true;
+  } else {
+    proc = spawn(bin, ["run", "-c", cfgPath], {
+      cwd: path.dirname(bin),
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    childViaPkexec = false;
+  }
+
   child = proc;
-  activeId = id;
+  activeId = profile.id;
   tunActive = isTun;
   try { fs.writeFileSync(pidPath(), String(proc.pid)); } catch { /* yok */ }
-  proc.stderr.on("data", collect);
-  proc.stdout.on("data", collect);
-  proc.on("exit", (code) => {
+  proc.stderr.on("data", appendTo("core", () => coreBuf));
+  proc.stdout.on("data", appendTo("core", () => coreBuf));
+  proc.on("error", (err) => {
+    pushLog("core", `spawn hatasi: ${err.message}`);
+    coreBuf += `\n${err.message}\n`;
+  });
+  proc.on("close", (code, signal) => {
     if (child !== proc) return;
+    const rawErr = extractCoreError(coreBuf) || extractCoreError(xrayBuf);
+    const unexpected = code !== 0 || Boolean(signal);
+    const xproc = xrayChild;
     child = null;
+    childViaPkexec = false;
+    xrayChild = null;
     activeId = null;
     lastExitIp = "";
+    lastLatencyMs = 0;
     tunActive = false;
+    if (xproc) terminateChild(xproc, false);
     try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
+    try { fs.unlinkSync(xrayPidPath()); } catch { /* yok */ }
     clearSystemProxy();
-    send("status", statusPayload({ lastError: code ? explain(friendlyErr(stripAnsi(errBuf) || `cikis ${code}`)) : "" }));
+    const lastError = unexpected
+      ? explain(friendlyErr(rawErr || `cekirdek kapandi (${code ?? signal})`))
+      : "";
+    send("status", statusPayload({ lastError }));
   });
 
   try {
-    const r = await waitForTunnel(proc);
-    if (child !== proc) throw new Error("iptal edildi");
+    const r = await waitForTunnel(proc, seq);
+    if (seq !== connectSeq) {
+      await stopCore();
+      throw Object.assign(new Error("iptal edildi"), { cancelled: true });
+    }
+    if (child !== proc) {
+      const rawErr = extractCoreError(coreBuf) || extractCoreError(xrayBuf);
+      throw new Error(explain(friendlyErr(rawErr || "cekirdek kapandi")));
+    }
     lastExitIp = r.ip;
     lastLatencyMs = r.ms;
-    if (!isTun) applySystemProxy();
-    const payload = statusPayload({ activeId: profile.id });
+    if (isTun) {
+      disableSystemProxyForTun();
+      // TUN'un gercekten trafik gecirdigini hizlica dogrula (basarisizsa logla, engelleme).
+      probeOne("http://cloudflare.com/cdn-cgi/trace", false)
+        .then((tr) => pushLog("tun", `TUN dogrudan yoklama basarili: ${tr.ip} (${tr.ms}ms)`))
+        .catch((err) => pushLog("tun", `TUN dogrudan yoklama uyarisi: ${err.message}`));
+    } else {
+      applySystemProxy();
+    }
+    const payload = statusPayload({ activeId: profile.id, connectingNote: "" });
     activeId = profile.id;
     send("status", payload);
     return payload;
   } catch (e) {
-    if (child !== proc) throw new Error("iptal edildi");
-    const raw = stripAnsi(errBuf);
-    stopCore();
-    throw new Error(raw ? `${explain(friendlyErr(raw))} | ${raw.slice(-240)}` : explain(friendlyErr(e)));
+    if (e && e.cancelled) throw e;
+    if (seq !== connectSeq) {
+      await stopCore();
+      throw Object.assign(new Error("iptal edildi"), { cancelled: true });
+    }
+    const rawErr = extractCoreError(coreBuf) || extractCoreError(xrayBuf);
+    await stopCore();
+    // Eger e bir tunel zaman asimiysa onu koru; cekirdek gercek bir hata yazdirdiysa detay olarak ekle.
+    const primary = friendlyErr(rawErr || e);
+    throw new Error(explain(primary));
   }
 }
 
-function stripAnsi(s) {
-  return String(s || "").replace(/\u001b\[[0-9;]*[A-Za-z]/g, "").replace(/\s+/g, " ").trim();
+async function startCore(id, transport) {
+  if (child || xrayChild) await stopCore();
+  const seq = ++connectSeq;
+  const store = loadStore();
+  const bin = corePath();
+  const xbin = xrayPath();
+  if (!fs.existsSync(bin)) throw new Error("Çekirdek bulunamadı — GitHub Release paketini kullanın");
+
+  const isTun = Boolean(store.tunMode);
+  let usePkexec = false;
+  if (isTun) {
+    if (process.platform === "win32") {
+      if (!fs.existsSync(path.join(path.dirname(bin), "wintun.dll"))) {
+        throw new Error("wintun.dll bulunamadı — antivirüs engellemiş olabilir veya paketi yeniden indirin.");
+      }
+      if (!isElevated()) {
+        const e = new Error("TUN modu yönetici yetkisi ister.");
+        e.code = "NEED_ADMIN";
+        throw e;
+      }
+    } else if (!isElevated()) {
+      if (hasPkexec()) {
+        usePkexec = true;
+      } else {
+        const e = new Error(`TUN modu yönetici yetkisi ister. Alternatif: sudo setcap cap_net_admin,cap_net_bind_service+ep "${bin}"`);
+        e.code = "NEED_ADMIN";
+        throw e;
+      }
+    }
+  }
+
+  const uplink = detectUplink();
+  const knownMitm = Boolean(store.network && store.network.mitm);
+
+  // Secilen hat: "auto" ise akilli yedekleme sirasiyla en fazla 3 hat dene; belirli protokol secildiyse yalnizca onu dene.
+  let candidates;
+  if (!transport || transport === "auto") {
+    candidates = fallbackCandidates(store, id, { mitm: knownMitm }).slice(0, 3);
+    if (!candidates.length) throw new Error("Düğüm yok");
+  } else {
+    candidates = [pickProfile(store, id, transport, { preferEncrypted: knownMitm })];
+  }
+
+  let lastErr = null;
+  for (let i = 0; i < candidates.length; i++) {
+    const candidate = candidates[i];
+    if (seq !== connectSeq) throw new Error("iptal edildi");
+    if (i > 0) {
+      pushLog("core", `yedek hat deneniyor (${i + 1}/${candidates.length}): ${candidate.name}`);
+      send("status", statusPayload({ connectingNote: `Yedek hat deneniyor: ${candidate.name}` }));
+    }
+    try {
+      return await startSingleProfile(candidate, { seq, isTun, usePkexec, bin, xbin, uplink });
+    } catch (e) {
+      if ((e && e.cancelled) || seq !== connectSeq) throw new Error("iptal edildi");
+      lastErr = e;
+      pushLog("core", `${candidate.name} basarisiz: ${e.message}`);
+    }
+  }
+  throw lastErr || new Error("Bağlantı kurulamadı");
 }
 
 // ---------------------------------------------------------------------------
@@ -867,80 +1439,92 @@ function findBrowser() {
 }
 
 // ---------------------------------------------------------------------------
-// Pencere / tepsi
+// Pencere / tepsi (840x580 iki panelli modern masaustu duzeni)
 // ---------------------------------------------------------------------------
 
+function themeChromeColors(theme) {
+  return theme === "light"
+    ? { bg: "#F3F6FB", symbol: "#334155" }
+    : { bg: "#0A0E17", symbol: "#CBD5E1" };
+}
+
 function createWindow() {
+  const store = loadStore();
+  const colors = themeChromeColors(store.theme);
   const ico = iconFile();
   const opts = {
-    width: 420, height: 720, minWidth: 400, minHeight: 640,
-    backgroundColor: "#0c0c0e", autoHideMenuBar: true, title: "Aether", show: false,
+    width: 840, height: 580, minWidth: 700, minHeight: 500,
+    backgroundColor: colors.bg, autoHideMenuBar: true, title: "Aether", show: false,
     icon: fs.existsSync(ico) ? ico : undefined,
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false, sandbox: true },
   };
   if (process.platform === "win32") {
     opts.titleBarStyle = "hidden";
-    opts.titleBarOverlay = { color: "#0c0c0e", symbolColor: "#d5d8de", height: 40 };
+    opts.titleBarOverlay = { color: colors.bg, symbolColor: colors.symbol, height: 44 };
   } else if (process.platform === "darwin") {
     opts.titleBarStyle = "hiddenInset";
   }
   win = new BrowserWindow(opts);
   win.loadFile(path.join(__dirname, "renderer", "index.html"));
-  win.once("ready-to-show", () => win.show());
-  win.on("close", () => stopCore());
-  // Windows oturum kapanisi/yeniden baslatma: proxy kayit defterinde kalmasin.
-  win.on("session-end", () => shutdownAll());
+  win.once("ready-to-show", () => {
+    win.show();
+    if (startupVlistErr) {
+      send("vlist-error", { message: startupVlistErr });
+      startupVlistErr = null;
+    }
+  });
+  win.on("close", () => stopCoreSync());
+  win.on("session-end", () => shutdownAllSync());
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (e) => e.preventDefault());
 }
 
 function updateTrayMenu() {
   if (!tray) return;
+  const en = loadStore().locale === "en";
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: child ? "Bağlı" : "Bağlı değil", enabled: false },
-    { label: "Göster", click: () => { if (win) { win.show(); win.focus(); } } },
-    { label: "Bağlantıyı kes", enabled: Boolean(child), click: () => stopCore() },
+    { label: child ? (en ? "Connected" : "Bağlı") : (en ? "Disconnected" : "Bağlı değil"), enabled: false },
+    { label: en ? "Show" : "Göster", click: () => { if (win) { win.show(); win.focus(); } } },
+    { label: en ? "Disconnect" : "Bağlantıyı kes", enabled: Boolean(child), click: () => { stopCore(); } },
     { type: "separator" },
-    { label: "Çıkış", click: () => { shutdownAll(); app.quit(); } },
+    { label: en ? "Quit" : "Çıkış", click: () => { shutdownAllSync(); app.quit(); } },
   ]));
 }
 
 function createTray() {
-  const ico = iconFile();
-  let img = fs.existsSync(ico) ? nativeImage.createFromPath(ico) : nativeImage.createEmpty();
-  if (!img.isEmpty()) img = img.resize({ width: 16, height: 16 });
-  tray = new Tray(img);
-  tray.setToolTip("Aether");
-  tray.on("click", () => { if (win) { win.show(); win.focus(); } });
-  updateTrayMenu();
+  try {
+    const ico = iconFile();
+    let img = fs.existsSync(ico) ? nativeImage.createFromPath(ico) : nativeImage.createEmpty();
+    if (!img.isEmpty()) img = img.resize({ width: 16, height: 16 });
+    tray = new Tray(img);
+    tray.setToolTip("Aether");
+    tray.on("click", () => { if (win) { win.show(); win.focus(); } });
+    updateTrayMenu();
+  } catch (e) {
+    pushLog("tray", `tepsi olusturulamadi: ${e.message}`);
+  }
 }
 
-function shutdownAll() {
+function shutdownAllSync() {
   if (quitting) return;
   quitting = true;
-  stopCore();
+  stopCoreSync();
 }
 
 // ---------------------------------------------------------------------------
 // Uygulama yasam dongusu
 // ---------------------------------------------------------------------------
 
-const gotLock = app.requestSingleInstanceLock();
-if (!gotLock) {
-  app.quit();
-} else {
-  app.on("second-instance", () => {
-    if (win) {
-      if (win.isMinimized()) win.restore();
-      win.show();
-      win.focus();
-    }
-  });
-}
+app.on("second-instance", () => {
+  if (win) {
+    if (win.isMinimized()) win.restore();
+    win.show();
+    win.focus();
+  }
+});
 
 app.whenReady().then(() => {
   killStale();
-  // Onceki oturum cokmus/kapanmissa sistem proxy'sini geri yukle.
   try { if (fs.existsSync(proxyPrevPath())) clearSystemProxy(); } catch { /* yok */ }
   createWindow();
   createTray();
@@ -949,18 +1533,34 @@ app.whenReady().then(() => {
   if (store.subscription) {
     pullSubscription()
       .then((r) => send("vlist", r))
-      .catch((e) => send("vlist-error", { message: friendlyErr(e) }));
+      .catch((e) => {
+        const msg = friendlyErr(e);
+        if (win && !win.isDestroyed() && !win.webContents.isLoading()) send("vlist-error", { message: msg });
+        else startupVlistErr = msg;
+      });
   }
 });
 
-app.on("window-all-closed", () => { shutdownAll(); app.quit(); });
-app.on("before-quit", shutdownAll);
-try { powerMonitor.on("shutdown", shutdownAll); } catch { /* desteklenmiyor */ }
-process.on("SIGINT", () => { shutdownAll(); app.quit(); });
-process.on("SIGTERM", () => { shutdownAll(); app.quit(); });
+app.on("window-all-closed", () => { shutdownAllSync(); app.quit(); });
+app.on("before-quit", shutdownAllSync);
+try {
+  powerMonitor.on("shutdown", shutdownAllSync);
+  powerMonitor.on("resume", () => {
+    // Uyku sonrasi ag degismis olabilir (okul <-> ev); eski MITM onbellegini temizle.
+    const store = loadStore();
+    if (store.network) {
+      store.network = null;
+      saveStore(store);
+      send("status", statusPayload());
+    }
+  });
+} catch { /* desteklenmiyor */ }
+process.on("SIGINT", () => { shutdownAllSync(); app.quit(); });
+process.on("SIGTERM", () => { shutdownAllSync(); app.quit(); });
 process.on("uncaughtException", (e) => {
   console.error(e);
-  try { stopCore(); } catch { /* yok */ }
+  pushLog("fatal", e.message || String(e));
+  try { stopCoreSync(); } catch { /* yok */ }
 });
 
 // ---------------------------------------------------------------------------
@@ -969,42 +1569,107 @@ process.on("uncaughtException", (e) => {
 
 ipcMain.handle("state", () => {
   const store = loadStore();
-  return Object.assign(statusPayload(), { profiles: store.profiles, locale: store.locale, remoteAt: store.remoteAt });
+  return Object.assign(statusPayload(), {
+    profiles: store.profiles,
+    locale: store.locale,
+    theme: store.theme,
+    selectedId: store.selectedId,
+    selectedProto: store.selectedProto,
+    remoteAt: store.remoteAt,
+  });
 });
+
 ipcMain.handle("set-locale", (_e, locale) => {
   const store = loadStore();
   store.locale = locale === "en" ? "en" : "tr";
   saveStore(store);
+  updateTrayMenu();
   return store.locale;
 });
-ipcMain.handle("set-tun", (_e, on) => {
+
+ipcMain.handle("set-theme", (_e, theme) => {
+  const next = theme === "light" ? "light" : "dark";
   const store = loadStore();
-  store.tunMode = Boolean(on);
+  store.theme = next;
   saveStore(store);
+  if (win && !win.isDestroyed()) {
+    const c = themeChromeColors(next);
+    win.setBackgroundColor(c.bg);
+    if (process.platform === "win32" && typeof win.setTitleBarOverlay === "function") {
+      try { win.setTitleBarOverlay({ color: c.bg, symbolColor: c.symbol, height: 44 }); } catch { /* yok */ }
+    }
+  }
+  return next;
+});
+
+ipcMain.handle("set-selection", (_e, selectedId, selectedProto) => {
+  const store = loadStore();
+  if (selectedId !== undefined) store.selectedId = selectedId ? String(selectedId) : null;
+  if (["auto", "xh", "direct", "upg", "ws", "grpc"].includes(selectedProto)) store.selectedProto = selectedProto;
+  saveStore(store);
+  return { selectedId: store.selectedId, selectedProto: store.selectedProto };
+});
+
+ipcMain.handle("set-tun", async (_e, on) => {
+  const want = Boolean(on);
+  const store = loadStore();
+  const prev = Boolean(store.tunMode);
+  const wasRunning = Boolean(child);
+  const prevActiveId = activeId;
+  store.tunMode = want;
+  saveStore(store);
+  if (wasRunning && prev !== want && prevActiveId) {
+    try {
+      return await startCore(prevActiveId, "auto");
+    } catch (e) {
+      const s = loadStore();
+      s.tunMode = prev;
+      saveStore(s);
+      send("status", statusPayload());
+      throw new Error(e.code === "NEED_ADMIN" ? `NEED_ADMIN:${e.message}` : e.message);
+    }
+  }
   const payload = statusPayload();
   send("status", payload);
   return payload;
 });
+
 ipcMain.handle("add-profile", (_e, text) => addFromText(text));
-ipcMain.handle("remove-profile", (_e, id) => {
+
+ipcMain.handle("remove-profile", async (_e, id) => {
   const store = loadStore();
-  if (activeId === id) stopCore();
+  if (activeId === id) await stopCore();
   store.profiles = store.profiles.filter((p) => p.id !== id);
+  if (store.selectedId === id) store.selectedId = store.profiles[0] ? store.profiles[0].id : null;
   saveStore(store);
   return store.profiles;
 });
+
+ipcMain.handle("clear-subscription", async () => {
+  const store = loadStore();
+  if (activeId && store.profiles.some((p) => p.id === activeId && p.source === "remote")) {
+    await stopCore();
+  }
+  store.subscription = null;
+  store.remoteAt = null;
+  store.profiles = store.profiles.filter((p) => p.source === "local");
+  saveStore(store);
+  return { profiles: store.profiles, subscription: "" };
+});
+
 ipcMain.handle("connect", async (_e, id, transport) => {
   try {
     return await startCore(id, transport);
   } catch (e) {
-    // IPC hata kodunu tasimaz; mesajin basina ekle.
     throw new Error(e.code === "NEED_ADMIN" ? `NEED_ADMIN:${e.message}` : e.message);
   }
 });
-ipcMain.handle("disconnect", () => {
-  stopCore();
+
+ipcMain.handle("disconnect", async () => {
+  await stopCore();
   return statusPayload();
 });
+
 ipcMain.handle("launch-browser", () => {
   const exe = findBrowser();
   if (!exe) return { ok: false, error: "Chrome/Edge bulunamadı" };
@@ -1018,25 +1683,44 @@ ipcMain.handle("launch-browser", () => {
   spawn(exe, args, { detached: true, stdio: "ignore", windowsHide: false }).unref();
   return { ok: true, browser: path.basename(exe) };
 });
+
 ipcMain.handle("refresh-vlist", () => pullSubscription());
+
 ipcMain.handle("copy", (_e, text) => {
   clipboard.writeText(String(text || ""));
   return true;
 });
-ipcMain.handle("relaunch-admin", () => {
+
+ipcMain.handle("copy-logs", () => {
+  const store = loadStore();
+  const header = [
+    `Aether v${app.getVersion()} (${process.platform} / ${detectDesktopEnv()})`,
+    `Mode: ${tunActive ? "TUN" : "Proxy"} | Running: ${Boolean(child)} | ExitIP: ${lastExitIp || "-"}`,
+    `Network: ${store.network ? (store.network.mitm ? `MITM (${store.network.issuer || "?"})` : "Normal") : "Unknown"}`,
+    "---",
+  ].join("\n");
+  const full = `${header}\n${logRing.join("\n") || "(henüz kayıt yok)"}`;
+  clipboard.writeText(full);
+  return { count: logRing.length };
+});
+
+ipcMain.handle("relaunch-admin", async () => {
   if (process.platform !== "win32") return false;
-  const args = process.argv.slice(1).map((a) => `'${a.replace(/'/g, "''")}'`).join(",");
-  const cmd = `Start-Process -FilePath '${process.execPath.replace(/'/g, "''")}' -Verb RunAs${args ? ` -ArgumentList ${args}` : ""}`;
-  // Yeni (yonetici) surec tek-ornek kilidini alabilsin.
+  await stopCore();
+  const userDataDir = app.getPath("userData");
+  const forwarded = process.argv.slice(1).filter((a) => !a.startsWith("--aether-data-dir="));
+  forwarded.push(`--aether-data-dir=${userDataDir}`);
+  const args = forwarded.map((a) => `'${a.replace(/'/g, "''")}'`).join(",");
+  const wd = path.dirname(process.execPath).replace(/'/g, "''");
+  const cmd = `Start-Process -FilePath '${process.execPath.replace(/'/g, "''")}' -WorkingDirectory '${wd}' -Verb RunAs -ArgumentList ${args}`;
   app.releaseSingleInstanceLock();
   try {
     execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { windowsHide: true, timeout: 60000 });
   } catch {
     app.requestSingleInstanceLock();
-    return false; // kullanici UAC'yi reddetti
+    return false;
   }
-  shutdownAll();
+  shutdownAllSync();
   app.quit();
   return true;
 });
-

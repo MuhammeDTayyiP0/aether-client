@@ -50,15 +50,25 @@ jobs:
       - name: Check generated configs with core
         run: |
           set -euo pipefail
+          VENC=$(resources/bin/linux/aether-xray vlessenc | grep -i 'encryption' | grep -Eo 'mlkem768x25519plus\.[A-Za-z0-9._+/=-]+' | head -n 1)
+          RPUB=$(resources/bin/linux/aether-xray x25519 | sed -nE 's/^([Pp]assword|[Pp]ublic[[:space:]]*[Kk]ey)[^:]*:[[:space:]]*([^[:space:]]+).*/\2/p' | head -n 1)
+          export VENC RPUB
           node -e '
             const fs = require("fs"); const L = require("./src/links");
             const link = "vless://00000000-0000-4000-8000-000000000000@vpn.example.com:443?type=httpupgrade&host=vpn.example.com&path=%2Fp-upg&security=tls&sni=vpn.example.com&alpn=http%2F1.1#t";
             const [p] = L.parseSubscription(link);
-            const xh = "vless://00000000-0000-4000-8000-000000000000@vpn.example.com:443?type=xhttp&host=vpn.example.com&path=%2Fp-xh&mode=packet-up&security=tls&sni=vpn.example.com#x";
+            const wsEd = "vless://00000000-0000-4000-8000-000000000000@vpn.example.com:443?type=ws&host=vpn.example.com&path=%2Fp%3Fed%3D2048&security=tls&sni=vpn.example.com&alpn=http%2F1.1#w";
+            const [pws] = L.parseSubscription(wsEd);
+            const real = `vless://00000000-0000-4000-8000-000000000000@203.0.113.10:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=${encodeURIComponent(process.env.RPUB)}&sid=0123456789abcdef&type=tcp#r`;
+            const [pr] = L.parseSubscription(real);
+            const extra = encodeURIComponent(JSON.stringify({ xPaddingBytes: "100-500", xmux: { maxConcurrency: "16-32", hKeepAlivePeriod: 30 } }));
+            const xh = `vless://00000000-0000-4000-8000-000000000000@vpn.example.com:443?encryption=${encodeURIComponent(process.env.VENC)}&type=xhttp&host=vpn.example.com&path=%2Fp-xh&mode=packet-up&extra=${extra}&security=tls&sni=vpn.example.com#x`;
             const [px] = L.parseSubscription(xh);
             for (const tun of [false, true]) for (const insecure of [false, true]) {
               const opts = { tun, insecure, uplink: tun ? null : { server: "10.0.0.1", server_port: 8080 }, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray" };
               fs.writeFileSync(`cfg-${tun}-${insecure}.json`, JSON.stringify(L.buildCoreConfig(p.outbound, opts)));
+              fs.writeFileSync(`cfg-ws-${tun}-${insecure}.json`, JSON.stringify(L.buildCoreConfig(pws.outbound, opts)));
+              fs.writeFileSync(`cfg-real-${tun}-${insecure}.json`, JSON.stringify(L.buildCoreConfig(pr.outbound, opts)));
               fs.writeFileSync(`cfg-xh-${tun}-${insecure}.json`, JSON.stringify(L.buildCoreConfig(px.outbound, opts)));
             }
             fs.writeFileSync("xray-pin.json", JSON.stringify(L.buildXrayConfig(px.outbound, { pins: ["1dfc1605fbad358d8bc844f76d15203fac9ca5c1a79fd4857ffaf2864fbebf96"], uplink: { server: "10.0.0.1", server_port: 8080 }, socksPort: 17891 })));
@@ -124,11 +134,17 @@ jobs:
           VER="${SING_BOX_VERSION}"
           mkdir -p resources/bin/win build
           curl -fsSL -o win.zip "https://github.com/SagerNet/sing-box/releases/download/v${VER}/sing-box-${VER}-windows-amd64.zip"
-          unzip -j win.zip "*/sing-box.exe" -d resources/bin/win
-          mv resources/bin/win/sing-box.exe resources/bin/win/aether-core.exe
           curl -fsSL -o xray.zip "https://github.com/XTLS/Xray-core/releases/download/v${XRAY_VERSION}/Xray-windows-64.zip"
-          unzip -o -j xray.zip xray.exe -d resources/bin/win
-          mv resources/bin/win/xray.exe resources/bin/win/aether-xray.exe
+          python -c '
+          import zipfile, shutil
+          def extract(zpath, fname, dst):
+              with zipfile.ZipFile(zpath) as z:
+                  hit = next(n for n in z.namelist() if n == fname or n.endswith("/" + fname))
+                  with z.open(hit) as src, open(dst, "wb") as out:
+                      shutil.copyfileobj(src, out)
+          extract("win.zip", "sing-box.exe", "resources/bin/win/aether-core.exe")
+          extract("xray.zip", "xray.exe", "resources/bin/win/aether-xray.exe")
+          '
           curl -fsSL -A "Mozilla/5.0" -o wintun.zip https://www.wintun.net/builds/wintun-0.14.1.zip
           python packaging/fetch_wintun.py wintun.zip resources/bin/win/wintun.dll
           python packaging/make_icon.py build/icon.png

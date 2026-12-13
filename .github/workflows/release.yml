@@ -73,6 +73,7 @@ jobs:
             }
             fs.writeFileSync("xray-pin.json", JSON.stringify(L.buildXrayConfig(px.outbound, { pins: ["1dfc1605fbad358d8bc844f76d15203fac9ca5c1a79fd4857ffaf2864fbebf96"], uplink: { server: "10.0.0.1", server_port: 8080 }, socksPort: 17891 })));
             fs.writeFileSync("xray-plain.json", JSON.stringify(L.buildXrayConfig(px.outbound, { pins: [], uplink: null, socksPort: 17891 })));
+            fs.writeFileSync("xray-reality.json", JSON.stringify(L.buildXrayConfig(pr.outbound, { pins: [], uplink: null, socksPort: 17891 })));
           '
           for f in cfg-*.json; do resources/bin/linux/aether-core check -c "$f"; done
           for f in xray-*.json; do resources/bin/linux/aether-xray run -test -c "$f"; done

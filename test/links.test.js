@@ -191,18 +191,24 @@ test("vless encryption + xhttp extra + clean IP ayristirma ve xray config", () =
 const [realityNode] = L.parseSubscription(
   `vless://${UUID}@203.0.113.10:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=TEST_PBK_KEY&sid=0123456789abcdef&type=tcp#Direkt%20IP`,
 );
-test("direkt IP reality ayristirma ve sing-box config (insecure eklenmez)", () => {
+test("direkt IP reality ayristirma ve xray config (X25519MLKEM768 uyumu)", () => {
   assert.ok(L.isReality(realityNode.outbound));
-  assert.ok(!L.needsXray(realityNode.outbound));
+  assert.ok(L.needsXray(realityNode.outbound), "Reality Xray 26.9.9 cekirdegiyle calismali");
   assert.strictEqual(realityNode.meta.net, "reality");
   assert.strictEqual(realityNode.meta.encrypted, true);
   assert.strictEqual(realityNode.outbound.server, "203.0.113.10");
   assert.strictEqual(realityNode.outbound.server_port, 8443);
   assert.strictEqual(realityNode.outbound.flow, "xtls-rprx-vision");
-  assert.strictEqual(realityNode.outbound.tls.reality.public_key, "TEST_PBK_KEY");
-  assert.strictEqual(realityNode.outbound.tls.reality.short_id, "0123456789abcdef");
-  const cfg = L.buildCoreConfig(realityNode.outbound, { tun: false, insecure: true, uplink: null, localPort: 17890 });
-  assert.ok(!("insecure" in cfg.outbounds[0].tls), "Reality TLS bloguna insecure eklenmemeli");
+  const x = L.buildXrayConfig(realityNode.outbound, { pins: [], uplink: null, socksPort: 17891 });
+  assert.strictEqual(x.outbounds[0].settings.vnext[0].users[0].flow, "xtls-rprx-vision");
+  assert.strictEqual(x.outbounds[0].streamSettings.network, "tcp");
+  assert.strictEqual(x.outbounds[0].streamSettings.security, "reality");
+  assert.strictEqual(x.outbounds[0].streamSettings.realitySettings.publicKey, "TEST_PBK_KEY");
+  assert.strictEqual(x.outbounds[0].streamSettings.realitySettings.shortId, "0123456789abcdef");
+  assert.strictEqual(x.outbounds[0].streamSettings.realitySettings.serverName, "www.microsoft.com");
+  const cfg = L.buildCoreConfig(realityNode.outbound, { tun: true, insecure: true, uplink: null, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray.exe" });
+  assert.deepStrictEqual(cfg.outbounds[0], { type: "socks", tag: "proxy", server: "127.0.0.1", server_port: 17891, version: "5" });
+  assert.ok(!cfg.route.rules.some((r) => r.network === "udp" && r.port === 443 && r.action === "reject"), "Reality'de QUIC reddedilmemeli");
 });
 
 test("kardes hat secimi: Cloudflare <-> Direkt IP (Reality)", () => {

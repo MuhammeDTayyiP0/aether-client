@@ -265,6 +265,7 @@ const TRANSPORT_FOR = { xh: "xhttp", direct: "reality", upg: "httpupgrade", ws: 
 
 function needsXray(outbound) {
   if (!outbound) return false;
+  if (isReality(outbound)) return true;
   if (outbound.transport && outbound.transport.type === "xhttp") return true;
   if (outbound.type === "vless" && outbound.encryption && outbound.encryption !== "none") return true;
   return false;
@@ -326,7 +327,9 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     },
   };
   // QUIC (udp/443) XHTTP'nin kucuk POST'larina bolunurse tarayici takilir; reddedilince aninda TCP'ye duser.
-  if (viaXray) cfg.route.rules.push({ network: "udp", port: 443, action: "reject" });
+  if (outbound && outbound.transport && outbound.transport.type === "xhttp") {
+    cfg.route.rules.push({ network: "udp", port: 443, action: "reject" });
+  }
   if (tun) {
     cfg.inbounds.unshift({
       type: "tun", tag: "tun-in", interface_name: "aether-tun",
@@ -360,15 +363,17 @@ function xrayPins(outbound, network) {
   return linkPins;
 }
 
-// Xray: 127.0.0.1:socksPort SOCKS -> VLESS XHTTP (veya VLESS Encryption). SSL denetimi (MITM)
-// olan agda allowInsecure Xray 26'da kaldirildigi icin sertifika pinlenir.
+// Xray: 127.0.0.1:socksPort SOCKS -> VLESS XHTTP / VLESS Encryption / VLESS Reality.
+// Reality Xray 26.9.8+ ile X25519MLKEM768 ister (sing-box 1.14.2 uyumsuz); bu yuzden
+// Reality hatlari da gomulu Xray 26.9.9 cekirdegiyle calisir.
 function buildXrayConfig(outbound, { pins, uplink, socksPort }) {
   const t = outbound.transport || {};
   const tls = outbound.tls;
-  const netType = t.type || "xhttp";
+  const reality = isReality(outbound);
+  const netType = reality ? (t.type || "tcp") : (t.type || "xhttp");
   const stream = {
     network: netType,
-    security: tls ? "tls" : "none",
+    security: reality ? "reality" : (tls ? "tls" : "none"),
   };
   if (netType === "xhttp") {
     stream.xhttpSettings = { path: t.path || "/", host: t.host || outbound.server, mode: t.mode || "packet-up" };
@@ -381,7 +386,14 @@ function buildXrayConfig(outbound, { pins, uplink, socksPort }) {
   } else if (netType === "grpc") {
     stream.grpcSettings = { serviceName: t.service_name || "" };
   }
-  if (tls) {
+  if (reality) {
+    stream.realitySettings = {
+      serverName: tls.server_name || outbound.server,
+      fingerprint: (tls.utls && tls.utls.fingerprint) || "chrome",
+      publicKey: tls.reality.public_key,
+      shortId: tls.reality.short_id || "",
+    };
+  } else if (tls) {
     stream.tlsSettings = {
       serverName: tls.server_name || outbound.server,
       fingerprint: (tls.utls && tls.utls.fingerprint) || "chrome",

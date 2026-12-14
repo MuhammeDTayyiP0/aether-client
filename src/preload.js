@@ -15,6 +15,7 @@ contextBridge.exposeInMainWorld("aether", {
   refreshVlist: () => ipcRenderer.invoke("refresh-vlist"),
   copy: (text) => ipcRenderer.invoke("copy", text),
   copyLogs: () => ipcRenderer.invoke("copy-logs"),
+  installTunService: () => ipcRenderer.invoke("install-tun-service"),
   relaunchAdmin: () => ipcRenderer.invoke("relaunch-admin"),
   onStatus: (fn) => {
     ipcRenderer.on("status", (_e, payload) => fn(payload));

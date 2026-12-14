@@ -1314,11 +1314,31 @@ html[data-os="win32"] .stage-topbar {
 
 .proxy-assist {
   width: 100%;
-  max-width: 390px;
+  max-width: 440px;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
+}
+
+.assist-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+}
+
+.assist-btn-primary {
+  background: var(--sage-soft);
+  border-color: var(--sage-line);
+  color: var(--sage-text);
+}
+
+.assist-btn-primary:hover:not(:disabled) {
+  background: var(--sage-soft);
+  border-color: var(--sage-dot);
+  color: var(--text-primary);
 }
 
 .proxy-assist-note {

@@ -337,6 +337,14 @@ test("Linux mount & AppImage FUSE root erisim tespiti", () => {
   assert.strictEqual(L.isMountNoExec("/var/tmp/aether-tun-1000", mounts), false);
 });
 
+test("Linux sifresiz TUN kurulum betigi setcap ve rp_filter=2 icerir", () => {
+  const script = L.buildTunInstallScript("/usr/local/lib/aether/aether-core");
+  assert.ok(script.includes("cap_net_admin,cap_net_bind_service+ep"));
+  assert.ok(script.includes("/usr/local/lib/aether/aether-core"));
+  assert.ok(script.includes("99-aether-vpn.conf"));
+  assert.ok(script.includes("net.ipv4.conf.all.rp_filter = 2"));
+});
+
 test("pkexec cikis kodlari siniflandirmasi (126 iptal, 127 polkit)", () => {
   const c126 = L.classifyPkexecExit(126, "Error executing command as another user: Request dismissed", false);
   assert.strictEqual(c126.code, "AUTH_CANCELLED");

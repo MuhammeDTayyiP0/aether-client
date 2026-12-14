@@ -3,6 +3,7 @@
 // Electron'a bagli degil; node ile test edilebilir.
 const crypto = require("crypto");
 const net = require("net");
+const path = require("path");
 
 const LINK_SCHEMES = ["vless://", "trojan://", "vmess://"];
 const DIRECT_DOMAINS = ["gov.tr", "edu.tr", "k12.tr"];
@@ -644,6 +645,30 @@ function buildPkexecWrapper() {
   ].join("\n");
 }
 
+// Linux AppImage/tar.gz icin tek seferlik sifresiz TUN kurulum betigi (pkexec ile 1 kez calisir).
+// Cekirdegi root sahipligindeki sabit bir yola kurar, yalnizca cap_net_admin + cap_net_bind_service verir
+// ve siki rp_filter=1 olan dagitimlarda TUN yonlendirmesi icin gevsek moda (2) alir.
+function buildTunInstallScript(destPath = "/usr/local/lib/aether/aether-core") {
+  const dir = path.posix.dirname(destPath);
+  return [
+    "set -eu",
+    'SETCAP=$(command -v setcap 2>/dev/null || true)',
+    '[ -z "$SETCAP" ] && [ -x /usr/sbin/setcap ] && SETCAP=/usr/sbin/setcap',
+    '[ -z "$SETCAP" ] && [ -x /sbin/setcap ] && SETCAP=/sbin/setcap',
+    'if [ -z "$SETCAP" ]; then echo "SETCAP_MISSING" >&2; exit 41; fi',
+    `install -d -m 0755 -o root -g root "${dir}"`,
+    `install -m 0755 -o root -g root "$1" "${destPath}.new"`,
+    `"$SETCAP" cap_net_admin,cap_net_bind_service+ep "${destPath}.new"`,
+    `mv -f "${destPath}.new" "${destPath}"`,
+    "if [ -d /etc/sysctl.d ]; then",
+    '  printf "# Aether VPN TUN policy routing (RFC 3704 loose rp_filter)\\nnet.ipv4.conf.all.rp_filter = 2\\nnet.ipv4.conf.default.rp_filter = 2\\n" > /etc/sysctl.d/99-aether-vpn.conf',
+    "  chmod 0644 /etc/sysctl.d/99-aether-vpn.conf",
+    "fi",
+    '[ -w /proc/sys/net/ipv4/conf/all/rp_filter ] && { printf "2" > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true; }',
+    '[ -w /proc/sys/net/ipv4/conf/default/rp_filter ] && { printf "2" > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true; }',
+  ].join("\n");
+}
+
 function classifyPkexecExit(code, stderr, authConfirmed) {
   if (authConfirmed) return null;
   const low = String(stderr || "").toLowerCase();
@@ -744,6 +769,7 @@ module.exports = {
   PKEXEC_AUTH_MARKER,
   buildCoreConfig,
   buildPkexecWrapper,
+  buildTunInstallScript,
   buildXrayConfig,
   classifyPkexecExit,
   fallbackCandidates,

@@ -45,7 +45,11 @@ const copy = {
     modeTitle: "Tünel Modu",
     protoTitle: "Hat / Protokol",
     tunOn: "Tüm sistem trafiği",
+    tunOnReady: "Tüm sistem · Şifresiz",
     tunOff: "Sistem proxy'si",
+    setupTun: "Şifresiz TUN Kur (1 kez)",
+    setupTunBusy: "Yetkilendiriliyor…",
+    switchTun: "Tam VPN'e (TUN) Geç",
     netOk: "Ağ: Normal",
     netMitm: "Ağ: SSL Denetimli",
     netUnknown: "Yerel Proxy",
@@ -147,7 +151,11 @@ const copy = {
     modeTitle: "Tunnel Mode",
     protoTitle: "Line / Protocol",
     tunOn: "All system traffic",
+    tunOnReady: "All system · Ready",
     tunOff: "System proxy",
+    setupTun: "Enable Passwordless TUN",
+    setupTunBusy: "Authorizing…",
+    switchTun: "Switch to Full VPN (TUN)",
     netOk: "Network: Normal",
     netMitm: "Network: SSL Inspected",
     netUnknown: "Local Proxy",
@@ -227,6 +235,8 @@ let exitIp = "";
 let latencyMs = 0;
 let tunMode = false;
 let tunArmed = false;
+let tunPasswordless = false;
+let canInstallTunService = false;
 let selectedProto = "auto";
 let network = null;
 let systemProxy = null;
@@ -335,7 +345,7 @@ function paint() {
   $("copyLogsText").textContent = T.logsBtn;
 
   // Sliding Segmented Mode Toggle
-  $("modeHint").textContent = tunMode ? T.tunOn : T.tunOff;
+  $("modeHint").textContent = tunMode ? (tunPasswordless ? T.tunOnReady : T.tunOn) : T.tunOff;
   $("modeSwitch").dataset.active = tunMode ? "tun" : "proxy";
   $("modeTun").classList.toggle("on", tunMode);
   $("modeProxy").classList.toggle("on", !tunMode);
@@ -440,6 +450,12 @@ function paint() {
   const proxyReason = systemProxy && systemProxy.reason ? systemProxy.reason : "";
   assistNote.hidden = !showProxyAssist || !proxyReason;
   assistNote.textContent = proxyReason;
+  const setupBtn = $("setupTunBtn");
+  const showInstall = showProxyAssist && canInstallTunService;
+  const showQuickTun = showProxyAssist && !showInstall && tunPasswordless;
+  setupBtn.hidden = !(showInstall || showQuickTun);
+  setupBtn.disabled = busy;
+  $("setupTunText").textContent = showInstall ? T.setupTun : T.switchTun;
 
   // Collapsible MITM notice
   const notice = $("netNotice");
@@ -558,6 +574,8 @@ function applyState(s) {
   latencyMs = s.latencyMs || 0;
   if (typeof s.tunMode !== "undefined") tunMode = Boolean(s.tunMode);
   if (typeof s.tunArmed !== "undefined") tunArmed = Boolean(s.tunArmed);
+  if (typeof s.tunPasswordless !== "undefined") tunPasswordless = Boolean(s.tunPasswordless);
+  if (typeof s.canInstallTunService !== "undefined") canInstallTunService = Boolean(s.canInstallTunService);
   if (s.network !== undefined) network = s.network;
   if (s.systemProxy !== undefined) systemProxy = s.systemProxy;
   if (s.subscription !== undefined) subscription = s.subscription;
@@ -729,6 +747,33 @@ $("ipBadge").addEventListener("click", async () => {
   await window.aether.copy(exitIp);
   $("ipValue").textContent = L().copied;
   setTimeout(paint, 1400);
+});
+
+$("setupTunBtn").addEventListener("click", async () => {
+  if (busy) return;
+  showErr(null);
+  if (canInstallTunService && !tunPasswordless) {
+    busy = true;
+    $("setupTunText").textContent = L().setupTunBusy;
+    $("setupTunBtn").disabled = true;
+    try {
+      await window.aether.installTunService();
+      const s = await window.aether.state();
+      applyState(s);
+    } catch (e) {
+      showErr(e.message || String(e));
+      busy = false;
+      paint();
+      return;
+    }
+    busy = false;
+    paint();
+    if (running && tunPasswordless) {
+      await setTun(true);
+    }
+    return;
+  }
+  await setTun(true);
 });
 
 $("launchBrowserBtn").addEventListener("click", async () => {

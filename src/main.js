@@ -20,6 +20,7 @@ const {
   PKEXEC_AUTH_MARKER,
   buildCoreConfig,
   buildPkexecWrapper,
+  buildTunInstallScript,
   buildXrayConfig,
   classifyPkexecExit,
   fallbackCandidates,
@@ -199,10 +200,16 @@ function systemProxySupportInfo() {
   }
   if (process.platform === "darwin") return { supported: false, reason: "macOS sistem proxy desteği sınırlı; TUN modu önerilir.", desktop: "darwin" };
   const de = detectDesktopEnv();
-  if (de === "gnome" || de === "kde") return { supported: true, reason: proxyNote || "", desktop: de };
+  if (de === "gnome" || de === "kde") {
+    return {
+      supported: true,
+      reason: proxyNote || "Linux'ta Proxy modu açık Firefox veya Flatpak/uygulamaları yönlendirmeyebilir. Tüm sistem için TUN önerilir.",
+      desktop: de,
+    };
+  }
   return {
     supported: false,
-    reason: `Bu masaüstünde (${de.toUpperCase()}) Chrome/tarayıcılar sistem proxy ayarını otomatik okumaz. Normal tarayıcılar için TUN modunu açın veya "İzole Tarayıcıyı Aç" kullanın.`,
+    reason: `Bu masaüstünde (${de.toUpperCase()}) tarayıcılar sistem proxy ayarını otomatik okumaz. Tüm sistem için TUN kullanın veya İzole Tarayıcıyı açın.`,
     desktop: de,
   };
 }
@@ -214,6 +221,7 @@ function send(channel, payload) {
 
 function statusPayload(extra) {
   const store = loadStore();
+  const elevated = isElevated();
   return Object.assign({
     running: Boolean(child),
     activeId,
@@ -227,6 +235,8 @@ function statusPayload(extra) {
     latencyMs: lastLatencyMs || 0,
     tunMode: Boolean(store.tunMode),
     tunArmed: Boolean(tunActive),
+    tunPasswordless: elevated,
+    canInstallTunService: process.platform === "linux" && !elevated && hasPkexec(),
     subscription: store.subscription ? maskSubscription(store.subscription.url) : "",
     network: store.network || null,
   }, extra || {});
@@ -565,6 +575,7 @@ public static class AetherWinInet {
       } finally {
         Marshal.FreeHGlobal(listPtr);
       }
+      InternetSetOptionW(IntPtr.Zero, 95, IntPtr.Zero, 0);
       InternetSetOptionW(IntPtr.Zero, 39, IntPtr.Zero, 0);
       InternetSetOptionW(IntPtr.Zero, 37, IntPtr.Zero, 0);
     } finally {
@@ -666,6 +677,8 @@ function kdeWriteOrder() {
 
 function reloadKdeProxy() {
   tryExec("dbus-send", ["--session", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
+  const kded = process.env.KDE_SESSION_VERSION === "5" ? "org.kde.kded5.reloadConfiguration" : "org.kde.kded6.reloadConfiguration";
+  tryExec("dbus-send", ["--session", "--type=signal", "/kded", kded]);
 }
 
 function setSystemdUserProxy(local) {
@@ -674,8 +687,7 @@ function setSystemdUserProxy(local) {
   }
   const httpUrl = `http://${local}`;
   const socksUrl = `socks5://${local}`;
-  return tryExec("systemctl", [
-    "--user", "set-environment",
+  const vars = [
     `http_proxy=${httpUrl}`,
     `https_proxy=${httpUrl}`,
     `all_proxy=${socksUrl}`,
@@ -684,7 +696,10 @@ function setSystemdUserProxy(local) {
     `HTTPS_PROXY=${httpUrl}`,
     `ALL_PROXY=${socksUrl}`,
     `NO_PROXY=${LINUX_NO_PROXY}`,
-  ]) !== null;
+  ];
+  const ok = tryExec("systemctl", ["--user", "set-environment", ...vars]) !== null;
+  tryExec("dbus-update-activation-environment", ["--systemd", ...vars]);
+  return ok;
 }
 
 function restoreSystemdUserProxy(saved) {
@@ -708,8 +723,10 @@ function applySystemProxy() {
   const local = `127.0.0.1:${LOCAL_PORT}`;
   if (process.platform === "win32") {
     snapshotSystemProxy();
-    const proxySpec = `http=${local};https=${local}`;
-    // Registry yedegi + WinINet PER_CONNECTION_OPTION (DefaultConnectionSettings + WPAD kapatma).
+    // Tekil host:port bicimi ("127.0.0.1:17890") WinINet, Chrome, Edge, Brave, Firefox ve Go/Electron
+    // uygulamalarinda HTTP/HTTPS/SOCKS icin "http=...;https=..." biciminden daha evrensel calisir.
+    const proxySpec = local;
+    // Registry yedegi + WinINet PER_CONNECTION_OPTION (DefaultConnectionSettings + WPAD kapatma + canlı bildirim).
     winRegSet("ProxyEnable", "REG_DWORD", 1);
     winRegSet("AutoDetect", "REG_DWORD", 0);
     winRegSet("ProxyServer", "REG_SZ", proxySpec);
@@ -1139,8 +1156,61 @@ function addFromText(raw) {
 }
 
 // ---------------------------------------------------------------------------
-// Yetki kontrolu (Windows fltmc + Linux root/setcap/pkexec)
+// Yetki kontrolu (Windows fltmc + Linux root/setcap/pkexec + tek seferlik kurulum)
 // ---------------------------------------------------------------------------
+
+const LINUX_SYSTEM_CORE = "/usr/local/lib/aether/aether-core";
+let bundledCoreHashCache = { path: "", hash: "" };
+
+function fileSha256(file) {
+  try {
+    return crypto.createHash("sha256").update(fs.readFileSync(file)).digest("hex");
+  } catch {
+    return "";
+  }
+}
+
+function bundledCoreHash() {
+  const p = corePath();
+  if (bundledCoreHashCache.path === p && bundledCoreHashCache.hash) return bundledCoreHashCache.hash;
+  const h = fileSha256(p);
+  if (h) bundledCoreHashCache = { path: p, hash: h };
+  return h;
+}
+
+function hasCapNetAdmin(file) {
+  if (process.platform !== "linux" || !file || !fs.existsSync(file)) return false;
+  for (const cmd of ["getcap", "/usr/sbin/getcap", "/sbin/getcap"]) {
+    const caps = tryExec(cmd, [file]);
+    if (caps && caps.includes("cap_net_admin")) return true;
+  }
+  return false;
+}
+
+function isLinuxRpFilterStrict() {
+  if (process.platform !== "linux") return false;
+  try {
+    return fs.readFileSync("/proc/sys/net/ipv4/conf/all/rp_filter", "utf8").trim() === "1";
+  } catch {
+    return false;
+  }
+}
+
+function findPasswordlessTunCore() {
+  if (process.platform !== "linux") return null;
+  // Siki rp_filter=1 aktifken setcap'li cekirdek sysctl degistiremez; pkexec veya 1 kez kurulum gerekir.
+  if (isLinuxRpFilterStrict()) return null;
+  const localBin = corePath();
+  if (hasCapNetAdmin(localBin)) return localBin;
+  try {
+    const st = fs.statSync(LINUX_SYSTEM_CORE);
+    if (st.isFile() && st.uid === 0 && (st.mode & 0o022) === 0 && hasCapNetAdmin(LINUX_SYSTEM_CORE)) {
+      const wantHash = bundledCoreHash();
+      if (wantHash && fileSha256(LINUX_SYSTEM_CORE) === wantHash) return LINUX_SYSTEM_CORE;
+    }
+  } catch { /* kurulu degil */ }
+  return null;
+}
 
 function isElevated() {
   if (process.platform === "win32") {
@@ -1157,13 +1227,58 @@ function isElevated() {
     }
   }
   if (typeof process.getuid === "function" && process.getuid() === 0) return true;
-  if (process.platform === "linux") {
-    for (const cmd of ["getcap", "/usr/sbin/getcap", "/sbin/getcap"]) {
-      const caps = tryExec(cmd, [corePath()]);
-      if (caps && caps.includes("cap_net_admin")) return true;
-    }
-  }
+  if (process.platform === "linux") return Boolean(findPasswordlessTunCore());
   return false;
+}
+
+function installLinuxPasswordlessTun() {
+  if (process.platform !== "linux") return Promise.reject(new Error("Yalnızca Linux için desteklenir."));
+  if (!hasPkexec()) return Promise.reject(new Error("pkexec bulunamadı."));
+  const bin = corePath();
+  if (!fs.existsSync(bin)) return Promise.reject(new Error("Çekirdek bulunamadı."));
+  let stagedBin;
+  try {
+    stagedBin = stageExecForRoot(bin, readLinuxMounts(), "cekirdegi");
+  } catch (e) {
+    return Promise.reject(e);
+  }
+  return new Promise((resolve, reject) => {
+    const proc = spawn("pkexec", ["sh", "-c", buildTunInstallScript(LINUX_SYSTEM_CORE), "_", stagedBin], {
+      cwd: "/",
+      stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+    });
+    let stderr = "";
+    let done = false;
+    const finish = (err, res) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      if (err) reject(err);
+      else resolve(res);
+    };
+    const timer = setTimeout(() => {
+      try { proc.kill("SIGTERM"); } catch { /* yok */ }
+      finish(new Error("Yönetici yetkilendirmesi zaman aşımına uğradı."));
+    }, PKEXEC_AUTH_TIMEOUT_MS);
+    proc.stderr.on("data", (d) => { stderr += d.toString(); });
+    proc.on("error", (e) => finish(e));
+    proc.on("close", (code) => {
+      if (code === 0) {
+        bundledCoreHashCache = { path: "", hash: "" };
+        pushLog("tun", `sifresiz TUN yetkisi kuruldu (${LINUX_SYSTEM_CORE})`);
+        send("status", statusPayload());
+        finish(null, { ok: true, tunPasswordless: isElevated() });
+        return;
+      }
+      if (code === 41 || stderr.includes("SETCAP_MISSING")) {
+        finish(new Error("Sistemde 'setcap' (libcap) aracı bulunamadı. Standart TUN modunu kullanabilirsiniz."));
+        return;
+      }
+      const classified = classifyPkexecExit(code, stderr, false);
+      finish(new Error(classified ? classified.message : `Kurulum başarısız (kod ${code ?? "?"})`));
+    });
+  });
 }
 
 function hasPkexec() {
@@ -1758,6 +1873,7 @@ async function startCore(id, transport) {
 
   const isTun = Boolean(store.tunMode);
   let usePkexec = false;
+  let coreBin = bin;
   if (isTun) {
     if (process.platform === "win32") {
       if (!fs.existsSync(path.join(path.dirname(bin), "wintun.dll"))) {
@@ -1768,14 +1884,22 @@ async function startCore(id, transport) {
         e.code = "NEED_ADMIN";
         throw e;
       }
-    } else if (!isElevated()) {
-      if (hasPkexec()) {
+    } else if (process.platform === "linux") {
+      const pwCore = (typeof process.getuid === "function" && process.getuid() === 0) ? bin : findPasswordlessTunCore();
+      if (pwCore) {
+        coreBin = pwCore;
+        pushLog("tun", `sifresiz TUN cekirdegi kullaniliyor: ${coreBin}`);
+      } else if (hasPkexec()) {
         usePkexec = true;
       } else {
         const e = new Error(`TUN modu yönetici yetkisi ister. Alternatif: sudo setcap cap_net_admin,cap_net_bind_service+ep "${bin}"`);
         e.code = "NEED_ADMIN";
         throw e;
       }
+    } else if (!isElevated()) {
+      const e = new Error("TUN modu yönetici yetkisi ister.");
+      e.code = "NEED_ADMIN";
+      throw e;
     }
   }
 
@@ -1800,7 +1924,7 @@ async function startCore(id, transport) {
       send("status", statusPayload({ connectingNote: `Yedek hat deneniyor: ${candidate.name}` }));
     }
     try {
-      return await startSingleProfile(candidate, { seq, isTun, usePkexec, bin, xbin, uplink });
+      return await startSingleProfile(candidate, { seq, isTun, usePkexec, bin: coreBin, xbin, uplink });
     } catch (e) {
       if ((e && e.cancelled) || seq !== connectSeq) throw new Error("iptal edildi");
       lastErr = e;
@@ -2102,13 +2226,17 @@ ipcMain.handle("copy-logs", () => {
   const store = loadStore();
   const header = [
     `Aether v${app.getVersion()} (${process.platform} / ${detectDesktopEnv()})`,
-    `Mode: ${tunActive ? "TUN" : "Proxy"} | Running: ${Boolean(child)} | ExitIP: ${lastExitIp || "-"}`,
+    `Mode: ${tunActive ? "TUN" : "Proxy"} | Running: ${Boolean(child)} | ExitIP: ${lastExitIp || "-"} | PasswordlessTUN: ${isElevated()}`,
     `Network: ${store.network ? (store.network.mitm ? `MITM (${store.network.issuer || "?"})` : "Normal") : "Unknown"}`,
     "---",
   ].join("\n");
   const full = `${header}\n${logRing.join("\n") || "(henüz kayıt yok)"}`;
   clipboard.writeText(full);
   return { count: logRing.length };
+});
+
+ipcMain.handle("install-tun-service", async () => {
+  return installLinuxPasswordlessTun();
 });
 
 ipcMain.handle("relaunch-admin", async () => {

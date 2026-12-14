@@ -28,3 +28,6 @@ linux:
   executableName: aether
   maintainer: Aether <aether@local>
   artifactName: aether-${version}-linux-amd64.${ext}
+deb:
+  afterInstall: packaging/linux/after-install.sh
+  afterRemove: packaging/linux/after-remove.sh

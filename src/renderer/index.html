@@ -204,15 +204,24 @@
             <!-- Contextual Proxy Assist / Isolated Browser Strip -->
             <div class="proxy-assist" id="browserRow" hidden>
               <p class="proxy-assist-note" id="proxyAssistNote" hidden></p>
-              <button type="button" class="assist-btn" id="launchBrowserBtn">
-                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <circle cx="10" cy="10" r="7.5" />
-                  <line x1="2.5" y1="10" x2="17.5" y2="10" />
-                  <path d="M10 2.5a11.4 11.4 0 0 1 3 7.5 11.4 11.4 0 0 1-3 7.5 11.4 11.4 0 0 1-3-7.5 11.4 11.4 0 0 1 3-7.5z" />
-                </svg>
-                <span id="launchBrowserText">İzole Tarayıcıyı Aç</span>
-                <span class="assist-tag" id="browserTag">Proxy</span>
-              </button>
+              <div class="assist-actions">
+                <button type="button" class="assist-btn assist-btn-primary" id="setupTunBtn" hidden>
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M10 2.5L4.2 5.2v4.5c0 3.7 2.45 6.9 5.8 7.9 3.35-1 5.8-4.2 5.8-7.9V5.2L10 2.5z" />
+                    <path d="M7.6 10.1l1.7 1.7 3.2-3.4" />
+                  </svg>
+                  <span id="setupTunText">Şifresiz TUN Kur</span>
+                </button>
+                <button type="button" class="assist-btn" id="launchBrowserBtn">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <circle cx="10" cy="10" r="7.5" />
+                    <line x1="2.5" y1="10" x2="17.5" y2="10" />
+                    <path d="M10 2.5a11.4 11.4 0 0 1 3 7.5 11.4 11.4 0 0 1-3 7.5 11.4 11.4 0 0 1-3-7.5 11.4 11.4 0 0 1 3-7.5z" />
+                  </svg>
+                  <span id="launchBrowserText">İzole Tarayıcıyı Aç</span>
+                  <span class="assist-tag" id="browserTag">Proxy</span>
+                </button>
+              </div>
             </div>
           </div>
         </section>

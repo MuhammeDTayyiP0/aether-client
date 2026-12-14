@@ -16,17 +16,24 @@ const tls = require("tls");
 const crypto = require("crypto");
 const { spawn, execFileSync } = require("child_process");
 const {
+  PKEXEC_AUTH_MARKER,
   buildCoreConfig,
+  buildPkexecWrapper,
   buildXrayConfig,
+  classifyPkexecExit,
   fallbackCandidates,
+  formatPowerShellArgList,
   hasLinkScheme,
+  isMountNoExec,
   isReality,
   makeProfile,
   migrateSubscriptionUrl,
+  needsRootStaging,
   needsXray,
   normalizeSubscription,
   parseIp,
   parseLink,
+  parseProcMounts,
   parseSubscription,
   pickProfile,
   proxyOutboundFromConfig,
@@ -41,6 +48,7 @@ if (dataDirArg) {
     try { app.setPath("userData", customDir); } catch { /* yoksay */ }
   }
 }
+const autoConnectOnLaunch = process.argv.includes("--aether-auto-connect");
 
 // Tek ornek kilidi: ikinci ornek HICBIR hook (before-quit, whenReady) kaydedilmeden cikmali;
 // aksi halde birinci ornegin aktif VPN'ini ve proxy-prev.json'unu siler.
@@ -51,6 +59,8 @@ if (!gotLock) {
 }
 
 const LOCAL_PORT = 17890;
+const PKEXEC_AUTH_TIMEOUT_MS = 90000;
+const CORE_PORT_TIMEOUT_MS = 10000;
 const DEFAULT_SERVER = "12bmuminleri.geldesat.com";
 const LEGACY_SERVERS = ["vpn.geldesat.com"];
 // Ana alan adi engellenirse yalnizca kendi sunucumuz icin bu aynadan abonelik denenir.
@@ -240,10 +250,10 @@ function extractCoreError(buf) {
   const lines = String(buf || "")
     .split(/\r?\n/)
     .map((l) => stripAnsi(l))
-    .filter(Boolean);
+    .filter((l) => l && l !== PKEXEC_AUTH_MARKER);
   // Xray acilis banner'i ("Xray 26.9.9 ... started") hata degildir; gercek hata satirlarini sec.
   const errLines = lines.filter((l) => (
-    /error|fatal|failed|denied|refused|reset|invalid|panic|unable|cannot|wintun|address already in use|not permitted/i.test(l)
+    /error|fatal|failed|denied|refused|reset|invalid|panic|unable|cannot|wintun|address already in use|not permitted|file exists|no such device|busy/i.test(l)
     && !/^Xray\s+\d/i.test(l)
     && !/started$/i.test(l)
   ));
@@ -261,7 +271,22 @@ function friendlyErr(e) {
   if (s.includes("certificate") || s.includes("x509") || s.includes("self-signed") || s.includes("self signed")) {
     return "Sunucu sertifikası doğrulanamadı. Ağ SSL denetimi yapıyor olabilir; Yenile'ye basıp tekrar deneyin.";
   }
-  if (s.includes("operation not permitted") || s.includes("access is denied") || s.includes("erişim engellendi") || s.includes("pkexec") || s.includes("dismissed")) {
+  if (s.includes("yönetici şifresi iptal") || s.includes("dismissed")) {
+    return "Yönetici şifresi iptal edildi.";
+  }
+  if (s.includes("no authentication agent") || s.includes("polkit yetki aracı")) {
+    return "Polkit yetki aracı bulunamadı. Masaüstü yetki servisini etkinleştirin veya terminalden setcap uygulayın.";
+  }
+  if (s.includes("yönetici şifresi zaman aşım")) {
+    return "Yönetici şifresi zaman aşımına uğradı.";
+  }
+  if (s.includes("cannot assign requested address") || s.includes("eafnosupport")) {
+    return "TUN ağ adresi atanamadı (sistemde IPv6 kapalı olabilir). Log Kopyala ile ayrıntıyı kontrol edin.";
+  }
+  if (s.includes("file exists") && (s.includes("tun") || s.includes("aether-tun"))) {
+    return "Önceki TUN arayüzü (aether-tun) hâlâ açık. Birkaç saniye bekleyip tekrar deneyin.";
+  }
+  if (s.includes("operation not permitted") || s.includes("access is denied") || s.includes("erişim engellendi")) {
     return "TUN modu yönetici yetkisi ister.";
   }
   if (s.includes("reality verification failed")) {
@@ -274,6 +299,11 @@ function friendlyErr(e) {
     return "Tünel zaman aşımı: bu hat ağda engelleniyor olabilir. XHTTP veya başka bir protokol deneyin.";
   }
   return raw.length > 260 ? `${raw.slice(0, 260)}…` : raw;
+}
+
+function isFatalTunError(raw) {
+  const s = String(raw || "").toLowerCase();
+  return /operation not permitted|permission denied|access is denied|wintun|cannot assign requested address|eafnosupport|file exists|device or resource busy|no such device|address already in use|eaddrinuse|invalid.*tun|polkit|dismissed/.test(s);
 }
 
 // ---------------------------------------------------------------------------
@@ -1060,14 +1090,113 @@ function isElevated() {
   }
   if (typeof process.getuid === "function" && process.getuid() === 0) return true;
   if (process.platform === "linux") {
-    const caps = tryExec("getcap", [corePath()]);
-    if (caps && caps.includes("cap_net_admin")) return true;
+    for (const cmd of ["getcap", "/usr/sbin/getcap", "/sbin/getcap"]) {
+      const caps = tryExec(cmd, [corePath()]);
+      if (caps && caps.includes("cap_net_admin")) return true;
+    }
   }
   return false;
 }
 
 function hasPkexec() {
   return process.platform === "linux" && Boolean(tryExec("which", ["pkexec"]));
+}
+
+function isHostIpv6Enabled() {
+  if (process.platform !== "linux") return true;
+  for (const sysctl of [
+    "/proc/sys/net/ipv6/conf/all/disable_ipv6",
+    "/proc/sys/net/ipv6/conf/default/disable_ipv6",
+  ]) {
+    try {
+      if (fs.readFileSync(sysctl, "utf8").trim() === "1") return false;
+    } catch { /* dosya yoksa IPv6 durumunu varsayilan acik birak */ }
+  }
+  return true;
+}
+
+function readLinuxMounts() {
+  try {
+    return parseProcMounts(fs.readFileSync("/proc/mounts", "utf8"));
+  } catch {
+    return [];
+  }
+}
+
+function safeRealpath(p) {
+  try {
+    return fs.realpathSync(p);
+  } catch {
+    return p;
+  }
+}
+
+// Linux AppImage (/tmp/.mount_*) veya kullaniciya ozel FUSE/ecryptfs/NFS baglantilarinda root (pkexec)
+// dosyaya EACCES alir. Cekirdek/config boyle bir yoldaysa root'un okuyup calistirabilecegi ozel (0700) dizine kopyala.
+function prepareRootCorePaths(bin, cfgPath) {
+  if (process.platform !== "linux") return { coreBin: bin, coreCfg: cfgPath };
+  const realBin = safeRealpath(bin);
+  const realCfg = safeRealpath(cfgPath);
+  const mounts = readLinuxMounts();
+  const stageBin = needsRootStaging(realBin, mounts);
+  const stageCfg = needsRootStaging(realCfg, mounts);
+  if (!stageBin && !stageCfg) return { coreBin: realBin, coreCfg: realCfg };
+
+  const uid = typeof process.getuid === "function" ? process.getuid() : process.pid;
+  const pickDir = (requireExec) => {
+    const candidates = [
+      path.join(app.getPath("userData"), "runtime"),
+      `/tmp/aether-tun-${uid}`,
+      `/var/tmp/aether-tun-${uid}`,
+    ];
+    for (const dir of candidates) {
+      if (needsRootStaging(dir, mounts)) continue;
+      if (requireExec && isMountNoExec(dir, mounts)) continue;
+      try {
+        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
+        fs.chmodSync(dir, 0o700);
+        return dir;
+      } catch { /* sonraki adaya gec */ }
+    }
+    throw new Error("Root erişimli geçici TUN çalışma dizini oluşturulamadı.");
+  };
+
+  let coreBin = realBin;
+  if (stageBin) {
+    const dir = pickDir(true);
+    const dst = path.join(dir, path.basename(realBin));
+    const srcStat = fs.statSync(realBin);
+    let needCopy = true;
+    try {
+      const dstStat = fs.statSync(dst);
+      if (dstStat.size === srcStat.size && Math.floor(dstStat.mtimeMs) === Math.floor(srcStat.mtimeMs)) {
+        fs.chmodSync(dst, 0o700);
+        needCopy = false;
+      }
+    } catch { /* hedef yok */ }
+    if (needCopy) {
+      const tmp = `${dst}.${process.pid}.tmp`;
+      fs.copyFileSync(realBin, tmp);
+      fs.chmodSync(tmp, 0o700);
+      try { fs.utimesSync(tmp, srcStat.atime, srcStat.mtime); } catch { /* yoksay */ }
+      fs.renameSync(tmp, dst);
+    }
+    coreBin = dst;
+    pushLog("tun", `AppImage/FUSE cekirdegi root erisimli yola kopyalandi: ${coreBin}`);
+  }
+
+  let coreCfg = realCfg;
+  if (stageCfg) {
+    const dir = pickDir(false);
+    const dst = path.join(dir, "active.json");
+    const tmp = `${dst}.${process.pid}.tmp`;
+    fs.copyFileSync(realCfg, tmp);
+    fs.chmodSync(tmp, 0o600);
+    fs.renameSync(tmp, dst);
+    coreCfg = dst;
+    pushLog("tun", `FUSE config root erisimli yola kopyalandi: ${coreCfg}`);
+  }
+  return { coreBin, coreCfg };
 }
 
 // ---------------------------------------------------------------------------
@@ -1133,18 +1262,37 @@ function probeViaProxy() {
   ]).catch(() => { throw new Error("tunel zaman asimi"); });
 }
 
-function waitPort(port, ms, alive) {
+function waitPort(port, ms, alive, proc = null) {
   return new Promise((resolve, reject) => {
+    let settled = false;
+    let timer = null;
     const start = Date.now();
+    const cleanup = () => {
+      if (timer) clearTimeout(timer);
+      if (proc) proc.removeListener("close", onClose);
+    };
+    const done = (err) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      if (err) reject(err);
+      else resolve();
+    };
+    const onClose = () => done(new Error("surec kapandi"));
+    if (proc) proc.once("close", onClose);
+
     const once = () => {
-      if (!alive()) return reject(new Error("surec kapandi"));
+      if (settled) return;
+      if (!alive()) return done(new Error("surec kapandi"));
       const s = net.connect({ host: "127.0.0.1", port }, () => {
         s.end();
-        resolve();
+        done(null);
       });
       s.on("error", () => {
-        if (Date.now() - start > ms) reject(new Error("cekirdek portu acilmadi"));
-        else setTimeout(once, 150);
+        if (settled) return;
+        if (!alive()) return done(new Error("surec kapandi"));
+        if (Date.now() - start > ms) done(new Error("cekirdek portu acilmadi"));
+        else timer = setTimeout(once, 150);
       });
     };
     once();
@@ -1153,7 +1301,7 @@ function waitPort(port, ms, alive) {
 
 async function waitForTunnel(proc, seq) {
   let last = new Error("tunel yok");
-  await waitPort(LOCAL_PORT, 7000, () => child === proc && seq === connectSeq);
+  await waitPort(LOCAL_PORT, CORE_PORT_TIMEOUT_MS, () => child === proc && seq === connectSeq, proc);
   for (let i = 0; i < 4; i++) {
     if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     if (child !== proc) throw new Error("cekirdek beklenmedik sekilde kapandi");
@@ -1229,7 +1377,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     });
 
     try {
-      await waitPort(xrayPort, 7000, () => xrayChild === xproc && seq === connectSeq);
+      await waitPort(xrayPort, 7000, () => xrayChild === xproc && seq === connectSeq, xproc);
     } catch (e) {
       if (seq !== connectSeq) {
         await stopCore();
@@ -1247,33 +1395,57 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
 
   if (!(await isPortFree(LOCAL_PORT))) {
     await stopCore();
-    throw new Error(`Yerel proxy portu (${LOCAL_PORT}) başka bir uygulama tarafından kullanılıyor.`);
+    throw Object.assign(new Error(`Yerel proxy portu (${LOCAL_PORT}) başka bir uygulama tarafından kullanılıyor.`), { fatal: true });
   }
 
+  const ipv6Enabled = isTun ? isHostIpv6Enabled() : true;
+  if (isTun && !ipv6Enabled) {
+    pushLog("tun", "host cekirdeginde IPv6 kapali; IPv4-only TUN yapilandirmasi kullaniliyor");
+  }
+  const realXbin = viaXray ? safeRealpath(xbin) : xbin;
   const cfg = buildCoreConfig(profile.outbound, {
     tun: isTun,
     insecure,
     uplink,
     localPort: LOCAL_PORT,
     xrayPort,
-    xrayProcess: path.basename(xbin),
-    xrayPath: xbin,
+    xrayProcess: path.basename(realXbin),
+    xrayPath: realXbin,
     platform: process.platform,
+    ipv6: ipv6Enabled,
   });
   const cfgPath = dataPath("active.json");
   writeAtomic(cfgPath, JSON.stringify(cfg, null, 2));
 
   let proc;
+  let authConfirmed = !(isTun && usePkexec);
+  let resolveAuth = null;
+  let rejectAuth = null;
+  let authPromise = null;
+  let startupSettled = false;
+
   if (isTun && usePkexec) {
-    // Stdin kapaninca root aether-core'a SIGTERM gonderen koruyucu kabuk (ikinci sifre istemez).
-    const wrapper = 'exec 3<&0; "$1" run -c "$2" & P=$!; trap "kill -TERM $P 2>/dev/null" TERM INT; cat <&3 >/dev/null 2>&1; kill -TERM $P 2>/dev/null; wait $P';
-    proc = spawn("pkexec", ["sh", "-c", wrapper, "_", bin, cfgPath], {
-      cwd: path.dirname(bin),
+    let staged;
+    try {
+      staged = prepareRootCorePaths(bin, cfgPath);
+    } catch (e) {
+      await stopCore();
+      throw Object.assign(new Error(e.message), { fatal: true });
+    }
+    send("status", statusPayload({ connectingNote: "Yönetici şifresi bekleniyor…" }));
+    authPromise = new Promise((res, rej) => {
+      resolveAuth = res;
+      rejectAuth = rej;
+    });
+    proc = spawn("pkexec", ["sh", "-c", buildPkexecWrapper(), "_", staged.coreBin, staged.coreCfg], {
+      cwd: "/",
       stdio: ["pipe", "pipe", "pipe"],
       windowsHide: true,
     });
+    if (proc.stdin) proc.stdin.on("error", () => {});
     childViaPkexec = true;
   } else {
+    if (isTun) send("status", statusPayload({ connectingNote: "TUN arayüzü başlatılıyor…" }));
     proc = spawn(bin, ["run", "-c", cfgPath], {
       cwd: path.dirname(bin),
       stdio: ["ignore", "pipe", "pipe"],
@@ -1286,13 +1458,38 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   activeId = profile.id;
   tunActive = isTun;
   try { fs.writeFileSync(pidPath(), String(proc.pid)); } catch { /* yok */ }
-  proc.stderr.on("data", appendTo("core", () => coreBuf));
-  proc.stdout.on("data", appendTo("core", () => coreBuf));
+  const appendCore = appendTo("core", () => coreBuf);
+  let authProbeBuf = "";
+  proc.stderr.on("data", (chunk) => {
+    const raw = chunk.toString();
+    if (!authConfirmed) {
+      authProbeBuf += raw;
+      if (authProbeBuf.includes(PKEXEC_AUTH_MARKER)) {
+        authConfirmed = true;
+        pushLog("tun", "pkexec yetkilendirmesi onaylandi");
+        if (resolveAuth) resolveAuth();
+        const cleaned = authProbeBuf.replace(new RegExp(`^.*${PKEXEC_AUTH_MARKER}.*\\r?\\n?`, "gm"), "");
+        authProbeBuf = "";
+        if (cleaned.trim()) appendCore(Buffer.from(cleaned));
+        return;
+      }
+      if (authProbeBuf.length > 4096) authProbeBuf = authProbeBuf.slice(-2048);
+    }
+    appendCore(chunk);
+  });
+  proc.stdout.on("data", appendCore);
   proc.on("error", (err) => {
     pushLog("core", `spawn hatasi: ${err.message}`);
     coreBuf += `\n${err.message}\n`;
+    if (!authConfirmed && rejectAuth) {
+      rejectAuth(Object.assign(new Error(err.message), { fatal: true }));
+    }
   });
   proc.on("close", (code, signal) => {
+    if (!authConfirmed && rejectAuth) {
+      const classified = classifyPkexecExit(code, coreBuf, false);
+      rejectAuth(Object.assign(new Error(classified.message), { fatal: true, code: classified.code }));
+    }
     if (child !== proc) return;
     const rawErr = extractCoreError(coreBuf) || extractCoreError(xrayBuf);
     const unexpected = code !== 0 || Boolean(signal);
@@ -1308,6 +1505,8 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
     try { fs.unlinkSync(xrayPidPath()); } catch { /* yok */ }
     clearSystemProxy();
+    // Baslangic asamasinda hata bildirimi try/catch tarafindan temizce yapilir; erken ham hata basma.
+    if (!startupSettled) return;
     const lastError = unexpected
       ? explain(friendlyErr(rawErr || `cekirdek kapandi (${code ?? signal})`))
       : "";
@@ -1315,6 +1514,40 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   });
 
   try {
+    if (isTun && usePkexec) {
+      let authTimer = null;
+      let cancelPoll = null;
+      try {
+        await Promise.race([
+          authPromise,
+          new Promise((_, rej) => {
+            authTimer = setTimeout(() => {
+              rej(Object.assign(new Error("Yönetici şifresi zaman aşımına uğradı."), { fatal: true, code: "AUTH_TIMEOUT" }));
+            }, PKEXEC_AUTH_TIMEOUT_MS);
+            cancelPoll = setInterval(() => {
+              if (seq !== connectSeq) {
+                rej(Object.assign(new Error("iptal edildi"), { cancelled: true }));
+              }
+            }, 150);
+          }),
+        ]);
+      } finally {
+        if (authTimer) clearTimeout(authTimer);
+        if (cancelPoll) clearInterval(cancelPoll);
+      }
+      if (seq !== connectSeq || child !== proc) {
+        await stopCore();
+        throw Object.assign(new Error("iptal edildi"), { cancelled: true });
+      }
+      // Yetki alindi: kabuga cekirdegi baslatma komutunu gonder ve port zaman asimini SIMDI baslat.
+      try {
+        proc.stdin.write("START\n");
+      } catch (wErr) {
+        throw Object.assign(new Error(`pkexec iletişim hatası: ${wErr.message}`), { fatal: true });
+      }
+      send("status", statusPayload({ connectingNote: "TUN arayüzü başlatılıyor…" }));
+    }
+
     const r = await waitForTunnel(proc, seq);
     if (seq !== connectSeq) {
       await stopCore();
@@ -1324,6 +1557,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
       const rawErr = extractCoreError(coreBuf) || extractCoreError(xrayBuf);
       throw new Error(explain(friendlyErr(rawErr || "cekirdek kapandi")));
     }
+    startupSettled = true;
     lastExitIp = r.ip;
     lastLatencyMs = r.ms;
     if (isTun) {
@@ -1340,16 +1574,24 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     send("status", payload);
     return payload;
   } catch (e) {
-    if (e && e.cancelled) throw e;
+    startupSettled = true;
+    if (e && e.cancelled) {
+      await stopCore();
+      throw e;
+    }
     if (seq !== connectSeq) {
       await stopCore();
       throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     }
     const rawErr = extractCoreError(coreBuf) || extractCoreError(xrayBuf);
     await stopCore();
-    // Eger e bir tunel zaman asimiysa onu koru; cekirdek gercek bir hata yazdirdiysa detay olarak ekle.
+    if (e && e.fatal) {
+      const msg = e.code ? friendlyErr(e) : explain(friendlyErr(rawErr || e));
+      throw Object.assign(new Error(msg), { fatal: true, code: e.code });
+    }
     const primary = friendlyErr(rawErr || e);
-    throw new Error(explain(primary));
+    const fatal = isTun && isFatalTunError(rawErr || (e && e.message));
+    throw Object.assign(new Error(explain(primary)), { fatal });
   }
 }
 
@@ -1410,6 +1652,8 @@ async function startCore(id, transport) {
       if ((e && e.cancelled) || seq !== connectSeq) throw new Error("iptal edildi");
       lastErr = e;
       pushLog("core", `${candidate.name} basarisiz: ${e.message}`);
+      // Yetki iptali, Polkit hatasi veya yerel TUN acilis hatasinda baska hatlari deneyip tekrar sifre isteme.
+      if (e && e.fatal) throw e;
     }
   }
   throw lastErr || new Error("Bağlantı kurulamadı");
@@ -1444,8 +1688,8 @@ function findBrowser() {
 
 function themeChromeColors(theme) {
   return theme === "light"
-    ? { bg: "#F3F6FB", symbol: "#334155" }
-    : { bg: "#0A0E17", symbol: "#CBD5E1" };
+    ? { bg: "#F7F6F3", symbol: "#3F3F46" }
+    : { bg: "#0F0F10", symbol: "#A8A8B2" };
 }
 
 function createWindow() {
@@ -1471,6 +1715,16 @@ function createWindow() {
     if (startupVlistErr) {
       send("vlist-error", { message: startupVlistErr });
       startupVlistErr = null;
+    }
+    if (autoConnectOnLaunch && isElevated()) {
+      const s = loadStore();
+      const target = (s.selectedId && s.profiles.some((p) => p.id === s.selectedId) && s.selectedId)
+        || (s.profiles[0] && s.profiles[0].id);
+      if (target) {
+        startCore(target, s.selectedProto || "auto").catch((e) => {
+          send("status", statusPayload({ lastError: e.message || String(e), connectingNote: "" }));
+        });
+      }
     }
   });
   win.on("close", () => stopCoreSync());
@@ -1620,12 +1874,12 @@ ipcMain.handle("set-tun", async (_e, on) => {
   saveStore(store);
   if (wasRunning && prev !== want && prevActiveId) {
     try {
-      return await startCore(prevActiveId, "auto");
+      return await startCore(prevActiveId, store.selectedProto || "auto");
     } catch (e) {
       const s = loadStore();
       s.tunMode = prev;
       saveStore(s);
-      send("status", statusPayload());
+      send("status", statusPayload({ connectingNote: "" }));
       throw new Error(e.code === "NEED_ADMIN" ? `NEED_ADMIN:${e.message}` : e.message);
     }
   }
@@ -1706,17 +1960,27 @@ ipcMain.handle("copy-logs", () => {
 
 ipcMain.handle("relaunch-admin", async () => {
   if (process.platform !== "win32") return false;
+  const prevStore = loadStore();
+  const prevTunMode = Boolean(prevStore.tunMode);
   await stopCore();
+  prevStore.tunMode = true;
+  saveStore(prevStore);
   const userDataDir = app.getPath("userData");
-  const forwarded = process.argv.slice(1).filter((a) => !a.startsWith("--aether-data-dir="));
-  forwarded.push(`--aether-data-dir=${userDataDir}`);
-  const args = forwarded.map((a) => `'${a.replace(/'/g, "''")}'`).join(",");
+  const forwarded = process.argv
+    .slice(1)
+    .filter((a) => !a.startsWith("--aether-data-dir=") && a !== "--aether-auto-connect");
+  forwarded.push(`--aether-data-dir=${userDataDir}`, "--aether-auto-connect");
+  const argList = formatPowerShellArgList(forwarded);
   const wd = path.dirname(process.execPath).replace(/'/g, "''");
-  const cmd = `Start-Process -FilePath '${process.execPath.replace(/'/g, "''")}' -WorkingDirectory '${wd}' -Verb RunAs -ArgumentList ${args}`;
+  const exe = process.execPath.replace(/'/g, "''");
+  const cmd = `Start-Process -FilePath '${exe}' -WorkingDirectory '${wd}' -Verb RunAs -ArgumentList ${argList}`;
   app.releaseSingleInstanceLock();
   try {
     execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { windowsHide: true, timeout: 60000 });
   } catch {
+    const s = loadStore();
+    s.tunMode = prevTunMode;
+    saveStore(s);
     app.requestSingleInstanceLock();
     return false;
   }

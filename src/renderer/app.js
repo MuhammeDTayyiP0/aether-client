@@ -1,32 +1,36 @@
 "use strict";
 
 const ICONS = {
-  lock: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/></svg>',
-  shieldCheck: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L4 6v6c0 5.25 3.4 10.1 8 11.5 4.6-1.4 8-6.25 8-11.5V6l-8-4z"/><path d="M9 12l2 2 4-4"/></svg>',
-  shieldAlert: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L4 6v6c0 5.25 3.4 10.1 8 11.5 4.6-1.4 8-6.25 8-11.5V6l-8-4z"/><line x1="12" y1="8" x2="12" y2="12"/><line x1="12" y1="16" x2="12.01" y2="16"/></svg>',
-  bolt: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
-  shield: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 2L4 6v6c0 5.25 3.4 10.1 8 11.5 4.6-1.4 8-6.25 8-11.5V6l-8-4z"/></svg>',
-  close: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="18" y1="6" x2="6" y2="18"/><line x1="6" y1="6" x2="18" y2="18"/></svg>',
+  lock: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="7.5" width="10" height="6.5" rx="1.5"/><path d="M5.2 7.5V5.3a2.8 2.8 0 0 1 5.6 0v2.2"/></svg>',
+  shieldCheck: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L2.8 4.2v3.9c0 3.4 2.2 6.3 5.2 7.2 3-.9 5.2-3.8 5.2-7.2V4.2L8 1.8z"/><path d="M5.8 8.1l1.5 1.5 3-3.1"/></svg>',
+  shieldAlert: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L2.8 4.2v3.9c0 3.4 2.2 6.3 5.2 7.2 3-.9 5.2-3.8 5.2-7.2V4.2L8 1.8z"/><line x1="8" y1="5.8" x2="8" y2="8.6"/><line x1="8" y1="11.1" x2="8.01" y2="11.1"/></svg>',
+  bolt: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="8.8 1.8 2.8 9.1 8 9.1 7.2 14.2 13.2 6.9 8 6.9 8.8 1.8"/></svg>',
+  shield: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 1.8L2.8 4.2v3.9c0 3.4 2.2 6.3 5.2 7.2 3-.9 5.2-3.8 5.2-7.2V4.2L8 1.8z"/></svg>',
+  close: '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>',
 };
 
 const copy = {
   tr: {
-    down: "BAĞLI DEĞİL",
-    busy: "BAĞLANIYOR…",
-    up: "BAĞLANDI",
-    upMitm: "BAĞLANDI · SSL DENETİMLİ AĞ",
+    down: "Bağlı Değil",
+    busy: "Bağlanıyor…",
+    up: "Bağlandı",
+    upMitm: "Bağlandı · SSL Denetimli",
     pick: "Düğüm seçilmedi",
     go: "Bağlan",
-    stop: "Kes",
-    cancel: "İptal",
-    ipLabel: "DIŞ IP",
-    pingLabel: "GECİKME",
+    stop: "Bağlantıyı Kes",
+    cancel: "Bağlanıyor · İptal",
+    ipLabel: "Dış IP",
+    ipCopyTip: "IP adresini kopyala",
+    pingLabel: "Gecikme",
     nodes: "Düğümler",
-    refresh: "Yenile",
-    addBtn: "Ekle",
+    refreshTip: "Aboneliği yenile",
+    addTip: "Abonelik veya profil linki ekle",
+    themeTip: "Tema değiştir",
+    langTip: "Dili değiştir",
+    closeTip: "Kapat",
     importAction: "İçe Aktar",
     cancelBtn: "İptal",
-    clearSub: "Aboneliği Kaldır",
+    clearSubTip: "Aboneliği kaldır",
     clearSubConfirm: "Kayıtlı abonelik ve sunucudan gelen düğümler kaldırılsın mı?",
     importLabel: "Abonelik kodu veya profil linki",
     importPlaceholder: "Abonelik kodu, https://…/sub/… veya vless:// / trojan:// / vmess:// linkleri",
@@ -34,7 +38,7 @@ const copy = {
     emptyCta: "Abonelik Kodu Gir",
     needSub: "Önce abonelik kodunuzu ekleyin (yöneticiden alınır).",
     noSubYet: "Abonelik eklenmedi",
-    proxy: "Proxy: 127.0.0.1:17890",
+    proxy: "127.0.0.1:17890",
     noNode: "Önce listeden bir düğüm seçin.",
     noCore: "Çekirdek bulunamadı. GitHub Release paketini kullanın.",
     fetching: "güncelleniyor…",
@@ -44,25 +48,24 @@ const copy = {
     tunOff: "Sistem proxy'si",
     netOk: "Ağ: Normal",
     netMitm: "Ağ: SSL Denetimli",
-    netUnknown: "Ağ: —",
+    netUnknown: "Yerel Proxy",
     mitmTitle: "SSL Denetimi Tespit Edildi",
     mitmDetails: "Detay",
     mitmHide: "Gizle",
     copyPins: "Pin Kopyala",
-    copied: "Kopyalandı ✓",
+    copied: "Kopyalandı",
     switchXh: "XHTTP Seç",
     elevate: "Yönetici Olarak Yeniden Başlat",
     logsBtn: "Log Kopyala",
-    logsCopied: "Log Kopyalandı ✓",
+    logsCopied: "Kopyalandı",
     browser: "İzole Tarayıcıyı Aç",
     browserTag: "Proxy",
     removeNode: "Düğümü kaldır",
-    syncedAt: (t) => `Güncelleme: ${t}`,
     privacy: {
       e2e: "Uçtan Uca Şifreli",
-      e2eMitm: "Uçtan Uca Şifreli · SSL Denetimli Ağ",
+      e2eMitm: "Uçtan Uca Şifreli · MEB Ağı",
       mitmWarn: "SSL Denetimli Ağ · XHTTP Önerilir",
-      direct: "Direkt IP · Reality Şifreli",
+      direct: "Direkt IP · Reality",
       tls: "TLS Korumalı",
     },
     mitm: (issuer, encrypted, hasPins) => {
@@ -73,11 +76,19 @@ const copy = {
     },
     protoName: {
       auto: "Otomatik",
-      xh: "XHTTP (Şifreli)",
-      direct: "Direkt IP (Reality)",
+      xh: "XHTTP · MEB",
+      direct: "Direkt IP · Reality",
       upg: "HTTPUpgrade",
       ws: "WebSocket",
-      grpc: "gRPC (HTTP/2)",
+      grpc: "gRPC",
+    },
+    protoShortHint: {
+      auto: "Akıllı yedekleme",
+      xh: "İç şifreli hat",
+      direct: "Doğrudan VPS",
+      upg: "Cloudflare TCP",
+      ws: "0-RTT yedek",
+      grpc: "HTTP/2 akış",
     },
     protoBadge: {
       auto: "Akıllı",
@@ -95,29 +106,33 @@ const copy = {
       ws: "0-RTT erken verili evrensel yedek hat",
       grpc: "Çoklu akışlı HTTP/2 tüneli",
     },
-    nodeBadge: {
-      meb: "MEB · Şifreli",
-      direct: "Direkt IP",
+    nodeTag: {
+      meb: "MEB",
+      direct: "Direkt",
       enc: "Şifreli",
     },
   },
   en: {
-    down: "DISCONNECTED",
-    busy: "CONNECTING…",
-    up: "CONNECTED",
-    upMitm: "CONNECTED · SSL INSPECTED",
+    down: "Disconnected",
+    busy: "Connecting…",
+    up: "Connected",
+    upMitm: "Connected · SSL Inspected",
     pick: "No node selected",
     go: "Connect",
-    stop: "Stop",
-    cancel: "Cancel",
-    ipLabel: "EXIT IP",
-    pingLabel: "LATENCY",
+    stop: "Disconnect",
+    cancel: "Connecting · Cancel",
+    ipLabel: "Exit IP",
+    ipCopyTip: "Copy exit IP",
+    pingLabel: "Latency",
     nodes: "Nodes",
-    refresh: "Refresh",
-    addBtn: "Add",
+    refreshTip: "Refresh subscription",
+    addTip: "Add subscription or profile link",
+    themeTip: "Switch theme",
+    langTip: "Switch language",
+    closeTip: "Dismiss",
     importAction: "Import",
     cancelBtn: "Cancel",
-    clearSub: "Remove Sub",
+    clearSubTip: "Unlink subscription",
     clearSubConfirm: "Remove saved subscription and its remote nodes?",
     importLabel: "Subscription code or profile links",
     importPlaceholder: "Subscription code, https://…/sub/… or vless:// / trojan:// / vmess:// links",
@@ -125,7 +140,7 @@ const copy = {
     emptyCta: "Enter Subscription Code",
     needSub: "Add your subscription code first (provided by admin).",
     noSubYet: "No subscription linked",
-    proxy: "Proxy: 127.0.0.1:17890",
+    proxy: "127.0.0.1:17890",
     noNode: "Select a node first.",
     noCore: "Core binary not found. Use the GitHub Release build.",
     fetching: "updating…",
@@ -135,25 +150,24 @@ const copy = {
     tunOff: "System proxy",
     netOk: "Network: Normal",
     netMitm: "Network: SSL Inspected",
-    netUnknown: "Network: —",
+    netUnknown: "Local Proxy",
     mitmTitle: "SSL Inspection Detected",
     mitmDetails: "Details",
     mitmHide: "Hide",
     copyPins: "Copy Pin",
-    copied: "Copied ✓",
+    copied: "Copied",
     switchXh: "Use XHTTP",
     elevate: "Restart as Administrator",
     logsBtn: "Copy Logs",
-    logsCopied: "Logs Copied ✓",
+    logsCopied: "Copied",
     browser: "Open Isolated Browser",
     browserTag: "Proxy",
     removeNode: "Remove node",
-    syncedAt: (t) => `Synced: ${t}`,
     privacy: {
       e2e: "End-to-End Encrypted",
       e2eMitm: "End-to-End Encrypted · SSL Inspected",
       mitmWarn: "SSL Inspected · Use XHTTP",
-      direct: "Direct IP · Reality Encrypted",
+      direct: "Direct IP · Reality",
       tls: "TLS Protected",
     },
     mitm: (issuer, encrypted, hasPins) => {
@@ -164,11 +178,19 @@ const copy = {
     },
     protoName: {
       auto: "Automatic",
-      xh: "XHTTP (Encrypted)",
-      direct: "Direct IP (Reality)",
+      xh: "XHTTP · MEB",
+      direct: "Direct IP · Reality",
       upg: "HTTPUpgrade",
       ws: "WebSocket",
-      grpc: "gRPC (HTTP/2)",
+      grpc: "gRPC",
+    },
+    protoShortHint: {
+      auto: "Smart fallback",
+      xh: "Inner encrypted",
+      direct: "Direct VPS",
+      upg: "Cloudflare TCP",
+      ws: "0-RTT fallback",
+      grpc: "HTTP/2 stream",
     },
     protoBadge: {
       auto: "Smart",
@@ -186,9 +208,9 @@ const copy = {
       ws: "Universal fallback with 0-RTT early data",
       grpc: "Multiplexed HTTP/2 stream tunnel",
     },
-    nodeBadge: {
-      meb: "MEB · Encrypted",
-      direct: "Direct IP",
+    nodeTag: {
+      meb: "MEB",
+      direct: "Direct",
       enc: "Encrypted",
     },
   },
@@ -246,18 +268,20 @@ function effectiveReality(p) {
   return Boolean(selectedProto === "auto" && p && p.meta && p.meta.net === "reality");
 }
 
-function nodeBadgesHtml(p, T) {
+function nodeTagHtml(p, T) {
   const net = (p.meta && p.meta.net) || "";
   const enc = Boolean(p.meta && p.meta.encrypted);
   if (net === "reality") {
-    return `<span class="node-badge sky">${ICONS.bolt}<span>${T.nodeBadge.direct}</span></span>`;
+    return `<span class="node-tag">${ICONS.bolt}<span>${T.nodeTag.direct}</span></span>`;
   }
   if (net === "xhttp" && enc) {
-    return `<span class="node-badge emerald">${ICONS.lock}<span>${T.nodeBadge.meb}</span></span>`;
+    return `<span class="node-tag sage">${ICONS.lock}<span>${T.nodeTag.meb}</span></span>`;
+  }
+  if (enc) {
+    return `<span class="node-tag sage">${ICONS.lock}<span>${T.nodeTag.enc}</span></span>`;
   }
   const netLabel = { xhttp: "XHTTP", httpupgrade: "UPG", ws: "WS", grpc: "gRPC" }[net] || net.toUpperCase() || "TCP";
-  const encPill = enc ? `<span class="node-badge emerald">${ICONS.lock}<span>${T.nodeBadge.enc}</span></span>` : "";
-  return `${encPill}<span class="node-badge">${netLabel}</span>`;
+  return `<span class="node-tag">${netLabel}</span>`;
 }
 
 function setProtoMenuOpen(open) {
@@ -266,45 +290,66 @@ function setProtoMenuOpen(open) {
   $("protoTrigger").setAttribute("aria-expanded", String(protoOpen));
 }
 
+function setImportOpen(open) {
+  const show = Boolean(open);
+  $("manual").hidden = !show;
+  $("manualToggle").setAttribute("aria-expanded", String(show));
+  if (show) $("paste").focus();
+}
+
 function paint() {
   const T = L();
   document.documentElement.lang = locale;
   document.documentElement.dataset.theme = theme;
 
+  // Topbar & Chrome tooltips
   $("lang").textContent = locale.toUpperCase();
+  $("lang").title = T.langTip;
+  $("lang").setAttribute("aria-label", T.langTip);
+  $("themeToggle").title = T.themeTip;
+  $("themeToggle").setAttribute("aria-label", T.themeTip);
+  $("reload").title = T.refreshTip;
+  $("reload").setAttribute("aria-label", T.refreshTip);
+  $("manualToggle").title = T.addTip;
+  $("manualToggle").setAttribute("aria-label", T.addTip);
+  $("clearSubBtn").title = T.clearSubTip;
+  $("clearSubBtn").setAttribute("aria-label", T.clearSubTip);
+  $("clearSubBtn").hidden = !subscription;
+  $("errClose").title = T.closeTip;
+  $("errClose").setAttribute("aria-label", T.closeTip);
+  $("ipBadge").title = T.ipCopyTip;
+
+  // Static labels
+  $("nodesTitle").textContent = T.nodes;
   $("modeTitle").textContent = T.modeTitle;
   $("protoTitle").textContent = T.protoTitle;
   $("ipLabel").textContent = T.ipLabel;
   $("pingLabel").textContent = T.pingLabel;
-  $("nodesTitle").textContent = T.nodes;
-  $("reloadText").textContent = T.refresh;
-  $("manualTitle").textContent = T.addBtn;
   $("importLabel").textContent = T.importLabel;
   $("paste").placeholder = T.importPlaceholder;
   $("cancelImport").textContent = T.cancelBtn;
   $("add").textContent = T.importAction;
-  $("clearSubBtn").textContent = T.clearSub;
-  $("clearSubBtn").hidden = !subscription;
   $("launchBrowserText").textContent = T.browser;
   $("browserTag").textContent = T.browserTag;
   $("elevateBtn").textContent = T.elevate;
-  $("copyLogsBtn").textContent = T.logsBtn;
+  $("copyLogsText").textContent = T.logsBtn;
 
-  // Mode toggle
+  // Sliding Segmented Mode Toggle
   $("modeHint").textContent = tunMode ? T.tunOn : T.tunOff;
+  $("modeSwitch").dataset.active = tunMode ? "tun" : "proxy";
   $("modeTun").classList.toggle("on", tunMode);
   $("modeProxy").classList.toggle("on", !tunMode);
   $("modeTun").setAttribute("aria-pressed", String(tunMode));
   $("modeProxy").setAttribute("aria-pressed", String(!tunMode));
 
-  // Protocol picker
+  // Protocol Picker
   $("protoTriggerName").textContent = T.protoName[selectedProto] || T.protoName.auto;
-  $("protoHint").textContent = T.protoDesc[selectedProto] || "";
+  $("protoHint").textContent = T.protoShortHint[selectedProto] || "";
   const pBadge = T.protoBadge[selectedProto] || "";
   const triggerBadge = $("protoTriggerBadge");
   triggerBadge.hidden = !pBadge;
   triggerBadge.textContent = pBadge;
-  triggerBadge.className = `proto-trigger-badge${selectedProto === "xh" ? " emerald" : selectedProto === "direct" || selectedProto === "auto" ? " sky" : ""}`;
+  triggerBadge.className = `proto-trigger-badge${selectedProto === "xh" ? " sage" : ""}`;
 
   document.querySelectorAll("#protoMenu .proto-option").forEach((btn) => {
     const key = btn.dataset.proto;
@@ -319,7 +364,7 @@ function paint() {
     if (badgeEl) badgeEl.textContent = T.protoBadge[key] || "";
   });
 
-  // Hero state & Privacy Pill
+  // Hero State & Context Pill
   const p = running ? activeProfile() : selectedProfile();
   const mitm = Boolean(network && network.mitm);
   const isEnc = effectiveEncrypted(p);
@@ -327,7 +372,7 @@ function paint() {
 
   const privBadge = $("privacyBadge");
   if (isReal && !mitm) {
-    privBadge.dataset.tone = "sky";
+    privBadge.dataset.tone = "neutral";
     $("privacyIcon").innerHTML = ICONS.bolt;
     $("privacyText").textContent = T.privacy.direct;
   } else if (mitm && isEnc) {
@@ -379,12 +424,12 @@ function paint() {
   noteEl.hidden = !busy || !connectingNote;
   noteEl.textContent = connectingNote;
 
-  // Telemetry & Statusbar (use tunArmed so UI never lies about active mode!)
+  // Telemetry & Active Route Readout (strictly uses tunArmed so UI never lies)
   $("ipValue").textContent = running && exitIp ? exitIp : "—";
   $("pingValue").textContent = running && latencyMs ? `${latencyMs} ms` : "—";
   $("liveDot").classList.toggle("on", running);
   $("proxyHint").textContent = running
-    ? `${tunArmed ? "TUN" : "Proxy"} · ${exitIp || "127.0.0.1:17890"}`
+    ? (tunArmed ? "TUN" : `Proxy · 17890`)
     : T.proxy;
   $("netValue").textContent = network ? (mitm ? T.netMitm : T.netOk) : T.netUnknown;
 
@@ -416,11 +461,11 @@ function paint() {
     $("netNoticeToggle").setAttribute("aria-expanded", String(mitmExpanded));
   }
 
-  // Subscription info & Node list
+  // Subscription strip & Node list
   $("serverCount").textContent = String(profiles.length);
   $("fetchHint").textContent = subscription || T.noSubYet;
   const syncT = formatSyncTime(remoteAt);
-  $("remoteTime").textContent = subscription && syncT ? `· ${T.syncedAt(syncT)}` : "";
+  $("remoteTime").textContent = subscription && syncT ? `· ${syncT}` : "";
 
   const ul = $("nodes");
   ul.innerHTML = "";
@@ -430,11 +475,10 @@ function paint() {
     empty.innerHTML = `
       ${ICONS.shield}
       <p>${T.empty}</p>
-      <button type="button" class="btn-solid" id="emptyCtaBtn">${T.emptyCta}</button>
+      <button type="button" class="btn-ink" id="emptyCtaBtn">${T.emptyCta}</button>
     `;
     empty.querySelector("#emptyCtaBtn").addEventListener("click", () => {
-      $("manual").hidden = false;
-      $("paste").focus();
+      setImportOpen(true);
     });
     ul.appendChild(empty);
     return;
@@ -443,25 +487,29 @@ function paint() {
   const selId = selected || (p && p.id);
   profiles.forEach((n) => {
     const li = document.createElement("li");
-    li.className = "node-card";
+    li.className = "node-row";
     if (n.id === selId) li.classList.add("selected");
     if (running && n.id === activeId) li.classList.add("connected");
-    li.innerHTML = `
-      <span class="node-indicator" aria-hidden="true"></span>
-      <div class="node-body">
-        <div class="node-title-line">
-          <span class="node-name"></span>
-          <div class="node-badges">${nodeBadgesHtml(n, T)}</div>
-        </div>
-        <span class="node-meta"></span>
-      </div>
-      ${n.source === "local" ? `<button type="button" class="node-delete" aria-label="${T.removeNode}">${ICONS.close}</button>` : ""}
-    `;
-    li.querySelector(".node-name").textContent = n.name;
-    li.querySelector(".node-meta").textContent = `${(n.meta && n.meta.proto) || ""} · ${n.domain}`;
 
-    li.addEventListener("click", async (ev) => {
-      if (ev.target.closest(".node-delete") || busy) return;
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "node-main";
+    mainBtn.setAttribute("aria-pressed", String(n.id === selId));
+    mainBtn.innerHTML = `
+      <span class="node-dot" aria-hidden="true"></span>
+      <span class="node-copy">
+        <span class="node-top-line">
+          <span class="node-name"></span>
+          ${nodeTagHtml(n, T)}
+        </span>
+        <span class="node-sub"></span>
+      </span>
+    `;
+    mainBtn.querySelector(".node-name").textContent = n.name;
+    mainBtn.querySelector(".node-sub").textContent = `${(n.meta && n.meta.proto) || ""} · ${n.domain}`;
+
+    mainBtn.addEventListener("click", async () => {
+      if (busy) return;
       selected = n.id;
       window.aether.setSelection(selected, selectedProto);
       paint();
@@ -470,8 +518,15 @@ function paint() {
       }
     });
 
-    const del = li.querySelector(".node-delete");
-    if (del) {
+    li.appendChild(mainBtn);
+
+    if (n.source === "local") {
+      const del = document.createElement("button");
+      del.type = "button";
+      del.className = "node-delete";
+      del.title = T.removeNode;
+      del.setAttribute("aria-label", T.removeNode);
+      del.innerHTML = ICONS.close;
       del.addEventListener("click", async (ev) => {
         ev.stopPropagation();
         profiles = await window.aether.removeProfile(n.id);
@@ -479,7 +534,9 @@ function paint() {
         window.aether.setSelection(selected, selectedProto);
         paint();
       });
+      li.appendChild(del);
     }
+
     ul.appendChild(li);
   });
 }
@@ -593,6 +650,28 @@ async function setTun(on) {
   }
 }
 
+async function submitImport() {
+  showErr(null);
+  const btn = $("add");
+  if (btn.disabled) return;
+  btn.disabled = true;
+  $("fetchHint").textContent = L().fetching;
+  try {
+    profiles = await window.aether.addProfile($("paste").value);
+    $("paste").value = "";
+    setImportOpen(false);
+    const s = await window.aether.state();
+    applyState(s);
+    if (!profiles.some((x) => x.id === selected)) selected = profiles[0] ? profiles[0].id : null;
+    window.aether.setSelection(selected, selectedProto);
+  } catch (e) {
+    showErr(e.message || String(e));
+  } finally {
+    btn.disabled = false;
+    paint();
+  }
+}
+
 // --- Event Listeners ---
 
 $("go").addEventListener("click", toggle);
@@ -634,17 +713,21 @@ document.addEventListener("click", (ev) => {
 });
 
 document.addEventListener("keydown", (ev) => {
-  if (ev.key === "Escape" && protoOpen) {
-    setProtoMenuOpen(false);
-    $("protoTrigger").focus();
+  if (ev.key === "Escape") {
+    if (protoOpen) {
+      setProtoMenuOpen(false);
+      $("protoTrigger").focus();
+    } else if (!$("manual").hidden) {
+      setImportOpen(false);
+      $("manualToggle").focus();
+    }
   }
 });
 
 $("ipBadge").addEventListener("click", async () => {
   if (!running || !exitIp) return;
   await window.aether.copy(exitIp);
-  const el = $("ipValue");
-  el.textContent = L().copied;
+  $("ipValue").textContent = L().copied;
   setTimeout(paint, 1400);
 });
 
@@ -688,37 +771,24 @@ $("elevateBtn").addEventListener("click", async () => {
 
 $("copyLogsBtn").addEventListener("click", async () => {
   await window.aether.copyLogs();
-  $("copyLogsBtn").textContent = L().logsCopied;
+  $("copyLogsText").textContent = L().logsCopied;
   setTimeout(paint, 1500);
 });
 
 $("manualToggle").addEventListener("click", () => {
-  $("manual").hidden = !$("manual").hidden;
-  if (!$("manual").hidden) $("paste").focus();
+  setImportOpen($("manual").hidden);
 });
 
 $("cancelImport").addEventListener("click", () => {
-  $("manual").hidden = true;
+  setImportOpen(false);
 });
 
-$("add").addEventListener("click", async () => {
-  showErr(null);
-  const btn = $("add");
-  btn.disabled = true;
-  $("fetchHint").textContent = L().fetching;
-  try {
-    profiles = await window.aether.addProfile($("paste").value);
-    $("paste").value = "";
-    $("manual").hidden = true;
-    const s = await window.aether.state();
-    applyState(s);
-    if (!profiles.some((x) => x.id === selected)) selected = profiles[0] ? profiles[0].id : null;
-    window.aether.setSelection(selected, selectedProto);
-  } catch (e) {
-    showErr(e.message || String(e));
-  } finally {
-    btn.disabled = false;
-    paint();
+$("add").addEventListener("click", submitImport);
+
+$("paste").addEventListener("keydown", (ev) => {
+  if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
+    ev.preventDefault();
+    submitImport();
   }
 });
 
@@ -735,8 +805,7 @@ $("clearSubBtn").addEventListener("click", async () => {
 
 $("reload").addEventListener("click", async () => {
   if (!subscription) {
-    $("manual").hidden = false;
-    $("paste").focus();
+    setImportOpen(true);
     return showErr(L().needSub);
   }
   const btn = $("reload");

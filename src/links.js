@@ -377,7 +377,7 @@ function fallbackCandidates(store, baseId, { mitm = false } = {}) {
 
 // sing-box her zaman on yuzdedir (proxy/TUN, DNS, yonlendirme). XHTTP, Reality ve VLESS Encryption
 // hatlarinda trafik yerel SOCKS ile Xray'e verilir; sunucuya Xray baglanir.
-function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess, xrayPath, platform }) {
+function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess, xrayPath, platform, ipv6 = true }) {
   const viaXray = needsXray(outbound);
   let ob;
   if (viaXray) {
@@ -415,13 +415,17 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     cfg.route.rules.push({ network: "udp", port: 443, action: "reject" });
   }
   if (tun) {
-    // 198.18.0.1/30 (RFC 2544) Docker/MEB 172.16-31 aglariyla cakismaz; IPv6 CIDR eklenerek
+    // 198.18.0.1/30 (RFC 2544) Docker/MEB 172.16-31 aglariyla cakismaz; IPv6 aciksa IPv6 CIDR eklenerek
     // dual-stack aglarda IPv6 trafik/DNS sizintisi TUN icinde yakalanip kapatilir.
+    // Cekirdekte IPv6 kapaliysa (Linux disable_ipv6=1) yalnizca IPv4 verilir, aksi halde tun-in acilmaz.
     // Windows'ta gvisor stack, Public Wi-Fi guvenlik duvarinin kernel TCP stack'i kesmesini onler.
     const stack = platform === "win32" ? "gvisor" : "mixed";
+    const tunAddress = ipv6 === false
+      ? ["198.18.0.1/30"]
+      : ["198.18.0.1/30", "fdfe:dcba:9876::1/126"];
     cfg.inbounds.unshift({
       type: "tun", tag: "tun-in", interface_name: "aether-tun",
-      address: ["198.18.0.1/30", "fdfe:dcba:9876::1/126"],
+      address: tunAddress,
       auto_route: true, strict_route: true, stack,
     });
     const directHosts = [outbound && outbound.server, uplink && uplink.server]
@@ -447,10 +451,10 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     cfg.route.rules.splice(1, 0, { protocol: "dns", action: "hijack-dns" });
     if (viaXray) {
       cfg.route.find_process = true;
-      const procRule = xrayPath
-        ? { process_path: [xrayPath], outbound: "direct" }
-        : { process_name: [xrayProcess], outbound: "direct" };
-      cfg.route.rules.splice(2, 0, procRule);
+      const procRules = [];
+      if (xrayPath) procRules.push({ process_path: [xrayPath], outbound: "direct" });
+      if (xrayProcess) procRules.push({ process_name: [xrayProcess], outbound: "direct" });
+      if (procRules.length) cfg.route.rules.splice(2, 0, ...procRules);
     }
     cfg.route.rules.push({ ip_version: 6, action: "reject" });
   }
@@ -553,22 +557,162 @@ function parseIp(text) {
   return net.isIP(candidate) ? candidate : "";
 }
 
+// ---------------------------------------------------------------------------
+// TUN yetki yukseltme yardimcilari (Linux pkexec / FUSE + Windows UAC)
+// ---------------------------------------------------------------------------
+
+const PKEXEC_AUTH_MARKER = "__AETHER_AUTH_OK__";
+
+// POSIX sh (dash + bash) uyumlu pkexec koruyucu kabugu:
+// 1) Yetki alindigi anda stderr'e PKEXEC_AUTH_MARKER yazar (Electron sifre bekleme zaman asimini durdurur).
+// 2) Electron iptal etmediyse stdin'den "START" bekler; iptal edildiyse aether-core'u hic baslatmadan cikar.
+// 3) Ana kabuk dogrudan aether-core'u (wait "$P") bekler: cekirdek hata verip erken kapanirsa
+//    kabuk ASLA stdin'de asili kalmaz, gercek cikis koduyla aninda cikar.
+// 4) Arka plan gozcu (builtin read <&3) Electron stdin'i kapattiginda veya coktugunde SIGTERM -> SIGKILL gonderir.
+function buildPkexecWrapper() {
+  return [
+    "exec 3<&0",
+    `printf '${PKEXEC_AUTH_MARKER}\\n' >&2`,
+    "IFS= read -r CMD <&3 || exit 0",
+    '[ "$CMD" = "START" ] || exit 0',
+    '"$1" run -c "$2" </dev/null 3<&- &',
+    "P=$!",
+    "(",
+    "  exec >/dev/null 2>&1",
+    "  while IFS= read -r _ <&3; do :; done",
+    '  kill -TERM "$P" 2>/dev/null',
+    "  sleep 2",
+    '  kill -KILL "$P" 2>/dev/null',
+    ") &",
+    "W=$!",
+    "exec 3<&-",
+    'trap \'kill -TERM "$P" 2>/dev/null\' TERM INT HUP',
+    'wait "$P"',
+    "RC=$?",
+    'kill "$W" 2>/dev/null || true',
+    'exit "$RC"',
+  ].join("\n");
+}
+
+function classifyPkexecExit(code, stderr, authConfirmed) {
+  if (authConfirmed) return null;
+  const low = String(stderr || "").toLowerCase();
+  if (code === 126 || low.includes("dismissed") || low.includes("request dismissed")) {
+    return { fatal: true, code: "AUTH_CANCELLED", message: "Yönetici şifresi iptal edildi." };
+  }
+  if (low.includes("no authentication agent")) {
+    return {
+      fatal: true,
+      code: "NO_POLKIT_AGENT",
+      message: "Polkit yetki aracı bulunamadı. Masaüstü yetki servisini etkinleştirin veya terminalden setcap uygulayın.",
+    };
+  }
+  if (code === 127 || low.includes("not authorized") || low.includes("error executing command")) {
+    return {
+      fatal: true,
+      code: "AUTH_FAILED",
+      message: "Yönetici yetkilendirmesi başarısız oldu. Şifreyi kontrol edin veya terminalden setcap uygulayın.",
+    };
+  }
+  return {
+    fatal: true,
+    code: "AUTH_FAILED",
+    message: `Yetkilendirme başlatılamadı (pkexec çıkış kodu ${code ?? "?"}).`,
+  };
+}
+
+function unescapeMountPath(raw) {
+  return String(raw || "").replace(/\\([0-7]{3})/g, (_m, oct) => String.fromCharCode(parseInt(oct, 8)));
+}
+
+function parseProcMounts(text) {
+  const out = [];
+  for (const line of String(text || "").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
+    const parts = trimmed.split(/\s+/);
+    if (parts.length < 4) continue;
+    out.push({
+      mountpoint: unescapeMountPath(parts[1]),
+      fstype: parts[2].toLowerCase(),
+      options: parts[3].split(","),
+    });
+  }
+  return out;
+}
+
+function mountForPath(targetPath, mounts) {
+  const p = String(targetPath || "");
+  if (!p || !Array.isArray(mounts)) return null;
+  let best = null;
+  for (const m of mounts) {
+    const mp = m.mountpoint;
+    const matches = mp === "/"
+      ? p.startsWith("/")
+      : p === mp || p.startsWith(`${mp}/`);
+    if (matches && (!best || mp.length > best.mountpoint.length)) best = m;
+  }
+  return best;
+}
+
+// AppImage FUSE baglantisi (/tmp/.mount_*) veya kullaniciya ozel FUSE/ecryptfs/NFS baglantilari
+// Linux'ta root (pkexec) tarafindan okunup calistirilamaz (EACCES).
+function needsRootStaging(targetPath, mounts) {
+  const p = String(targetPath || "");
+  if (!p) return false;
+  if (p.includes("/.mount_")) return true;
+  const m = mountForPath(p, mounts);
+  if (!m) return false;
+  if (m.fstype === "fuseblk") return false;
+  if (m.fstype === "fuse" || m.fstype.startsWith("fuse.")) {
+    return !m.options.includes("allow_other") && !m.options.includes("allow_root");
+  }
+  return ["ecryptfs", "nfs", "nfs4", "cifs", "smb3"].includes(m.fstype);
+}
+
+function isMountNoExec(targetPath, mounts) {
+  const m = mountForPath(targetPath, mounts);
+  return Boolean(m && m.options.includes("noexec"));
+}
+
+function quoteWinArg(arg) {
+  const s = String(arg || "");
+  if (!s) return '""';
+  if (!/[\s"]/.test(s)) return s;
+  return `"${s.replace(/(\\*)"/g, '$1$1\\"').replace(/(\\+)$/, "$1$1")}"`;
+}
+
+function formatPowerShellArgList(args) {
+  return (Array.isArray(args) ? args : [])
+    .map((a) => `'${quoteWinArg(a).replace(/'/g, "''")}'`)
+    .join(",");
+}
+
 module.exports = {
   DIRECT_DOMAINS,
   LINK_SCHEMES,
+  PKEXEC_AUTH_MARKER,
   buildCoreConfig,
+  buildPkexecWrapper,
   buildXrayConfig,
+  classifyPkexecExit,
   fallbackCandidates,
+  formatPowerShellArgList,
   hasLinkScheme,
+  isMountNoExec,
   isReality,
   makeProfile,
   migrateSubscriptionUrl,
+  mountForPath,
+  needsRootStaging,
   needsXray,
   normalizeSubscription,
   parseIp,
   parseLink,
+  parseProcMounts,
   parseSubscription,
   pickProfile,
   proxyOutboundFromConfig,
+  quoteWinArg,
   xrayPins,
 };

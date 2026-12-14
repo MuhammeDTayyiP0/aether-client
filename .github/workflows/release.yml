@@ -66,11 +66,14 @@ jobs:
             const [px] = L.parseSubscription(xh);
             for (const tun of [false, true]) for (const insecure of [false, true]) {
               for (const plat of ["linux", "win32"]) {
-                const opts = { tun, insecure, uplink: { server: "10.0.0.1", server_port: 8080 }, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray", xrayPath: "/usr/bin/aether-xray", platform: plat };
-                fs.writeFileSync(`cfg-${plat}-${tun}-${insecure}.json`, JSON.stringify(L.buildCoreConfig(p.outbound, opts)));
-                fs.writeFileSync(`cfg-ws-${plat}-${tun}-${insecure}.json`, JSON.stringify(L.buildCoreConfig(pws.outbound, opts)));
-                fs.writeFileSync(`cfg-real-${plat}-${tun}-${insecure}.json`, JSON.stringify(L.buildCoreConfig(pr.outbound, opts)));
-                fs.writeFileSync(`cfg-xh-${plat}-${tun}-${insecure}.json`, JSON.stringify(L.buildCoreConfig(px.outbound, opts)));
+                for (const ipv6 of (tun ? [true, false] : [true])) {
+                  const opts = { tun, insecure, uplink: { server: "10.0.0.1", server_port: 8080 }, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray", xrayPath: "/usr/bin/aether-xray", platform: plat, ipv6 };
+                  const tag = `${plat}-${tun}-${insecure}-v6${ipv6 ? 1 : 0}`;
+                  fs.writeFileSync(`cfg-${tag}.json`, JSON.stringify(L.buildCoreConfig(p.outbound, opts)));
+                  fs.writeFileSync(`cfg-ws-${tag}.json`, JSON.stringify(L.buildCoreConfig(pws.outbound, opts)));
+                  fs.writeFileSync(`cfg-real-${tag}.json`, JSON.stringify(L.buildCoreConfig(pr.outbound, opts)));
+                  fs.writeFileSync(`cfg-xh-${tag}.json`, JSON.stringify(L.buildCoreConfig(px.outbound, opts)));
+                }
               }
             }
             fs.writeFileSync("xray-pin.json", JSON.stringify(L.buildXrayConfig(px.outbound, { pins: ["1dfc1605fbad358d8bc844f76d15203fac9ca5c1a79fd4857ffaf2864fbebf96"], uplink: { server: "10.0.0.1", server_port: 8080 }, socksPort: 17891 })));

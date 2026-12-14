@@ -1,5 +1,9 @@
-// node test/links.test.js — link ayristirma ve sing-box config uretimi testleri
+// node test/links.test.js — link ayristirma, sing-box config ve TUN/yetki yardimcilari testleri
 const assert = require("assert");
+const { spawn } = require("child_process");
+const fs = require("fs");
+const os = require("os");
+const path = require("path");
 const L = require("../src/links");
 
 const UUID = "56c95c41-4193-46ad-9f33-494cbd6a688e";
@@ -271,8 +275,145 @@ test("buildXrayConfig: non-xhttp TCP VLESS Encryption agi tcp kalir", () => {
   assert.strictEqual(x.outbounds[0].settings.vnext[0].users[0].encryption, VLESS_ENC);
 });
 
-if (failed) {
-  console.log(`\n${failed} test basarisiz`);
-  process.exit(1);
+test("buildCoreConfig: ipv6=false yalnizca IPv4 TUN adresi uretir (disable_ipv6 uyumu)", () => {
+  const cfgV4 = L.buildCoreConfig(xh.outbound, {
+    tun: true, insecure: false, uplink: null, localPort: 17890,
+    xrayPort: 17891, xrayProcess: "aether-xray", xrayPath: "/opt/Aether/resources/bin/aether-xray",
+    platform: "linux", ipv6: false,
+  });
+  assert.deepStrictEqual(cfgV4.inbounds[0].address, ["198.18.0.1/30"]);
+  assert.strictEqual(cfgV4.inbounds[0].stack, "mixed");
+  const iDns = cfgV4.route.rules.findIndex((r) => r.action === "hijack-dns");
+  const iPath = cfgV4.route.rules.findIndex((r) => Array.isArray(r.process_path));
+  const iName = cfgV4.route.rules.findIndex((r) => Array.isArray(r.process_name));
+  assert.ok(iPath === iDns + 1 && iName === iPath + 1, "process_path ve process_name ayri OR kurallari olmali");
+  assert.deepStrictEqual(cfgV4.route.rules[iPath], { process_path: ["/opt/Aether/resources/bin/aether-xray"], outbound: "direct" });
+  assert.deepStrictEqual(cfgV4.route.rules[iName], { process_name: ["aether-xray"], outbound: "direct" });
+});
+
+test("Linux mount & AppImage FUSE root erisim tespiti", () => {
+  const sample = [
+    "/dev/nvme0n1p2 / ext4 rw,relatime 0 0",
+    "tmpfs /tmp tmpfs rw,nosuid,nodev,noexec 0 0",
+    "aether.AppImage /tmp/.mount_aether123 fuse.aether ro,nosuid,nodev,user_id=1000 0 0",
+    "shared /mnt/shared fuse.sshfs rw,allow_other 0 0",
+    "/dev/sda1 /mnt/win fuseblk rw,relatime 0 0",
+    "vault /home/ali ecryptfs rw,relatime 0 0",
+  ].join("\n");
+  const mounts = L.parseProcMounts(sample);
+  assert.strictEqual(L.needsRootStaging("/tmp/.mount_aether123/usr/lib/aether/resources/bin/aether-core", mounts), true);
+  assert.strictEqual(L.needsRootStaging("/opt/Aether/resources/bin/aether-core", mounts), false);
+  assert.strictEqual(L.needsRootStaging("/mnt/shared/aether-core", mounts), false);
+  assert.strictEqual(L.needsRootStaging("/mnt/win/aether-core", mounts), false);
+  assert.strictEqual(L.needsRootStaging("/home/ali/.config/aether/active.json", mounts), true);
+  assert.strictEqual(L.isMountNoExec("/tmp/aether-tun-1000", mounts), true);
+  assert.strictEqual(L.isMountNoExec("/var/tmp/aether-tun-1000", mounts), false);
+});
+
+test("pkexec cikis kodlari siniflandirmasi (126 iptal, 127 polkit)", () => {
+  const c126 = L.classifyPkexecExit(126, "Error executing command as another user: Request dismissed", false);
+  assert.strictEqual(c126.code, "AUTH_CANCELLED");
+  assert.strictEqual(c126.fatal, true);
+  const cAgent = L.classifyPkexecExit(127, "No authentication agent found.", false);
+  assert.strictEqual(cAgent.code, "NO_POLKIT_AGENT");
+  assert.strictEqual(cAgent.fatal, true);
+  const c127 = L.classifyPkexecExit(127, "Error executing command as another user: Not authorized", false);
+  assert.strictEqual(c127.code, "AUTH_FAILED");
+  assert.strictEqual(L.classifyPkexecExit(1, "boom", true), null);
+});
+
+test("Windows PowerShell RunAs arguman kacisi (bosluk ve tirnak)", () => {
+  const args = [
+    "--aether-data-dir=C:\\Users\\Ali O'Neil\\AppData\\Roaming\\aether-client",
+    "--aether-auto-connect",
+  ];
+  const formatted = L.formatPowerShellArgList(args);
+  assert.strictEqual(
+    formatted,
+    '\'"--aether-data-dir=C:\\Users\\Ali O\'\'Neil\\AppData\\Roaming\\aether-client"\',\'--aether-auto-connect\'',
+  );
+  assert.strictEqual(L.quoteWinArg("C:\\Users\\Ali Veli\\"), '"C:\\Users\\Ali Veli\\\\"');
+});
+
+const asyncTests = [];
+function testAsync(name, fn) {
+  asyncTests.push({ name, fn });
 }
-console.log("\ntum testler gecti");
+
+if (process.platform === "linux") {
+  function runPkexecWrapperMock(mockScript, onAuth) {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "aether-wrap-test-"));
+    const fakeBin = path.join(tmpDir, "fake-core");
+    fs.writeFileSync(fakeBin, `#!/bin/sh\n${mockScript}\n`, { mode: 0o755 });
+    return new Promise((resolve, reject) => {
+      const proc = spawn("sh", ["-c", L.buildPkexecWrapper(), "_", fakeBin, "dummy.json"], {
+        stdio: ["pipe", "pipe", "pipe"],
+      });
+      if (proc.stdin) proc.stdin.on("error", () => {});
+      let err = "";
+      let handledAuth = false;
+      const timer = setTimeout(() => {
+        try { proc.kill("SIGKILL"); } catch { /* yok */ }
+        reject(new Error(`wrapper zaman asimi; stderr=${err}`));
+      }, 6000);
+      proc.stderr.on("data", (d) => {
+        err += d.toString();
+        if (!handledAuth && err.includes(L.PKEXEC_AUTH_MARKER)) {
+          handledAuth = true;
+          onAuth(proc);
+        }
+      });
+      proc.on("close", (code) => {
+        clearTimeout(timer);
+        fs.rmSync(tmpDir, { recursive: true, force: true });
+        resolve({ code, err, handledAuth });
+      });
+    });
+  }
+
+  testAsync("pkexec wrapper: erken coken cekirdekte asili kalmaz, gercek cikis kodunu doner", async () => {
+    const r = await runPkexecWrapperMock('echo "fatal: tun failed" >&2; exit 42', (p) => {
+      p.stdin.write("START\n");
+    });
+    assert.strictEqual(r.handledAuth, true);
+    assert.strictEqual(r.code, 42);
+    assert.ok(r.err.includes("fatal: tun failed"));
+  });
+
+  testAsync("pkexec wrapper: iptal sonrasi stdin kapaliysa cekirdegi hic baslatmadan cikar", async () => {
+    const r = await runPkexecWrapperMock('echo "SHOULD_NOT_RUN" >&2; exit 99', (p) => {
+      p.stdin.end();
+    });
+    assert.strictEqual(r.handledAuth, true);
+    assert.strictEqual(r.code, 0);
+    assert.ok(!r.err.includes("SHOULD_NOT_RUN"));
+  });
+
+  testAsync("pkexec wrapper: stdin kapaninca calisan cekirdege SIGTERM gonderir", async () => {
+    const script = `exec "${process.execPath}" -e 'process.on("SIGTERM", () => { console.error("CLEAN_TERM"); process.exit(0); }); setInterval(() => {}, 1000);'`;
+    const r = await runPkexecWrapperMock(script, (p) => {
+      p.stdin.write("START\n");
+      setTimeout(() => p.stdin.end(), 250);
+    });
+    assert.strictEqual(r.handledAuth, true);
+    assert.strictEqual(r.code, 0);
+    assert.ok(r.err.includes("CLEAN_TERM"));
+  });
+}
+
+(async () => {
+  for (const t of asyncTests) {
+    try {
+      await t.fn();
+      console.log(`ok   ${t.name}`);
+    } catch (e) {
+      failed += 1;
+      console.log(`FAIL ${t.name}\n     ${e.message}`);
+    }
+  }
+  if (failed) {
+    console.log(`\n${failed} test basarisiz`);
+    process.exit(1);
+  }
+  console.log("\ntum testler gecti");
+})();

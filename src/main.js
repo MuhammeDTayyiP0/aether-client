@@ -12,6 +12,7 @@ const path = require("path");
 const fs = require("fs");
 const http = require("http");
 const net = require("net");
+const dns = require("dns");
 const tls = require("tls");
 const crypto = require("crypto");
 const { spawn, execFileSync } = require("child_process");
@@ -1131,63 +1132,75 @@ function safeRealpath(p) {
   }
 }
 
+function stageExecForRoot(bin, mounts, label) {
+  const realBin = safeRealpath(bin);
+  if (!needsRootStaging(realBin, mounts)) return realBin;
+  const uid = typeof process.getuid === "function" ? process.getuid() : process.pid;
+  const candidates = [
+    path.join(app.getPath("userData"), "runtime"),
+    `/tmp/aether-tun-${uid}`,
+    `/var/tmp/aether-tun-${uid}`,
+  ];
+  let dir = null;
+  for (const c of candidates) {
+    if (needsRootStaging(c, mounts)) continue;
+    if (isMountNoExec(c, mounts)) continue;
+    try {
+      fs.mkdirSync(c, { recursive: true, mode: 0o700 });
+      fs.chmodSync(c, 0o700);
+      dir = c;
+      break;
+    } catch { /* sonraki adaya gec */ }
+  }
+  if (!dir) throw new Error("Root erişimli geçici TUN çalışma dizini oluşturulamadı.");
+  const dst = path.join(dir, path.basename(realBin));
+  const srcStat = fs.statSync(realBin);
+  let needCopy = true;
+  try {
+    const dstStat = fs.statSync(dst);
+    if (dstStat.size === srcStat.size && Math.floor(dstStat.mtimeMs) === Math.floor(srcStat.mtimeMs)) {
+      fs.chmodSync(dst, 0o700);
+      needCopy = false;
+    }
+  } catch { /* hedef yok */ }
+  if (needCopy) {
+    const tmp = `${dst}.${process.pid}.tmp`;
+    fs.copyFileSync(realBin, tmp);
+    fs.chmodSync(tmp, 0o700);
+    try { fs.utimesSync(tmp, srcStat.atime, srcStat.mtime); } catch { /* yoksay */ }
+    fs.renameSync(tmp, dst);
+  }
+  pushLog("tun", `AppImage/FUSE ${label} root erisimli yola kopyalandi: ${dst}`);
+  return dst;
+}
+
 // Linux AppImage (/tmp/.mount_*) veya kullaniciya ozel FUSE/ecryptfs/NFS baglantilarinda root (pkexec)
 // dosyaya EACCES alir. Cekirdek/config boyle bir yoldaysa root'un okuyup calistirabilecegi ozel (0700) dizine kopyala.
 function prepareRootCorePaths(bin, cfgPath) {
   if (process.platform !== "linux") return { coreBin: bin, coreCfg: cfgPath };
-  const realBin = safeRealpath(bin);
   const realCfg = safeRealpath(cfgPath);
   const mounts = readLinuxMounts();
-  const stageBin = needsRootStaging(realBin, mounts);
-  const stageCfg = needsRootStaging(realCfg, mounts);
-  if (!stageBin && !stageCfg) return { coreBin: realBin, coreCfg: realCfg };
+  const coreBin = stageExecForRoot(bin, mounts, "cekirdegi");
 
-  const uid = typeof process.getuid === "function" ? process.getuid() : process.pid;
-  const pickDir = (requireExec) => {
+  let coreCfg = realCfg;
+  if (needsRootStaging(realCfg, mounts)) {
+    const uid = typeof process.getuid === "function" ? process.getuid() : process.pid;
     const candidates = [
       path.join(app.getPath("userData"), "runtime"),
       `/tmp/aether-tun-${uid}`,
       `/var/tmp/aether-tun-${uid}`,
     ];
-    for (const dir of candidates) {
-      if (needsRootStaging(dir, mounts)) continue;
-      if (requireExec && isMountNoExec(dir, mounts)) continue;
+    let dir = null;
+    for (const c of candidates) {
+      if (needsRootStaging(c, mounts)) continue;
       try {
-        fs.mkdirSync(dir, { recursive: true, mode: 0o700 });
-        fs.chmodSync(dir, 0o700);
-        return dir;
+        fs.mkdirSync(c, { recursive: true, mode: 0o700 });
+        fs.chmodSync(c, 0o700);
+        dir = c;
+        break;
       } catch { /* sonraki adaya gec */ }
     }
-    throw new Error("Root erişimli geçici TUN çalışma dizini oluşturulamadı.");
-  };
-
-  let coreBin = realBin;
-  if (stageBin) {
-    const dir = pickDir(true);
-    const dst = path.join(dir, path.basename(realBin));
-    const srcStat = fs.statSync(realBin);
-    let needCopy = true;
-    try {
-      const dstStat = fs.statSync(dst);
-      if (dstStat.size === srcStat.size && Math.floor(dstStat.mtimeMs) === Math.floor(srcStat.mtimeMs)) {
-        fs.chmodSync(dst, 0o700);
-        needCopy = false;
-      }
-    } catch { /* hedef yok */ }
-    if (needCopy) {
-      const tmp = `${dst}.${process.pid}.tmp`;
-      fs.copyFileSync(realBin, tmp);
-      fs.chmodSync(tmp, 0o700);
-      try { fs.utimesSync(tmp, srcStat.atime, srcStat.mtime); } catch { /* yoksay */ }
-      fs.renameSync(tmp, dst);
-    }
-    coreBin = dst;
-    pushLog("tun", `AppImage/FUSE cekirdegi root erisimli yola kopyalandi: ${coreBin}`);
-  }
-
-  let coreCfg = realCfg;
-  if (stageCfg) {
-    const dir = pickDir(false);
+    if (!dir) throw new Error("Root erişimli geçici TUN çalışma dizini oluşturulamadı.");
     const dst = path.join(dir, "active.json");
     const tmp = `${dst}.${process.pid}.tmp`;
     fs.copyFileSync(realCfg, tmp);
@@ -1197,6 +1210,26 @@ function prepareRootCorePaths(bin, cfgPath) {
     pushLog("tun", `FUSE config root erisimli yola kopyalandi: ${coreCfg}`);
   }
   return { coreBin, coreCfg };
+}
+
+function resolveHostIPv4(host, timeoutMs = 3000) {
+  const h = String(host || "").trim();
+  if (!h) return Promise.resolve([]);
+  const ver = net.isIP(h);
+  if (ver === 4) return Promise.resolve(h.startsWith("127.") || h === "0.0.0.0" ? [] : [h]);
+  if (ver === 6) return Promise.resolve([]);
+  const clean = (list) => Array.from(new Set(
+    (Array.isArray(list) ? list : [])
+      .map((x) => (typeof x === "string" ? x : x && x.address))
+      .filter((ip) => ip && net.isIPv4(ip) && !ip.startsWith("127.") && ip !== "0.0.0.0"),
+  ));
+  const lookup = dns.promises.resolve4(h)
+    .then(clean)
+    .catch(() => dns.promises.lookup(h, { family: 4, all: true }).then(clean).catch(() => []));
+  return Promise.race([
+    lookup,
+    new Promise((resolve) => setTimeout(() => resolve([]), timeoutMs)),
+  ]);
 }
 
 // ---------------------------------------------------------------------------
@@ -1331,7 +1364,28 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   const explain = (msg) => (reality || network ? msg : `${msg} (Ağ yoklanamadı; güvenlik için sertifika doğrulaması açık tutuldu.)`);
 
   const viaXray = needsXray(profile.outbound);
+  pushLog("core", `baslatiliyor: ${profile.name} (${profile.meta.proto}/${profile.meta.net}, tun=${isTun}, viaXray=${viaXray})`);
+
+  // TUN modunda sunucu (veya kurum proxy) IP'sini TUN acilmadan once coz:
+  // 1) tun.route_exclude_address ile OS kernel yonlendirmesi Xray paketlerini hic TUN'a sokmadan fiziksel NIC'ten cikarir.
+  // 2) Xray dogrudan cozulen IP'ye baglanir (SNI/Host alan adi kalir), TUN acikken DNS dongusu olusmaz.
+  let bypassIps = [];
+  let dialAddress = "";
+  if (isTun) {
+    if (uplink && uplink.server) {
+      bypassIps = await resolveHostIPv4(uplink.server);
+    } else if (profile.outbound && profile.outbound.server) {
+      bypassIps = await resolveHostIPv4(profile.outbound.server);
+      if (viaXray && bypassIps.length && !net.isIP(profile.outbound.server)) {
+        dialAddress = bypassIps[0];
+      }
+    }
+    if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
+    pushLog("tun", `bypass IP: ${bypassIps.join(", ") || "yok"}${dialAddress ? ` (xray dial=${dialAddress})` : ""}`);
+  }
+
   let xrayPort = 0;
+  let xrayBinActual = xbin;
   let xrayBuf = "";
   let coreBuf = "";
   const appendTo = (setter, getter) => (d) => {
@@ -1344,17 +1398,23 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
 
   if (viaXray) {
     if (!fs.existsSync(xbin)) throw new Error("Xray çekirdeği bulunamadı — GitHub Release paketini kullanın");
+    // Linux AppImage/FUSE icinden calisan Xray'i de root erisimli dizine kopyala (find_process yedek guvenligi).
+    if (isTun && usePkexec && process.platform === "linux") {
+      try {
+        xrayBinActual = stageExecForRoot(xbin, readLinuxMounts(), "xray");
+      } catch { /* zorunlu degil; route_exclude_address ana bypass katmani */ }
+    }
     const pins = reality ? [] : xrayPins(profile.outbound, network);
     if (insecure && !pins.length) {
       throw new Error("Ağın sertifikası okunamadı; XHTTP bu ağda kullanılamıyor. VMess HTTPUpgrade hattını deneyin.");
     }
     xrayPort = await allocateLoopbackPort();
-    const xcfg = buildXrayConfig(profile.outbound, { pins, uplink, socksPort: xrayPort });
+    const xcfg = buildXrayConfig(profile.outbound, { pins, uplink, socksPort: xrayPort, dialAddress });
     const xcfgPath = dataPath("xray.json");
     writeAtomic(xcfgPath, JSON.stringify(xcfg, null, 2));
 
-    const xproc = spawn(xbin, ["run", "-c", xcfgPath], {
-      cwd: path.dirname(xbin),
+    const xproc = spawn(xrayBinActual, ["run", "-c", xcfgPath], {
+      cwd: path.dirname(xrayBinActual),
       stdio: ["ignore", "pipe", "pipe"],
       windowsHide: true,
     });
@@ -1402,7 +1462,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   if (isTun && !ipv6Enabled) {
     pushLog("tun", "host cekirdeginde IPv6 kapali; IPv4-only TUN yapilandirmasi kullaniliyor");
   }
-  const realXbin = viaXray ? safeRealpath(xbin) : xbin;
+  const realXbin = viaXray ? safeRealpath(xrayBinActual) : xrayBinActual;
   const cfg = buildCoreConfig(profile.outbound, {
     tun: isTun,
     insecure,
@@ -1413,6 +1473,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     xrayPath: realXbin,
     platform: process.platform,
     ipv6: ipv6Enabled,
+    bypassIps,
   });
   const cfgPath = dataPath("active.json");
   writeAtomic(cfgPath, JSON.stringify(cfg, null, 2));
@@ -1584,6 +1645,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
       throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     }
     const rawErr = extractCoreError(coreBuf) || extractCoreError(xrayBuf);
+    pushLog("core", `baslatma hatasi: ${rawErr || (e && e.message) || e}`);
     await stopCore();
     if (e && e.fatal) {
       const msg = e.code ? friendlyErr(e) : explain(friendlyErr(rawErr || e));

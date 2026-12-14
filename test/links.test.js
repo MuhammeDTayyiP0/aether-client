@@ -291,6 +291,32 @@ test("buildCoreConfig: ipv6=false yalnizca IPv4 TUN adresi uretir (disable_ipv6 
   assert.deepStrictEqual(cfgV4.route.rules[iName], { process_name: ["aether-xray"], outbound: "direct" });
 });
 
+test("TUN bypass: route_exclude_address ve xray dialAddress SNI/Host koruyarak donguyu engeller", () => {
+  const cfgReal = L.buildCoreConfig(realityNode.outbound, {
+    tun: true, insecure: false, uplink: null, localPort: 17890,
+    xrayPort: 17891, xrayProcess: "aether-xray", xrayPath: "/opt/aether-xray",
+    platform: "linux", ipv6: true,
+  });
+  assert.deepStrictEqual(cfgReal.inbounds[0].route_exclude_address, ["203.0.113.10/32"]);
+  assert.ok(cfgReal.route.rules.some((r) => Array.isArray(r.ip_cidr) && r.ip_cidr.includes("203.0.113.10/32") && r.outbound === "direct"));
+
+  const cfgXh = L.buildCoreConfig(xh.outbound, {
+    tun: true, insecure: false, uplink: null, localPort: 17890,
+    xrayPort: 17891, xrayProcess: "aether-xray", xrayPath: "/opt/aether-xray",
+    platform: "linux", ipv6: false, bypassIps: ["104.21.10.10", "127.0.0.1", "2606:4700::1", "104.21.10.10"],
+  });
+  assert.deepStrictEqual(cfgXh.inbounds[0].route_exclude_address, ["104.21.10.10/32"]);
+
+  const xDial = L.buildXrayConfig(xh.outbound, { pins: [], uplink: null, socksPort: 17891, dialAddress: "104.21.10.10" });
+  assert.strictEqual(xDial.outbounds[0].settings.vnext[0].address, "104.21.10.10");
+  assert.strictEqual(xDial.outbounds[0].streamSettings.tlsSettings.serverName, D);
+  assert.strictEqual(xDial.outbounds[0].streamSettings.xhttpSettings.host, D);
+
+  // Okul/kurum proxy'si (uplink) varsa CONNECT icin alan adi korunmali
+  const xUplink = L.buildXrayConfig(xh.outbound, { pins: [], uplink: { server: "10.0.0.1", server_port: 8080 }, socksPort: 17891, dialAddress: "104.21.10.10" });
+  assert.strictEqual(xUplink.outbounds[0].settings.vnext[0].address, D);
+});
+
 test("Linux mount & AppImage FUSE root erisim tespiti", () => {
   const sample = [
     "/dev/nvme0n1p2 / ext4 rw,relatime 0 0",

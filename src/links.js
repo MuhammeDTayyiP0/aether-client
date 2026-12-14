@@ -375,9 +375,30 @@ function fallbackCandidates(store, baseId, { mitm = false } = {}) {
   return [base, ...rest];
 }
 
+function formatBypassCidrs(ips, { ipv6 = true } = {}) {
+  const out = [];
+  const seen = new Set();
+  for (const raw of Array.isArray(ips) ? ips : []) {
+    const ip = String(raw || "").trim();
+    const ver = net.isIP(ip);
+    if (!ver) continue;
+    if (ver === 4) {
+      if (ip.startsWith("127.") || ip === "0.0.0.0") continue;
+      const cidr = `${ip}/32`;
+      if (!seen.has(cidr)) { seen.add(cidr); out.push(cidr); }
+    } else if (ver === 6 && ipv6 !== false) {
+      const low = ip.toLowerCase();
+      if (low === "::1" || low === "::") continue;
+      const cidr = `${ip}/128`;
+      if (!seen.has(cidr)) { seen.add(cidr); out.push(cidr); }
+    }
+  }
+  return out;
+}
+
 // sing-box her zaman on yuzdedir (proxy/TUN, DNS, yonlendirme). XHTTP, Reality ve VLESS Encryption
 // hatlarinda trafik yerel SOCKS ile Xray'e verilir; sunucuya Xray baglanir.
-function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess, xrayPath, platform, ipv6 = true }) {
+function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess, xrayPath, platform, ipv6 = true, bypassIps = [] }) {
   const viaXray = needsXray(outbound);
   let ob;
   if (viaXray) {
@@ -423,11 +444,20 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     const tunAddress = ipv6 === false
       ? ["198.18.0.1/30"]
       : ["198.18.0.1/30", "fdfe:dcba:9876::1/126"];
-    cfg.inbounds.unshift({
+    // VPN sunucusu (veya kurum proxy'si) IP'lerini kernel yonlendirme tablosunda TUN disinda tut:
+    // boylece ayri surec olan aether-xray'in sunucu paketleri hic TUN'a girmeden fiziksel NIC'ten cikar
+    // (find_process/FUSE veya strict_route dongusu olusmaz).
+    const autoBypass = [];
+    if (uplink && uplink.server && net.isIP(uplink.server)) autoBypass.push(uplink.server);
+    else if (!uplink && outbound && outbound.server && net.isIP(outbound.server)) autoBypass.push(outbound.server);
+    const bypassCidrs = formatBypassCidrs([...bypassIps, ...autoBypass], { ipv6 });
+    const tunInbound = {
       type: "tun", tag: "tun-in", interface_name: "aether-tun",
       address: tunAddress,
       auto_route: true, strict_route: true, stack,
-    });
+    };
+    if (bypassCidrs.length) tunInbound.route_exclude_address = bypassCidrs;
+    cfg.inbounds.unshift(tunInbound);
     const directHosts = [outbound && outbound.server, uplink && uplink.server]
       .filter((h) => h && !net.isIP(h));
     const dnsRules = [
@@ -449,13 +479,14 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     // hijack-dns, Xray bypass kuralindan ONCE gelir: boylece Xray'in sanal TUN DNS'ine (198.18.0.2:53)
     // yaptigi sorgular fiziksel NIC'e dusup kaybolmaz, directHosts kuraliyla local DNS'ten cevaplanir.
     cfg.route.rules.splice(1, 0, { protocol: "dns", action: "hijack-dns" });
+    const bypassRules = [];
+    if (bypassCidrs.length) bypassRules.push({ ip_cidr: bypassCidrs, outbound: "direct" });
     if (viaXray) {
       cfg.route.find_process = true;
-      const procRules = [];
-      if (xrayPath) procRules.push({ process_path: [xrayPath], outbound: "direct" });
-      if (xrayProcess) procRules.push({ process_name: [xrayProcess], outbound: "direct" });
-      if (procRules.length) cfg.route.rules.splice(2, 0, ...procRules);
+      if (xrayPath) bypassRules.push({ process_path: [xrayPath], outbound: "direct" });
+      if (xrayProcess) bypassRules.push({ process_name: [xrayProcess], outbound: "direct" });
     }
+    if (bypassRules.length) cfg.route.rules.splice(2, 0, ...bypassRules);
     cfg.route.rules.push({ ip_version: 6, action: "reject" });
   }
   return cfg;
@@ -476,11 +507,14 @@ function xrayPins(outbound, network) {
 // Xray: 127.0.0.1:socksPort SOCKS -> VLESS XHTTP / VLESS Encryption / VLESS Reality.
 // Reality Xray 26.9.8+ ile X25519MLKEM768 ister (sing-box 1.14.2 uyumsuz); bu yuzden
 // Reality hatlari da gomulu Xray 26.9.9 cekirdegiyle calisir.
-function buildXrayConfig(outbound, { pins, uplink, socksPort }) {
+function buildXrayConfig(outbound, { pins, uplink, socksPort, dialAddress }) {
   const t = outbound.transport || {};
   const tls = outbound.tls;
   const reality = isReality(outbound);
   const netType = t.type || "tcp";
+  // TUN acikken (kurum proxy'si yoksa) onceden cozulen IP ile dogrudan baglan;
+  // TLS SNI ve HTTP Host yine alan adi olarak kalir, Xray icerde DNS dongusune girmez.
+  const serverAddr = (!uplink && dialAddress && net.isIP(dialAddress)) ? dialAddress : outbound.server;
   const stream = {
     network: netType,
     security: reality ? "reality" : (tls ? "tls" : "none"),
@@ -520,14 +554,14 @@ function buildXrayConfig(outbound, { pins, uplink, socksPort }) {
     proxyOutbound = {
       tag: "proxy",
       protocol: "trojan",
-      settings: { servers: [{ address: outbound.server, port: outbound.server_port, password: outbound.password }] },
+      settings: { servers: [{ address: serverAddr, port: outbound.server_port, password: outbound.password }] },
       streamSettings: stream,
     };
   } else if (outbound.type === "vmess") {
     proxyOutbound = {
       tag: "proxy",
       protocol: "vmess",
-      settings: { vnext: [{ address: outbound.server, port: outbound.server_port, users: [{ id: outbound.uuid, security: outbound.security || "chacha20-poly1305" }] }] },
+      settings: { vnext: [{ address: serverAddr, port: outbound.server_port, users: [{ id: outbound.uuid, security: outbound.security || "chacha20-poly1305" }] }] },
       streamSettings: stream,
     };
   } else {
@@ -536,7 +570,7 @@ function buildXrayConfig(outbound, { pins, uplink, socksPort }) {
     proxyOutbound = {
       tag: "proxy",
       protocol: "vless",
-      settings: { vnext: [{ address: outbound.server, port: outbound.server_port, users: [user] }] },
+      settings: { vnext: [{ address: serverAddr, port: outbound.server_port, users: [user] }] },
       streamSettings: stream,
     };
   }
@@ -697,6 +731,7 @@ module.exports = {
   buildXrayConfig,
   classifyPkexecExit,
   fallbackCandidates,
+  formatBypassCidrs,
   formatPowerShellArgList,
   hasLinkScheme,
   isMountNoExec,

@@ -67,17 +67,17 @@ jobs:
             for (const tun of [false, true]) for (const insecure of [false, true]) {
               for (const plat of ["linux", "win32"]) {
                 for (const ipv6 of (tun ? [true, false] : [true])) {
-                  const opts = { tun, insecure, uplink: { server: "10.0.0.1", server_port: 8080 }, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray", xrayPath: "/usr/bin/aether-xray", platform: plat, ipv6 };
+                  const opts = { tun, insecure, uplink: { server: "10.0.0.1", server_port: 8080 }, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray", xrayPath: "/usr/bin/aether-xray", platform: plat, ipv6, bypassIps: ["104.21.10.10", "10.0.0.1"] };
                   const tag = `${plat}-${tun}-${insecure}-v6${ipv6 ? 1 : 0}`;
                   fs.writeFileSync(`cfg-${tag}.json`, JSON.stringify(L.buildCoreConfig(p.outbound, opts)));
                   fs.writeFileSync(`cfg-ws-${tag}.json`, JSON.stringify(L.buildCoreConfig(pws.outbound, opts)));
-                  fs.writeFileSync(`cfg-real-${tag}.json`, JSON.stringify(L.buildCoreConfig(pr.outbound, opts)));
+                  fs.writeFileSync(`cfg-real-${tag}.json`, JSON.stringify(L.buildCoreConfig(pr.outbound, { ...opts, uplink: null, bypassIps: [] })));
                   fs.writeFileSync(`cfg-xh-${tag}.json`, JSON.stringify(L.buildCoreConfig(px.outbound, opts)));
                 }
               }
             }
-            fs.writeFileSync("xray-pin.json", JSON.stringify(L.buildXrayConfig(px.outbound, { pins: ["1dfc1605fbad358d8bc844f76d15203fac9ca5c1a79fd4857ffaf2864fbebf96"], uplink: { server: "10.0.0.1", server_port: 8080 }, socksPort: 17891 })));
-            fs.writeFileSync("xray-plain.json", JSON.stringify(L.buildXrayConfig(px.outbound, { pins: [], uplink: null, socksPort: 17891 })));
+            fs.writeFileSync("xray-pin.json", JSON.stringify(L.buildXrayConfig(px.outbound, { pins: ["1dfc1605fbad358d8bc844f76d15203fac9ca5c1a79fd4857ffaf2864fbebf96"], uplink: { server: "10.0.0.1", server_port: 8080 }, socksPort: 17891, dialAddress: "104.21.10.10" })));
+            fs.writeFileSync("xray-plain.json", JSON.stringify(L.buildXrayConfig(px.outbound, { pins: [], uplink: null, socksPort: 17891, dialAddress: "104.21.10.10" })));
             fs.writeFileSync("xray-reality.json", JSON.stringify(L.buildXrayConfig(pr.outbound, { pins: [], uplink: null, socksPort: 17891 })));
           '
           for f in cfg-*.json; do resources/bin/linux/aether-core check -c "$f"; done

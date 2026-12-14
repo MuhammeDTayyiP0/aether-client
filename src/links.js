@@ -439,8 +439,9 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     // 198.18.0.1/30 (RFC 2544) Docker/MEB 172.16-31 aglariyla cakismaz; IPv6 aciksa IPv6 CIDR eklenerek
     // dual-stack aglarda IPv6 trafik/DNS sizintisi TUN icinde yakalanip kapatilir.
     // Cekirdekte IPv6 kapaliysa (Linux disable_ipv6=1) yalnizca IPv4 verilir, aksi halde tun-in acilmaz.
-    // Windows'ta gvisor stack, Public Wi-Fi guvenlik duvarinin kernel TCP stack'i kesmesini onler.
-    const stack = platform === "win32" ? "gvisor" : "mixed";
+    // gvisor stack TCP+UDP'yi tamamen userspace'te isler: hem Windows Public Wi-Fi guvenlik duvarinin
+    // hem Linux UFW/firewalld (INPUT DROP) ve rp_filter'in kernel TCP paketlerini dusurmesini onler.
+    const stack = "gvisor";
     const tunAddress = ipv6 === false
       ? ["198.18.0.1/30"]
       : ["198.18.0.1/30", "fdfe:dcba:9876::1/126"];
@@ -600,15 +601,29 @@ const PKEXEC_AUTH_MARKER = "__AETHER_AUTH_OK__";
 // POSIX sh (dash + bash) uyumlu pkexec koruyucu kabugu:
 // 1) Yetki alindigi anda stderr'e PKEXEC_AUTH_MARKER yazar (Electron sifre bekleme zaman asimini durdurur).
 // 2) Electron iptal etmediyse stdin'den "START" bekler; iptal edildiyse aether-core'u hic baslatmadan cikar.
-// 3) Ana kabuk dogrudan aether-core'u (wait "$P") bekler: cekirdek hata verip erken kapanirsa
+// 3) Root calisiyorsa ve Linux cekirdeginde siki rp_filter=1 aciksa (CachyOS/Arch/Fedora/Ubuntu vb.)
+//    TUN politika yonlendirmesinin paket dusurmemesi icin gecici olarak gevsek moda (2) alir, cikista geri yukler.
+// 4) Ana kabuk dogrudan aether-core'u (wait "$P") bekler: cekirdek hata verip erken kapanirsa
 //    kabuk ASLA stdin'de asili kalmaz, gercek cikis koduyla aninda cikar.
-// 4) Arka plan gozcu (builtin read <&3) Electron stdin'i kapattiginda veya coktugunde SIGTERM -> SIGKILL gonderir.
+// 5) Arka plan gozcu (builtin read <&3) Electron stdin'i kapattiginda veya coktugunde SIGTERM -> SIGKILL gonderir.
 function buildPkexecWrapper() {
   return [
     "exec 3<&0",
     `printf '${PKEXEC_AUTH_MARKER}\\n' >&2`,
     "IFS= read -r CMD <&3 || exit 0",
     '[ "$CMD" = "START" ] || exit 0',
+    'RP_ALL=""',
+    'RP_DEF=""',
+    'if [ "$(id -u 2>/dev/null)" = "0" ]; then',
+    '  [ -w /proc/sys/net/ipv4/conf/all/rp_filter ] && RP_ALL=$(cat /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true)',
+    '  [ -w /proc/sys/net/ipv4/conf/default/rp_filter ] && RP_DEF=$(cat /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true)',
+    '  [ "$RP_ALL" = "1" ] && { printf "2" > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true; }',
+    '  [ "$RP_DEF" = "1" ] && { printf "2" > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true; }',
+    "fi",
+    "restore_rp() {",
+    '  [ "$RP_ALL" = "1" ] && { printf "1" > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true; }',
+    '  [ "$RP_DEF" = "1" ] && { printf "1" > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true; }',
+    "}",
     '"$1" run -c "$2" </dev/null 3<&- &',
     "P=$!",
     "(",
@@ -624,6 +639,7 @@ function buildPkexecWrapper() {
     'wait "$P"',
     "RC=$?",
     'kill "$W" 2>/dev/null || true',
+    "restore_rp",
     'exit "$RC"',
   ].join("\n");
 }

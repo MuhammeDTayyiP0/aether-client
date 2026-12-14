@@ -613,7 +613,7 @@ function snapshotSystemProxy() {
     return;
   }
   if (process.platform !== "linux") return;
-  const prev = { platform: "linux", gnome: null, kde5: null, kde6: null };
+  const prev = { platform: "linux", gnome: null, kde5: null, kde6: null, systemdEnv: null };
   const mode = tryExec("gsettings", ["get", "org.gnome.system.proxy", "mode"]);
   if (mode !== null) {
     prev.gnome = {
@@ -621,7 +621,7 @@ function snapshotSystemProxy() {
       same: tryExec("gsettings", ["get", "org.gnome.system.proxy", "use-same-proxy"]),
       ignore: tryExec("gsettings", ["get", "org.gnome.system.proxy", "ignore-hosts"]),
     };
-    for (const k of ["http", "https", "socks"]) {
+    for (const k of ["http", "https", "ftp", "socks"]) {
       prev.gnome[k] = {
         host: tryExec("gsettings", ["get", `org.gnome.system.proxy.${k}`, "host"]),
         port: tryExec("gsettings", ["get", `org.gnome.system.proxy.${k}`, "port"]),
@@ -635,17 +635,71 @@ function snapshotSystemProxy() {
         ProxyType: type,
         httpProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy"]),
         httpsProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy"]),
+        ftpProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ftpProxy"]),
         socksProxy: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy"]),
         NoProxyFor: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor"]),
         ReversedException: tryExec(`kreadconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException"]),
       };
     }
   }
+  const sysEnv = tryExec("systemctl", ["--user", "show-environment"]);
+  if (sysEnv !== null) {
+    const keys = ["http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+    const saved = {};
+    for (const line of sysEnv.split(/\r?\n/)) {
+      const eq = line.indexOf("=");
+      if (eq <= 0) continue;
+      const k = line.slice(0, eq);
+      if (keys.includes(k)) saved[k] = line.slice(eq + 1);
+    }
+    prev.systemdEnv = saved;
+  }
   writeAtomic(proxyPrevPath(), JSON.stringify(prev));
 }
 
+const LINUX_NO_PROXY = "localhost,127.0.0.1,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
+const LINUX_PROXY_ENV_KEYS = ["http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+
+function kdeWriteOrder() {
+  return process.env.KDE_SESSION_VERSION === "5" ? ["5", "6"] : ["6", "5"];
+}
+
 function reloadKdeProxy() {
-  tryExec("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
+  tryExec("dbus-send", ["--session", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
+}
+
+function setSystemdUserProxy(local) {
+  if (!local) {
+    return tryExec("systemctl", ["--user", "unset-environment", ...LINUX_PROXY_ENV_KEYS]) !== null;
+  }
+  const httpUrl = `http://${local}`;
+  const socksUrl = `socks5://${local}`;
+  return tryExec("systemctl", [
+    "--user", "set-environment",
+    `http_proxy=${httpUrl}`,
+    `https_proxy=${httpUrl}`,
+    `all_proxy=${socksUrl}`,
+    `no_proxy=${LINUX_NO_PROXY}`,
+    `HTTP_PROXY=${httpUrl}`,
+    `HTTPS_PROXY=${httpUrl}`,
+    `ALL_PROXY=${socksUrl}`,
+    `NO_PROXY=${LINUX_NO_PROXY}`,
+  ]) !== null;
+}
+
+function restoreSystemdUserProxy(saved) {
+  if (!saved || typeof saved !== "object") {
+    tryExec("systemctl", ["--user", "unset-environment", ...LINUX_PROXY_ENV_KEYS]);
+    return;
+  }
+  const toSet = [];
+  const toUnset = [];
+  for (const k of LINUX_PROXY_ENV_KEYS) {
+    if (saved[k] !== undefined) toSet.push(`${k}=${saved[k]}`);
+    else toUnset.push(k);
+  }
+  if (toUnset.length) tryExec("systemctl", ["--user", "unset-environment", ...toUnset]);
+  if (toSet.length) tryExec("systemctl", ["--user", "set-environment", ...toSet]);
 }
 
 function applySystemProxy() {
@@ -675,33 +729,41 @@ function applySystemProxy() {
   snapshotSystemProxy();
   const de = detectDesktopEnv();
   const gs = (schema, key, value) => tryExec("gsettings", ["set", schema, key, value]);
-  if (gs("org.gnome.system.proxy", "mode", "manual") !== null) {
-    gs("org.gnome.system.proxy", "use-same-proxy", "true");
-    for (const k of ["http", "https", "socks"]) {
+  // Once host/port/ignore-hosts yaz, en son mode='manual' tetikle (dinleyiciler eksik ayar okumasin).
+  let gnomeSet = false;
+  if (gs("org.gnome.system.proxy", "use-same-proxy", "true") !== null) {
+    for (const k of ["http", "https", "ftp", "socks"]) {
       gs(`org.gnome.system.proxy.${k}`, "host", "127.0.0.1");
       gs(`org.gnome.system.proxy.${k}`, "port", String(LOCAL_PORT));
     }
     gs("org.gnome.system.proxy", "ignore-hosts", "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']");
+    gs("org.gnome.system.proxy", "mode", "manual");
+    gnomeSet = true;
   }
-  let kdeSet = false;
-  for (const v of ["5", "6"]) {
+  // KDE Plasma 6 KIO, libproxy (Firefox) ve Chromium standart URL bicimi (http://127.0.0.1:PORT) bekler.
+  // Once adresleri yaz, en son ProxyType=1 yaz ki Chromium inotify tek seferde tam ayari okusun.
+  let kdeVer = "";
+  for (const v of kdeWriteOrder()) {
     const kw = (key, value) => tryExec(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
-    if (kw("ProxyType", "1") !== null) {
-      // KIO bosluklu bicim bekler ("http://127.0.0.1 17890"), Chromium da bunu otomatik :17890'a cevirir.
-      kw("httpProxy", `http://127.0.0.1 ${LOCAL_PORT}`);
-      kw("httpsProxy", `http://127.0.0.1 ${LOCAL_PORT}`);
-      kw("socksProxy", `socks://127.0.0.1 ${LOCAL_PORT}`);
-      kw("NoProxyFor", "localhost,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16");
+    if (kw("httpProxy", `http://127.0.0.1:${LOCAL_PORT}`) !== null) {
+      kw("httpsProxy", `http://127.0.0.1:${LOCAL_PORT}`);
+      kw("ftpProxy", `http://127.0.0.1:${LOCAL_PORT}`);
+      kw("socksProxy", `socks://127.0.0.1:${LOCAL_PORT}`);
+      kw("NoProxyFor", LINUX_NO_PROXY);
       kw("ReversedException", "false");
-      kdeSet = true;
+      kw("ProxyType", "1");
+      kdeVer = v;
+      break;
     }
   }
-  if (kdeSet) reloadKdeProxy();
+  if (kdeVer) reloadKdeProxy();
+  // Wayland/Plasma oturumundan yeni acilan tarayici ve uygulamalar (Firefox dahil) icin systemd user env guncelle.
+  const sdSet = setSystemdUserProxy(local);
   process.env.http_proxy = `http://${local}`;
   process.env.https_proxy = `http://${local}`;
   process.env.all_proxy = `socks5://${local}`;
   proxyArmed = true;
-  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, kde=${kdeSet})`);
+  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, gnome=${gnomeSet}, kde=${kdeVer || "false"}, systemdEnv=${sdSet})`);
 }
 
 // TUN modunda mevcut kurum/okul sistem proxy'si aciksa tarayicilar 10.x.x.x:8080'e gidip TUN'u atlar.
@@ -730,6 +792,7 @@ function disableSystemProxyForTun() {
   if (kde5 === "1") tryExec("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
   if (kde6 === "1") tryExec("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
   if (kde5 === "1" || kde6 === "1") reloadKdeProxy();
+  setSystemdUserProxy("");
   proxyArmed = true;
   pushLog("proxy", "TUN modu icin mevcut Linux proxy gecici olarak kapatildi");
 }
@@ -758,34 +821,38 @@ function clearSystemProxy() {
     const p = prev || {};
     if (p.gnome) {
       const unq = (v) => String(v || "").replace(/^'|'$/g, "");
-      tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", unq(p.gnome.mode) || "none"]);
       if (p.gnome.same) tryExec("gsettings", ["set", "org.gnome.system.proxy", "use-same-proxy", p.gnome.same]);
-      for (const k of ["http", "https", "socks"]) {
+      for (const k of ["http", "https", "ftp", "socks"]) {
         const o = p.gnome[k] || {};
         if (o.host !== null && o.host !== undefined) tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", unq(o.host)]);
         if (o.port) tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "port", o.port]);
       }
       if (p.gnome.ignore) tryExec("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", p.gnome.ignore]);
+      tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", unq(p.gnome.mode) || "none"]);
     } else {
       tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]);
     }
     let kdeRestored = false;
-    for (const v of ["5", "6"]) {
+    for (const v of kdeWriteOrder()) {
       const o = p[`kde${v}`];
       const kw = (key, value) => tryExec(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
       if (o) {
-        kw("ProxyType", o.ProxyType || "0");
         kw("httpProxy", o.httpProxy || "");
         kw("httpsProxy", o.httpsProxy || "");
+        if (o.ftpProxy !== null && o.ftpProxy !== undefined) kw("ftpProxy", o.ftpProxy);
         if (o.socksProxy !== null && o.socksProxy !== undefined) kw("socksProxy", o.socksProxy);
         if (o.NoProxyFor !== null && o.NoProxyFor !== undefined) kw("NoProxyFor", o.NoProxyFor);
         if (o.ReversedException !== null && o.ReversedException !== undefined) kw("ReversedException", o.ReversedException);
+        kw("ProxyType", o.ProxyType || "0");
         kdeRestored = true;
+        break;
       } else if (kw("ProxyType", "0") !== null) {
         kdeRestored = true;
+        break;
       }
     }
     if (kdeRestored) reloadKdeProxy();
+    restoreSystemdUserProxy(p.systemdEnv);
     delete process.env.http_proxy;
     delete process.env.https_proxy;
     delete process.env.all_proxy;
@@ -1295,6 +1362,14 @@ function probeViaProxy() {
   ]).catch(() => { throw new Error("tunel zaman asimi"); });
 }
 
+function probeDirect() {
+  return Promise.any([
+    probeOne("http://checkip.amazonaws.com/", false),
+    probeOne("http://ipv4.icanhazip.com/", false),
+    probeOne("http://cloudflare.com/cdn-cgi/trace", false),
+  ]).catch(() => { throw new Error("TUN arayüzünden internet trafiği geçmedi (güvenlik duvarı veya yönlendirme engeli)."); });
+}
+
 function waitPort(port, ms, alive, proc = null) {
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -1332,20 +1407,40 @@ function waitPort(port, ms, alive, proc = null) {
   });
 }
 
-async function waitForTunnel(proc, seq) {
+async function waitForTunnel(proc, seq, isTun = false) {
   let last = new Error("tunel yok");
   await waitPort(LOCAL_PORT, CORE_PORT_TIMEOUT_MS, () => child === proc && seq === connectSeq, proc);
+  let proxyResult = null;
   for (let i = 0; i < 4; i++) {
     if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     if (child !== proc) throw new Error("cekirdek beklenmedik sekilde kapandi");
     try {
-      return await probeViaProxy();
+      proxyResult = await probeViaProxy();
+      break;
     } catch (e) {
       last = e;
     }
     await new Promise((r) => setTimeout(r, 350 + i * 250));
   }
-  throw last;
+  if (!proxyResult) throw last;
+  if (!isTun) return proxyResult;
+
+  // TUN modunda yalnizca yerel proxy portunu degil, gercek OS TUN arayuzunden trafik gectigini de dogrula.
+  let directErr = null;
+  for (let i = 0; i < 3; i++) {
+    if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
+    if (child !== proc) throw new Error("cekirdek beklenmedik sekilde kapandi");
+    try {
+      const tr = await probeDirect();
+      pushLog("tun", `TUN dogrudan yoklama basarili: ${tr.ip} (${tr.ms}ms, proxy=${proxyResult.ip})`);
+      return { ip: tr.ip || proxyResult.ip, ms: tr.ms || proxyResult.ms };
+    } catch (e) {
+      directErr = e;
+    }
+    await new Promise((r) => setTimeout(r, 450 + i * 350));
+  }
+  pushLog("tun", `TUN dogrudan yoklama basarisiz: ${directErr ? directErr.message : "zaman asimi"}`);
+  throw Object.assign(directErr || new Error("TUN arayüzünden internet trafiği geçmedi."), { fatal: true });
 }
 
 // ---------------------------------------------------------------------------
@@ -1609,7 +1704,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
       send("status", statusPayload({ connectingNote: "TUN arayüzü başlatılıyor…" }));
     }
 
-    const r = await waitForTunnel(proc, seq);
+    const r = await waitForTunnel(proc, seq, isTun);
     if (seq !== connectSeq) {
       await stopCore();
       throw Object.assign(new Error("iptal edildi"), { cancelled: true });
@@ -1623,10 +1718,6 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     lastLatencyMs = r.ms;
     if (isTun) {
       disableSystemProxyForTun();
-      // TUN'un gercekten trafik gecirdigini hizlica dogrula (basarisizsa logla, engelleme).
-      probeOne("http://cloudflare.com/cdn-cgi/trace", false)
-        .then((tr) => pushLog("tun", `TUN dogrudan yoklama basarili: ${tr.ip} (${tr.ms}ms)`))
-        .catch((err) => pushLog("tun", `TUN dogrudan yoklama uyarisi: ${err.message}`));
     } else {
       applySystemProxy();
     }
@@ -1737,7 +1828,7 @@ function findBrowser() {
     ];
     return candidates.find((p) => p && fs.existsSync(p)) || null;
   }
-  for (const b of ["google-chrome-stable", "google-chrome", "chromium-browser", "chromium", "brave-browser", "microsoft-edge"]) {
+  for (const b of ["google-chrome-stable", "google-chrome", "brave", "brave-browser", "chromium-browser", "chromium", "vivaldi-stable", "microsoft-edge"]) {
     const found = tryExec("which", [b]);
     if (found) return found;
   }

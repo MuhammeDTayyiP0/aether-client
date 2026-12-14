@@ -282,7 +282,8 @@ test("buildCoreConfig: ipv6=false yalnizca IPv4 TUN adresi uretir (disable_ipv6 
     platform: "linux", ipv6: false,
   });
   assert.deepStrictEqual(cfgV4.inbounds[0].address, ["198.18.0.1/30"]);
-  assert.strictEqual(cfgV4.inbounds[0].stack, "mixed");
+  assert.strictEqual(cfgV4.inbounds[0].stack, "gvisor");
+  assert.ok(L.buildPkexecWrapper().includes("rp_filter"), "Linux pkexec wrapper siki rp_filter'i gevsetip geri yuklemeli");
   const iDns = cfgV4.route.rules.findIndex((r) => r.action === "hijack-dns");
   const iPath = cfgV4.route.rules.findIndex((r) => Array.isArray(r.process_path));
   const iName = cfgV4.route.rules.findIndex((r) => Array.isArray(r.process_name));

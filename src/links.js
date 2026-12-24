@@ -265,6 +265,26 @@ function migrateSubscriptionUrl(url, defaultServer, legacyServers = []) {
   }
 }
 
+function parseSubUserinfo(header) {
+  const raw = String(header || "").trim();
+  if (!raw) return null;
+  const out = {};
+  for (const part of raw.split(/[;,]+/)) {
+    const m = /^\s*(upload|download|total|expire)\s*=\s*(\d+)\s*$/i.exec(part);
+    if (!m) continue;
+    out[m[1].toLowerCase()] = Number(m[2]);
+  }
+  if (out.upload === undefined && out.download === undefined && out.total === undefined && out.expire === undefined) {
+    return null;
+  }
+  return {
+    upload: Math.max(0, out.upload || 0),
+    download: Math.max(0, out.download || 0),
+    total: Math.max(0, out.total || 0),
+    expire: Math.max(0, out.expire || 0),
+  };
+}
+
 function parseSubscription(text) {
   let t = String(text || "").trim();
   if (!t) throw new Error("abonelik bos");
@@ -399,11 +419,11 @@ function formatBypassCidrs(ips, { ipv6 = true } = {}) {
 
 // sing-box her zaman on yuzdedir (proxy/TUN, DNS, yonlendirme). XHTTP, Reality ve VLESS Encryption
 // hatlarinda trafik yerel SOCKS ile Xray'e verilir; sunucuya Xray baglanir.
-function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess, xrayPath, platform, ipv6 = true, bypassIps = [] }) {
+function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess, xrayPath, platform, ipv6 = true, bypassIps = [], apiPort = 0, apiSecret = "" }) {
   const viaXray = needsXray(outbound);
   let ob;
   if (viaXray) {
-    ob = { type: "socks", tag: "proxy", server: "127.0.0.1", server_port: xrayPort, version: "5" };
+    ob = { type: "socks", tag: "proxy", server: "127.0.0.1", server_port: xrayPort, version: "5", udp_fragment: true };
   } else {
     ob = JSON.parse(JSON.stringify(outbound));
     ob.tag = "proxy";
@@ -432,8 +452,9 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
       default_domain_resolver: "local",
     },
   };
-  // QUIC (udp/443) XHTTP'nin kucuk POST'larina bolunurse tarayici takilir; reddedilince aninda TCP'ye duser.
-  if (outbound && outbound.transport && outbound.transport.type === "xhttp") {
+  // QUIC (udp/443) TCP tabanli tunellerde (ozellikle TUN ve XHTTP'de) cift-tikaniklik/takilma yapar;
+  // reddedilince tarayicilar aninda HTTP/2 TCP'ye duser ve sayfalar/videolar hizli acilir.
+  if (tun || (outbound && outbound.transport && outbound.transport.type === "xhttp")) {
     cfg.route.rules.push({ network: "udp", port: 443, action: "reject" });
   }
   if (tun) {
@@ -456,6 +477,7 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     const tunInbound = {
       type: "tun", tag: "tun-in", interface_name: "aether-tun",
       address: tunAddress,
+      mtu: 1400,
       auto_route: true, strict_route: true, stack,
     };
     if (bypassCidrs.length) tunInbound.route_exclude_address = bypassCidrs;
@@ -490,6 +512,14 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     }
     if (bypassRules.length) cfg.route.rules.splice(2, 0, ...bypassRules);
     cfg.route.rules.push({ ip_version: 6, action: "reject" });
+  }
+  if (apiPort && Number.isInteger(apiPort) && apiPort > 0) {
+    cfg.experimental = {
+      clash_api: {
+        external_controller: `127.0.0.1:${apiPort}`,
+        ...(apiSecret ? { secret: String(apiSecret) } : {}),
+      },
+    };
   }
   return cfg;
 }
@@ -787,6 +817,7 @@ module.exports = {
   parseIp,
   parseLink,
   parseProcMounts,
+  parseSubUserinfo,
   parseSubscription,
   pickProfile,
   proxyOutboundFromConfig,

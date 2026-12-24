@@ -138,9 +138,10 @@ test("sing-box: xhttp hattinda socks -> Xray, TUN'da hijack-dns Xray kuralindan 
     tun: true, insecure: true, uplink: { server: "proxy.school.local", server_port: 8080 },
     localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray.exe", xrayPath: "C:\\aether\\aether-xray.exe", platform: "win32",
   });
-  assert.deepStrictEqual(cfg.outbounds[0], { type: "socks", tag: "proxy", server: "127.0.0.1", server_port: 17891, version: "5" });
+  assert.deepStrictEqual(cfg.outbounds[0], { type: "socks", tag: "proxy", server: "127.0.0.1", server_port: 17891, version: "5", udp_fragment: true });
   assert.ok(!cfg.outbounds.some((o) => o.tag === "uplink"), "kurum proxy'si Xray tarafinda");
   assert.strictEqual(cfg.inbounds[0].stack, "gvisor", "Windows TUN gvisor stack kullanmali");
+  assert.strictEqual(cfg.inbounds[0].mtu, 1400, "TUN MTU 1400 olmali (PPPoE/LTE/WARP PMTUD uyumu)");
   assert.deepStrictEqual(cfg.inbounds[0].address, ["198.18.0.1/30", "fdfe:dcba:9876::1/126"]);
   assert.strictEqual(cfg.route.find_process, true);
   const iDns = cfg.route.rules.findIndex((r) => r.action === "hijack-dns");
@@ -150,14 +151,30 @@ test("sing-box: xhttp hattinda socks -> Xray, TUN'da hijack-dns Xray kuralindan 
   assert.ok(cfg.dns.rules.some((r) => r.query_type === "AAAA" && r.rcode === "NOERROR"), "AAAA sizintisi engellenmeli");
   assert.ok(cfg.route.rules.some((r) => r.ip_version === 6 && r.action === "reject"), "IPv6 sizintisi engellenmeli");
 });
-test("xhttp: QUIC (udp/443) reddedilir, diger hatlarda dokunulmaz", () => {
+test("QUIC (udp/443) TUN modunda ve XHTTP'de reddedilir, proxy+WS'de dokunulmaz", () => {
   const quic = (r) => r.network === "udp" && r.port === 443 && r.action === "reject";
   const x = L.buildCoreConfig(xh.outbound, { tun: true, insecure: false, uplink: null, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray.exe" });
   assert.ok(x.route.rules.some(quic));
   const iProc = x.route.rules.findIndex((r) => r.process_path || r.process_name);
   assert.ok(iProc < x.route.rules.findIndex(quic), "Xray sureci QUIC kuralindan once dogrudan cikmali");
-  const ws = L.buildCoreConfig(profiles[1].outbound, { tun: true, insecure: false, uplink: null, localPort: 17890 });
-  assert.ok(!ws.route.rules.some(quic));
+  const wsTun = L.buildCoreConfig(profiles[1].outbound, { tun: true, insecure: false, uplink: null, localPort: 17890 });
+  assert.ok(wsTun.route.rules.some(quic), "TUN modunda WS uzerinde de QUIC reddedilmeli");
+  const wsProxy = L.buildCoreConfig(profiles[1].outbound, { tun: false, insecure: false, uplink: null, localPort: 17890 });
+  assert.ok(!wsProxy.route.rules.some(quic), "Proxy modunda WS uzerinde QUIC kuralina gerek yok");
+});
+test("Subscription-Userinfo basligi ayristirilir", () => {
+  assert.deepStrictEqual(
+    L.parseSubUserinfo("upload=1024; download=2048; total=53687091200; expire=1800000000"),
+    { upload: 1024, download: 2048, total: 53687091200, expire: 1800000000 },
+  );
+  assert.strictEqual(L.parseSubUserinfo(""), null);
+  assert.strictEqual(L.parseSubUserinfo("invalid-header"), null);
+});
+test("buildCoreConfig: apiPort verildiginde clash_api eklenir, verilmezse eklenmez", () => {
+  const plain = L.buildCoreConfig(profiles[0].outbound, { tun: false, insecure: false, uplink: null, localPort: 17890 });
+  assert.ok(!("experimental" in plain));
+  const withApi = L.buildCoreConfig(profiles[0].outbound, { tun: false, insecure: false, uplink: null, localPort: 17890, apiPort: 17895, apiSecret: "sec123" });
+  assert.deepStrictEqual(withApi.experimental, { clash_api: { external_controller: "127.0.0.1:17895", secret: "sec123" } });
 });
 const PIN_A = "a".repeat(64);
 const PIN_B = "B".repeat(64);
@@ -221,8 +238,8 @@ test("direkt IP reality ayristirma ve xray config (X25519MLKEM768 uyumu)", () =>
   assert.strictEqual(x.outbounds[0].streamSettings.realitySettings.shortId, "0123456789abcdef");
   assert.strictEqual(x.outbounds[0].streamSettings.realitySettings.serverName, "www.microsoft.com");
   const cfg = L.buildCoreConfig(realityNode.outbound, { tun: true, insecure: true, uplink: null, localPort: 17890, xrayPort: 17891, xrayProcess: "aether-xray.exe" });
-  assert.deepStrictEqual(cfg.outbounds[0], { type: "socks", tag: "proxy", server: "127.0.0.1", server_port: 17891, version: "5" });
-  assert.ok(!cfg.route.rules.some((r) => r.network === "udp" && r.port === 443 && r.action === "reject"), "Reality'de QUIC reddedilmemeli");
+  assert.deepStrictEqual(cfg.outbounds[0], { type: "socks", tag: "proxy", server: "127.0.0.1", server_port: 17891, version: "5", udp_fragment: true });
+  assert.ok(cfg.route.rules.some((r) => r.network === "udp" && r.port === 443 && r.action === "reject"), "TUN modunda Reality de TCP uzerinden ciktigi icin QUIC reddedilmeli");
 });
 
 test("kardes hat secimi: Cloudflare <-> Direkt IP (Reality)", () => {

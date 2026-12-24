@@ -4,6 +4,7 @@ contextBridge.exposeInMainWorld("aether", {
   state: () => ipcRenderer.invoke("state"),
   setLocale: (locale) => ipcRenderer.invoke("set-locale", locale),
   setTheme: (theme) => ipcRenderer.invoke("set-theme", theme),
+  setMood: (mood) => ipcRenderer.invoke("set-mood", mood),
   setSelection: (selectedId, selectedProto) => ipcRenderer.invoke("set-selection", selectedId, selectedProto),
   setTun: (on) => ipcRenderer.invoke("set-tun", on),
   addProfile: (text) => ipcRenderer.invoke("add-profile", text),
@@ -19,6 +20,9 @@ contextBridge.exposeInMainWorld("aether", {
   relaunchAdmin: () => ipcRenderer.invoke("relaunch-admin"),
   onStatus: (fn) => {
     ipcRenderer.on("status", (_e, payload) => fn(payload));
+  },
+  onTraffic: (fn) => {
+    ipcRenderer.on("traffic", (_e, payload) => fn(payload));
   },
   onVlist: (fn) => {
     ipcRenderer.on("vlist", (_e, payload) => fn(payload));

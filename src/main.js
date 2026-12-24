@@ -36,6 +36,7 @@ const {
   parseIp,
   parseLink,
   parseProcMounts,
+  parseSubUserinfo,
   parseSubscription,
   pickProfile,
   proxyOutboundFromConfig,
@@ -77,6 +78,12 @@ let xrayChild = null;
 let activeId = null;
 let lastExitIp = "";
 let lastLatencyMs = 0;
+let connectedAt = 0;
+let sessionUpBytes = 0;
+let sessionDownBytes = 0;
+let trafficReq = null;
+let trafficFallbackTimer = null;
+let trafficRetryTimer = null;
 let proxyArmed = false;
 let proxyNote = "";
 let tunActive = false;
@@ -139,10 +146,12 @@ function migrateStore(s) {
     profiles: [],
     locale: s.locale === "en" ? "en" : "tr",
     theme: s.theme === "light" ? "light" : "dark",
+    mood: ["sage", "apricot", "pearl", "rose"].includes(s.mood) ? s.mood : "sage",
     tunMode: Boolean(s.tunMode),
     selectedId: typeof s.selectedId === "string" ? s.selectedId : null,
     selectedProto: ["auto", "xh", "direct", "upg", "ws", "grpc"].includes(s.selectedProto) ? s.selectedProto : "auto",
     subscription: s.subscription || null,
+    subInfo: s.subInfo || null,
     remoteAt: s.remoteAt || null,
     network: s.network || null,
   };
@@ -233,6 +242,7 @@ function statusPayload(extra) {
     version: app.getVersion(),
     exitIp: lastExitIp || "",
     latencyMs: lastLatencyMs || 0,
+    connectedAt: connectedAt || 0,
     tunMode: Boolean(store.tunMode),
     tunArmed: Boolean(tunActive),
     tunPasswordless: elevated,
@@ -414,9 +424,112 @@ function killStale() {
   }
 }
 
+function stopTrafficMonitor() {
+  if (trafficRetryTimer) { clearTimeout(trafficRetryTimer); trafficRetryTimer = null; }
+  if (trafficFallbackTimer) { clearInterval(trafficFallbackTimer); trafficFallbackTimer = null; }
+  if (trafficReq) {
+    try { trafficReq.destroy(); } catch { /* yok */ }
+    trafficReq = null;
+  }
+  connectedAt = 0;
+  sessionUpBytes = 0;
+  sessionDownBytes = 0;
+}
+
+function startLinuxTunTrafficFallback(proc) {
+  if (process.platform !== "linux" || !tunActive || trafficFallbackTimer) return;
+  const rxPath = "/sys/class/net/aether-tun/statistics/rx_bytes";
+  const txPath = "/sys/class/net/aether-tun/statistics/tx_bytes";
+  let prevRx = null;
+  let prevTx = null;
+  trafficFallbackTimer = setInterval(() => {
+    if (child !== proc) return stopTrafficMonitor();
+    try {
+      // TUN cihazinda tx_bytes cihaza yazilan (internetten inen), rx_bytes cihazdan okunan (yuklenen)
+      const rx = Number(fs.readFileSync(rxPath, "utf8").trim()) || 0;
+      const tx = Number(fs.readFileSync(txPath, "utf8").trim()) || 0;
+      if (prevRx !== null) {
+        const upBps = Math.max(0, rx - prevRx);
+        const downBps = Math.max(0, tx - prevTx);
+        sessionUpBytes += upBps;
+        sessionDownBytes += downBps;
+        send("traffic", { upBps, downBps, totalUp: sessionUpBytes, totalDown: sessionDownBytes, connectedAt });
+      }
+      prevRx = rx;
+      prevTx = tx;
+    } catch { /* tun arayuzu henuz hazir olmayabilir */ }
+  }, 1000);
+}
+
+function startTrafficMonitor(apiPort, apiSecret, proc, retry = 0) {
+  stopTrafficMonitor();
+  connectedAt = Date.now();
+  if (!apiPort) {
+    startLinuxTunTrafficFallback(proc);
+    return;
+  }
+  const connectStream = () => {
+    if (child !== proc) return;
+    const req = http.request({
+      host: "127.0.0.1",
+      port: apiPort,
+      path: "/traffic",
+      method: "GET",
+      headers: apiSecret ? { Authorization: `Bearer ${apiSecret}` } : {},
+    }, (res) => {
+      if (res.statusCode !== 200) {
+        res.resume();
+        startLinuxTunTrafficFallback(proc);
+        return;
+      }
+      let buf = "";
+      res.setEncoding("utf8");
+      res.on("data", (chunk) => {
+        if (child !== proc) return;
+        buf += chunk;
+        let idx;
+        while ((idx = buf.indexOf("\n")) >= 0) {
+          const line = buf.slice(0, idx).trim();
+          buf = buf.slice(idx + 1);
+          if (!line) continue;
+          try {
+            const j = JSON.parse(line);
+            const upBps = Math.max(0, Number(j.up) || 0);
+            const downBps = Math.max(0, Number(j.down) || 0);
+            sessionUpBytes += upBps;
+            sessionDownBytes += downBps;
+            send("traffic", { upBps, downBps, totalUp: sessionUpBytes, totalDown: sessionDownBytes, connectedAt });
+          } catch { /* gecersiz satir */ }
+        }
+      });
+      res.on("end", () => {
+        if (child === proc && retry < 2) {
+          trafficRetryTimer = setTimeout(() => {
+            if (child === proc) connectStream();
+          }, 1500);
+        }
+      });
+    });
+    req.on("error", () => {
+      if (child !== proc) return;
+      if (retry < 1) {
+        trafficRetryTimer = setTimeout(() => {
+          if (child === proc) startTrafficMonitor(apiPort, apiSecret, proc, retry + 1);
+        }, 1200);
+      } else {
+        startLinuxTunTrafficFallback(proc);
+      }
+    });
+    req.end();
+    trafficReq = req;
+  };
+  connectStream();
+}
+
 async function stopCore() {
   if (stopPromise) return stopPromise;
   connectSeq += 1;
+  stopTrafficMonitor();
   const proc = child;
   const pkexec = childViaPkexec;
   const xproc = xrayChild;
@@ -444,6 +557,7 @@ async function stopCore() {
 
 function stopCoreSync() {
   connectSeq += 1;
+  stopTrafficMonitor();
   const proc = child;
   const pkexec = childViaPkexec;
   const xproc = xrayChild;
@@ -1027,7 +1141,7 @@ function probeNetwork(host, servername, port = 443, seq = null) {
   });
 }
 
-function fetchText(url, timeoutMs = 12000, hops = 0) {
+function fetchText(url, timeoutMs = 12000, hops = 0, { withMeta = false } = {}) {
   return new Promise((resolve, reject) => {
     if (hops > 5) return reject(new Error("cok fazla yonlendirme"));
     let u;
@@ -1053,7 +1167,7 @@ function fetchText(url, timeoutMs = 12000, hops = 0) {
         const loc = res.headers.location;
         if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
           res.resume();
-          return fetchText(new URL(loc, url).href, timeoutMs, hops + 1).then(resolve, reject);
+          return fetchText(new URL(loc, url).href, timeoutMs, hops + 1, { withMeta }).then(resolve, reject);
         }
         let body = "";
         res.setEncoding("utf8");
@@ -1063,7 +1177,7 @@ function fetchText(url, timeoutMs = 12000, hops = 0) {
         });
         res.on("end", () => {
           if (res.statusCode !== 200) return reject(new Error(body.trim().slice(0, 120) || `HTTP ${res.statusCode}`));
-          resolve(body);
+          resolve(withMeta ? { body, headers: res.headers || {} } : body);
         });
       });
       req.on("error", reject);
@@ -1094,18 +1208,39 @@ function subscriptionCandidates(url) {
   return list;
 }
 
+function extractSubInfo(headers, body) {
+  const fromHeader = parseSubUserinfo(headers && headers["subscription-userinfo"]);
+  if (fromHeader) return fromHeader;
+  try {
+    const j = JSON.parse(String(body || ""));
+    if (j && typeof j === "object" && (j.quotaGb !== undefined || j.usedBytes !== undefined || j.expiry !== undefined)) {
+      const expire = j.expiry ? Math.floor(Date.parse(`${j.expiry}T23:59:59+03:00`) / 1000) : 0;
+      return {
+        upload: 0,
+        download: Math.max(0, Number(j.usedBytes) || 0),
+        total: Math.max(0, (Number(j.quotaGb) || 0) * 1024 * 1024 * 1024),
+        expire: Number.isFinite(expire) && expire > 0 ? expire : 0,
+      };
+    }
+  } catch { /* json degil */ }
+  return null;
+}
+
 async function pullSubscription() {
   const store = loadStore();
   if (!store.subscription) throw new Error("Abonelik kodu girilmedi");
   let lastErr = null;
   for (const url of subscriptionCandidates(store.subscription.url)) {
     try {
-      const remote = parseSubscription(await fetchText(url));
+      const res = await fetchText(url, 12000, 0, { withMeta: true });
+      const remote = parseSubscription(res.body);
+      const subInfo = extractSubInfo(res.headers, res.body);
       const fresh = loadStore();
       fresh.profiles = remote.concat(fresh.profiles.filter((p) => p.source === "local"));
       fresh.remoteAt = new Date().toISOString();
+      fresh.subInfo = subInfo;
       saveStore(fresh);
-      return { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network };
+      return { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network, subInfo: fresh.subInfo };
     } catch (e) {
       lastErr = e;
     }
@@ -1672,6 +1807,8 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   if (isTun && !ipv6Enabled) {
     pushLog("tun", "host cekirdeginde IPv6 kapali; IPv4-only TUN yapilandirmasi kullaniliyor");
   }
+  const apiPort = await allocateLoopbackPort().catch(() => 0);
+  const apiSecret = apiPort ? crypto.randomBytes(12).toString("hex") : "";
   const realXbin = viaXray ? safeRealpath(xrayBinActual) : xrayBinActual;
   const cfg = buildCoreConfig(profile.outbound, {
     tun: isTun,
@@ -1684,6 +1821,8 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     platform: process.platform,
     ipv6: ipv6Enabled,
     bypassIps,
+    apiPort,
+    apiSecret,
   });
   const cfgPath = dataPath("active.json");
   writeAtomic(cfgPath, JSON.stringify(cfg, null, 2));
@@ -1772,6 +1911,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     lastExitIp = "";
     lastLatencyMs = 0;
     tunActive = false;
+    stopTrafficMonitor();
     if (xproc) terminateChild(xproc, false);
     try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
     try { fs.unlinkSync(xrayPidPath()); } catch { /* yok */ }
@@ -1831,6 +1971,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     startupSettled = true;
     lastExitIp = r.ip;
     lastLatencyMs = r.ms;
+    startTrafficMonitor(apiPort, apiSecret, proc);
     if (isTun) {
       disableSystemProxyForTun();
     } else {
@@ -1965,8 +2106,8 @@ function findBrowser() {
 
 function themeChromeColors(theme) {
   return theme === "light"
-    ? { bg: "#F7F6F3", symbol: "#3F3F46" }
-    : { bg: "#0F0F10", symbol: "#A8A8B2" };
+    ? { bg: "#F6F4EF", symbol: "#4A463F" }
+    : { bg: "#0B0C10", symbol: "#A5A7B4" };
 }
 
 function createWindow() {
@@ -1974,7 +2115,7 @@ function createWindow() {
   const colors = themeChromeColors(store.theme);
   const ico = iconFile();
   const opts = {
-    width: 840, height: 580, minWidth: 700, minHeight: 500,
+    width: 880, height: 620, minWidth: 740, minHeight: 540,
     backgroundColor: colors.bg, autoHideMenuBar: true, title: "Aether", show: false,
     icon: fs.existsSync(ico) ? ico : undefined,
     webPreferences: { preload: path.join(__dirname, "preload.js"), contextIsolation: true, nodeIntegration: false, sandbox: true },
@@ -2104,9 +2245,11 @@ ipcMain.handle("state", () => {
     profiles: store.profiles,
     locale: store.locale,
     theme: store.theme,
+    mood: store.mood,
     selectedId: store.selectedId,
     selectedProto: store.selectedProto,
     remoteAt: store.remoteAt,
+    subInfo: store.subInfo || null,
   });
 });
 
@@ -2130,6 +2273,14 @@ ipcMain.handle("set-theme", (_e, theme) => {
       try { win.setTitleBarOverlay({ color: c.bg, symbolColor: c.symbol, height: 44 }); } catch { /* yok */ }
     }
   }
+  return next;
+});
+
+ipcMain.handle("set-mood", (_e, mood) => {
+  const next = ["sage", "apricot", "pearl", "rose"].includes(mood) ? mood : "sage";
+  const store = loadStore();
+  store.mood = next;
+  saveStore(store);
   return next;
 });
 
@@ -2182,10 +2333,11 @@ ipcMain.handle("clear-subscription", async () => {
     await stopCore();
   }
   store.subscription = null;
+  store.subInfo = null;
   store.remoteAt = null;
   store.profiles = store.profiles.filter((p) => p.source === "local");
   saveStore(store);
-  return { profiles: store.profiles, subscription: "" };
+  return { profiles: store.profiles, subscription: "", subInfo: null };
 });
 
 ipcMain.handle("connect", async (_e, id, transport) => {

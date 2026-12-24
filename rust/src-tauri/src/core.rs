@@ -20,11 +20,11 @@ use crate::links::{
     PKEXEC_AUTH_MARKER,
 };
 use crate::models::{Profile, StatusPayload, TrafficPayload, UplinkProxy, LOCAL_PORT};
-use crate::netprobe::{probe_exit_ip, probe_network, resolve_host_ipv4};
+use crate::netprobe::{probe_exit_ip, probe_network, resolve_host_ipv4, warm_tls_cache};
 use crate::store::{data_path, load_store, mask_subscription, save_store, write_atomic};
 use crate::sysproxy::{
-    apply_system_proxy, clear_system_proxy, detect_desktop_env, detect_uplink,
-    system_proxy_support_info,
+    apply_system_proxy_async, clear_system_proxy, clear_system_proxy_async, detect_desktop_env,
+    detect_uplink, system_proxy_support_info,
 };
 
 const LINUX_SYSTEM_CORE: &str = "/usr/local/lib/aether/aether-core";
@@ -42,6 +42,11 @@ pub struct CoreState {
     pub connect_seq: u64,
     pub traffic_task: Option<JoinHandle<()>>,
     pub logs: VecDeque<String>,
+    pub cached_elevated: Option<bool>,
+    pub cached_has_pkexec: Option<bool>,
+    pub cached_core_ok: Option<bool>,
+    pub cached_xray_ok: Option<bool>,
+    pub cached_pw_core: Option<Option<PathBuf>>,
 }
 
 impl Default for CoreState {
@@ -58,6 +63,11 @@ impl Default for CoreState {
             connect_seq: 0,
             traffic_task: None,
             logs: VecDeque::with_capacity(MAX_LOGS),
+            cached_elevated: None,
+            cached_has_pkexec: None,
+            cached_core_ok: None,
+            cached_xray_ok: None,
+            cached_pw_core: None,
         }
     }
 }
@@ -224,6 +234,29 @@ impl CoreManager {
         }
     }
 
+    pub fn invalidate_caps_cache(&self) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.cached_elevated = None;
+            st.cached_pw_core = None;
+        }
+    }
+
+    pub fn warm_caches(&self, app: &AppHandle) {
+        warm_tls_cache();
+        let elevated = Self::is_elevated(app);
+        let pkexec = Self::has_pkexec();
+        let core_ok = Self::resolve_bin(app, "aether-core").exists();
+        let xray_ok = Self::resolve_bin(app, "aether-xray").exists();
+        let pw_core = Self::find_passwordless_tun_core(app);
+        if let Ok(mut st) = self.inner.lock() {
+            st.cached_elevated = Some(elevated);
+            st.cached_has_pkexec = Some(pkexec);
+            st.cached_core_ok = Some(core_ok);
+            st.cached_xray_ok = Some(xray_ok);
+            st.cached_pw_core = Some(pw_core);
+        }
+    }
+
     pub fn status_payload(
         &self,
         app: &AppHandle,
@@ -231,10 +264,18 @@ impl CoreManager {
         connecting_note: Option<String>,
     ) -> StatusPayload {
         let store = load_store();
-        let elevated = Self::is_elevated(app);
-        let core_ok = Self::resolve_bin(app, "aether-core").exists();
-        let xray_ok = Self::resolve_bin(app, "aether-xray").exists();
-        let (running, active_id, exit_ip, latency_ms, connected_at, tun_armed) = self
+        let (
+            running,
+            active_id,
+            exit_ip,
+            latency_ms,
+            connected_at,
+            tun_armed,
+            c_elev,
+            c_pkexec,
+            c_core,
+            c_xray,
+        ) = self
             .inner
             .lock()
             .map(|st| {
@@ -245,9 +286,26 @@ impl CoreManager {
                     st.latency_ms,
                     st.connected_at,
                     st.tun_active,
+                    st.cached_elevated,
+                    st.cached_has_pkexec,
+                    st.cached_core_ok,
+                    st.cached_xray_ok,
                 )
             })
-            .unwrap_or((false, None, String::new(), 0, 0, false));
+            .unwrap_or((false, None, String::new(), 0, 0, false, None, None, None, None));
+
+        let elevated = c_elev.unwrap_or_else(|| Self::is_elevated(app));
+        let has_pkexec = c_pkexec.unwrap_or_else(Self::has_pkexec);
+        let core_ok = c_core.unwrap_or_else(|| Self::resolve_bin(app, "aether-core").exists());
+        let xray_ok = c_xray.unwrap_or_else(|| Self::resolve_bin(app, "aether-xray").exists());
+        if c_elev.is_none() || c_pkexec.is_none() || c_core.is_none() || c_xray.is_none() {
+            if let Ok(mut st) = self.inner.lock() {
+                st.cached_elevated = Some(elevated);
+                st.cached_has_pkexec = Some(has_pkexec);
+                st.cached_core_ok = Some(core_ok);
+                st.cached_xray_ok = Some(xray_ok);
+            }
+        }
 
         StatusPayload {
             running,
@@ -270,7 +328,7 @@ impl CoreManager {
             tun_mode: store.tun_mode,
             tun_armed,
             tun_passwordless: elevated,
-            can_install_tun_service: cfg!(target_os = "linux") && !elevated && Self::has_pkexec(),
+            can_install_tun_service: cfg!(target_os = "linux") && !elevated && has_pkexec,
             subscription: store
                 .subscription
                 .as_ref()
@@ -279,6 +337,50 @@ impl CoreManager {
             network: store.network,
             last_error,
             connecting_note,
+        }
+    }
+
+    pub async fn stop_async(&self, app: Option<&AppHandle>) {
+        let (mut child, pkexec, mut xray, task) = {
+            let Ok(mut st) = self.inner.lock() else {
+                return;
+            };
+            st.connect_seq += 1;
+            st.active_id = None;
+            st.exit_ip.clear();
+            st.latency_ms = 0;
+            st.connected_at = 0;
+            st.tun_active = false;
+            (
+                st.child.take(),
+                std::mem::replace(&mut st.child_via_pkexec, false),
+                st.xray_child.take(),
+                st.traffic_task.take(),
+            )
+        };
+        if let Some(t) = task {
+            t.abort();
+        }
+        if child.is_some() || xray.is_some() {
+            let _ = tokio::task::spawn_blocking(move || {
+                if let Some(ref mut c) = child {
+                    if pkexec {
+                        drop(c.stdin.take());
+                        std::thread::sleep(Duration::from_millis(180));
+                    }
+                    let _ = c.kill();
+                    let _ = c.wait();
+                }
+                if let Some(ref mut x) = xray {
+                    let _ = x.kill();
+                    let _ = x.wait();
+                }
+            })
+            .await;
+        }
+        clear_system_proxy_async().await;
+        if let Some(h) = app {
+            let _ = h.emit("status", self.status_payload(h, None, None));
         }
     }
 
@@ -356,7 +458,7 @@ impl CoreManager {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 return Ok(());
             }
-            sleep(Duration::from_millis(120)).await;
+            sleep(Duration::from_millis(25)).await;
         }
         Err("cekirdek portu acilmadi".into())
     }
@@ -503,24 +605,41 @@ impl CoreManager {
             .and_then(|v| v.as_str())
             .unwrap_or(server);
 
-        let network = if reality {
-            None
+        let via_xray = needs_xray(&profile.outbound);
+        let bypass_target = if is_tun {
+            uplink
+                .map(|u| u.server.as_str())
+                .unwrap_or(server)
         } else {
-            let n = probe_network(server, sni, port, uplink).await;
-            if let Some(ref info) = n {
-                let mut st = load_store();
-                st.network = Some(info.clone());
-                let _ = save_store(&st);
-            }
-            n
+            ""
         };
+        let (network, bypass_ips) = tokio::join!(
+            async {
+                if reality {
+                    None
+                } else {
+                    probe_network(server, sni, port, uplink).await
+                }
+            },
+            async {
+                if !bypass_target.is_empty() {
+                    resolve_host_ipv4(bypass_target).await
+                } else {
+                    Vec::new()
+                }
+            }
+        );
+        if let Some(ref info) = network {
+            let mut st = load_store();
+            st.network = Some(info.clone());
+            let _ = save_store(&st);
+        }
 
         if self.current_seq() != seq {
             return Err("iptal edildi".into());
         }
 
         let insecure = !reality && network.as_ref().map(|n| n.mitm).unwrap_or(false);
-        let via_xray = needs_xray(&profile.outbound);
         self.push_log(
             "core",
             &format!(
@@ -529,18 +648,15 @@ impl CoreManager {
             ),
         );
 
-        let mut bypass_ips = Vec::new();
         let mut dial_address = String::new();
-        if is_tun {
-            if let Some(up) = uplink {
-                bypass_ips = resolve_host_ipv4(&up.server).await;
-            } else if !server.is_empty() {
-                bypass_ips = resolve_host_ipv4(server).await;
-                if via_xray && !bypass_ips.is_empty() && server.parse::<std::net::IpAddr>().is_err()
-                {
-                    dial_address = bypass_ips[0].clone();
-                }
-            }
+        if is_tun
+            && uplink.is_none()
+            && via_xray
+            && !bypass_ips.is_empty()
+            && !server.is_empty()
+            && server.parse::<std::net::IpAddr>().is_err()
+        {
+            dial_address = bypass_ips[0].clone();
         }
 
         let mut xray_port: u16 = 0;
@@ -730,9 +846,9 @@ impl CoreManager {
                 self.stop_sync(None);
                 return Err("TUN arayüzünden internet trafiği geçmedi.".into());
             }
-            clear_system_proxy();
+            clear_system_proxy_async().await;
         } else {
-            apply_system_proxy();
+            apply_system_proxy_async().await;
         }
 
         let now_ms = SystemTime::now()
@@ -761,7 +877,7 @@ impl CoreManager {
         id: &str,
         transport: &str,
     ) -> Result<StatusPayload, String> {
-        self.stop_sync(None);
+        self.stop_async(None).await;
         let seq = {
             let mut st = self.inner.lock().map_err(|_| "lock")?;
             st.connect_seq += 1;
@@ -780,17 +896,27 @@ impl CoreManager {
         let mut core_bin = bundled_core.clone();
 
         if is_tun {
+            let (c_elev, c_pw, c_pk) = self
+                .inner
+                .lock()
+                .map(|s| (s.cached_elevated, s.cached_pw_core.clone(), s.cached_has_pkexec))
+                .unwrap_or((None, None, None));
             #[cfg(target_os = "windows")]
             {
-                if !Self::is_elevated(app) {
+                let _ = (c_pw, c_pk);
+                let elev = c_elev.unwrap_or_else(|| Self::is_elevated(app));
+                if !elev {
                     return Err("NEED_ADMIN:TUN modu yönetici yetkisi ister.".into());
                 }
             }
             #[cfg(target_os = "linux")]
             {
-                if let Some(pw) = Self::find_passwordless_tun_core(app) {
-                    core_bin = pw;
-                } else if Self::has_pkexec() {
+                let _ = c_elev;
+                let pw = c_pw.unwrap_or_else(|| Self::find_passwordless_tun_core(app));
+                let pk = c_pk.unwrap_or_else(Self::has_pkexec);
+                if let Some(p) = pw {
+                    core_bin = p;
+                } else if pk {
                     use_pkexec = true;
                 } else {
                     return Err(
@@ -800,7 +926,10 @@ impl CoreManager {
             }
         }
 
-        let uplink = detect_uplink();
+        let uplink = tokio::task::spawn_blocking(detect_uplink)
+            .await
+            .ok()
+            .flatten();
         let known_mitm = store.network.as_ref().map(|n| n.mitm).unwrap_or(false);
         let candidates: Vec<Profile> = if transport.is_empty() || transport == "auto" {
             let list = fallback_candidates(&store, id, known_mitm);
@@ -842,7 +971,7 @@ impl CoreManager {
             {
                 Ok(p) => return Ok(p),
                 Err(e) => {
-                    self.stop_sync(None);
+                    self.stop_async(None).await;
                     if e.contains("iptal edildi") || e.contains("yetkilendirmesi") {
                         return Err(e);
                     }

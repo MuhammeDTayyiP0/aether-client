@@ -4,8 +4,32 @@ use std::process::Command;
 use crate::models::{BrowserLaunchResult, SystemProxyInfo, UplinkProxy, LOCAL_PORT};
 use crate::store::{data_path, write_atomic};
 
+#[cfg(target_os = "windows")]
+const CREATE_NO_WINDOW: u32 = 0x08000000;
+
 fn try_cmd(bin: &str, args: &[&str]) -> Option<String> {
-    let out = Command::new(bin).args(args).output().ok()?;
+    let mut cmd = Command::new(bin);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+}
+
+async fn try_cmd_async<const N: usize>(bin: &str, args: [&str; N]) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().await.ok()?;
     if !out.status.success() {
         return None;
     }
@@ -148,32 +172,6 @@ pub fn detect_uplink() -> Option<UplinkProxy> {
     None
 }
 
-pub fn apply_system_proxy() {
-    let marker = data_path("proxy-prev.json");
-    let _ = write_atomic(&marker, "{\"armed\":true}");
-    let addr = format!("127.0.0.1:{LOCAL_PORT}");
-    #[cfg(target_os = "linux")]
-    {
-        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "manual"]);
-        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"]);
-        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.http", "port", &LOCAL_PORT.to_string()]);
-        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"]);
-        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.https", "port", &LOCAL_PORT.to_string()]);
-        for k in ["kwriteconfig6", "kwriteconfig5"] {
-            let _ = try_cmd(k, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]);
-            let _ = try_cmd(k, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &format!("http://{addr}")]);
-            let _ = try_cmd(k, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &format!("http://{addr}")]);
-        }
-    }
-    #[cfg(target_os = "windows")]
-    {
-        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-        let _ = try_cmd("reg", &["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"]);
-        let _ = try_cmd("reg", &["add", KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &addr, "/f"]);
-        let _ = try_cmd("reg", &["add", KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "localhost;127.*;10.*;172.16.*;192.168.*;<local>", "/f"]);
-    }
-}
-
 pub fn clear_system_proxy() {
     let marker = data_path("proxy-prev.json");
     if !marker.exists() {
@@ -190,6 +188,67 @@ pub fn clear_system_proxy() {
     {
         const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
         let _ = try_cmd("reg", &["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]);
+    }
+    let _ = fs::remove_file(&marker);
+}
+
+pub async fn apply_system_proxy_async() {
+    let marker = data_path("proxy-prev.json");
+    let _ = write_atomic(&marker, "{\"armed\":true}");
+    let addr = format!("127.0.0.1:{LOCAL_PORT}");
+    let port_s = LOCAL_PORT.to_string();
+    let http_url = format!("http://{addr}");
+    #[cfg(target_os = "linux")]
+    {
+        let _ = tokio::join!(
+            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"]),
+            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "port", &port_s]),
+            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"]),
+            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &port_s]),
+            try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
+            try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
+            try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
+            try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
+        );
+        let _ = tokio::join!(
+            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "manual"]),
+            try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]),
+            try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let _ = tokio::join!(
+            try_cmd_async("reg", ["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"]),
+            try_cmd_async("reg", ["add", KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &addr, "/f"]),
+            try_cmd_async("reg", ["add", KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "localhost;127.*;10.*;172.16.*;192.168.*;<local>", "/f"]),
+        );
+        let _ = (port_s, http_url);
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (addr, port_s, http_url);
+    }
+}
+
+pub async fn clear_system_proxy_async() {
+    let marker = data_path("proxy-prev.json");
+    if !marker.exists() {
+        return;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let _ = tokio::join!(
+            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]),
+            try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]),
+            try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]),
+        );
+    }
+    #[cfg(target_os = "windows")]
+    {
+        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        let _ = try_cmd_async("reg", ["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]).await;
     }
     let _ = fs::remove_file(&marker);
 }

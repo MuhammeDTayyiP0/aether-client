@@ -23,9 +23,9 @@ use crate::store::{load_store, save_store};
 use crate::sysproxy::{clear_system_proxy, detect_uplink, launch_isolated_browser};
 
 #[tauri::command]
-fn state(app: AppHandle, mgr: State<'_, CoreManager>) -> FullStatePayload {
+async fn state(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<FullStatePayload, String> {
     let st = load_store();
-    FullStatePayload {
+    Ok(FullStatePayload {
         status: mgr.status_payload(&app, None, None),
         profiles: st.profiles,
         locale: st.locale,
@@ -35,7 +35,7 @@ fn state(app: AppHandle, mgr: State<'_, CoreManager>) -> FullStatePayload {
         selected_proto: st.selected_proto,
         remote_at: st.remote_at,
         sub_info: st.sub_info,
-    }
+    })
 }
 
 #[tauri::command]
@@ -221,10 +221,10 @@ async fn add_profile(
 }
 
 #[tauri::command]
-fn remove_profile(app: AppHandle, mgr: State<'_, CoreManager>, id: String) -> Result<Vec<Profile>, String> {
+async fn remove_profile(app: AppHandle, mgr: State<'_, CoreManager>, id: String) -> Result<Vec<Profile>, String> {
     let active = mgr.inner.lock().ok().and_then(|s| s.active_id.clone());
     if active.as_deref() == Some(id.as_str()) {
-        mgr.stop_sync(Some(&app));
+        mgr.stop_async(Some(&app)).await;
     }
     let mut st = load_store();
     st.profiles.retain(|p| p.id != id);
@@ -236,12 +236,12 @@ fn remove_profile(app: AppHandle, mgr: State<'_, CoreManager>, id: String) -> Re
 }
 
 #[tauri::command]
-fn clear_subscription(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<serde_json::Value, String> {
+async fn clear_subscription(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<serde_json::Value, String> {
     let mut st = load_store();
     let active = mgr.inner.lock().ok().and_then(|s| s.active_id.clone());
     if let Some(aid) = active {
         if st.profiles.iter().any(|p| p.id == aid && p.source == "remote") {
-            mgr.stop_sync(Some(&app));
+            mgr.stop_async(Some(&app)).await;
         }
     }
     st.subscription = None;
@@ -264,9 +264,9 @@ async fn connect(
 }
 
 #[tauri::command]
-fn disconnect(app: AppHandle, mgr: State<'_, CoreManager>) -> StatusPayload {
-    mgr.stop_sync(Some(&app));
-    mgr.status_payload(&app, None, None)
+async fn disconnect(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<StatusPayload, String> {
+    mgr.stop_async(Some(&app)).await;
+    Ok(mgr.status_payload(&app, None, None))
 }
 
 #[tauri::command]
@@ -295,10 +295,19 @@ fn copy_logs(mgr: State<'_, CoreManager>) -> bool {
 }
 
 #[tauri::command]
-async fn install_tun_service(app: AppHandle) -> Result<serde_json::Value, String> {
-    tauri::async_runtime::spawn_blocking(move || CoreManager::install_linux_passwordless_tun(&app))
-        .await
-        .map_err(|e| e.to_string())?
+async fn install_tun_service(
+    app: AppHandle,
+    mgr: State<'_, CoreManager>,
+) -> Result<serde_json::Value, String> {
+    let app_clone = app.clone();
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        CoreManager::install_linux_passwordless_tun(&app_clone)
+    })
+    .await
+    .map_err(|e| e.to_string())??;
+    mgr.invalidate_caps_cache();
+    let _ = app.emit("status", mgr.status_payload(&app, None, None));
+    Ok(res)
 }
 
 #[tauri::command]
@@ -383,12 +392,19 @@ pub fn run() {
             }
             let _ = tray_builder.build(app);
 
-            // Background startup subscription refresh
+            // Background startup cache warmup + subscription refresh
             let app_handle = app.handle().clone();
             let st = load_store();
             let _ = save_store(&st);
-            if st.subscription.is_some() {
-                tauri::async_runtime::spawn(async move {
+            let has_sub = st.subscription.is_some();
+            tauri::async_runtime::spawn(async move {
+                let app_warm = app_handle.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    let m = app_warm.state::<CoreManager>();
+                    m.warm_caches(&app_warm);
+                })
+                .await;
+                if has_sub {
                     let m = app_handle.state::<CoreManager>();
                     match do_pull_subscription(&app_handle, &m).await {
                         Ok(v) => {
@@ -398,8 +414,8 @@ pub fn run() {
                             let _ = app_handle.emit("vlist-error", serde_json::json!({ "message": e }));
                         }
                     }
-                });
-            }
+                }
+            });
             Ok(())
         })
         .on_window_event(|window, event| {

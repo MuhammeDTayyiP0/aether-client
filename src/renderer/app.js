@@ -219,8 +219,17 @@ const MOTES = Array.from({ length: 26 }, () => ({
   a: 0.22 + Math.random() * 0.5,
 }));
 
-const $ = (id) => document.getElementById(id);
+const _elCache = Object.create(null);
+const $ = (id) => _elCache[id] || (_elCache[id] = document.getElementById(id));
 const L = () => copy[locale];
+let lastNodesSig = "";
+let chartDirty = true;
+let chartW = 0;
+let chartH = 0;
+let chartDpr = 1;
+let silkW = 0;
+let silkH = 0;
+let rootRect = { left: 0, top: 0, width: 880, height: 620 };
 
 function selectedProfile() {
   return profiles.find((p) => p.id === selected) || profiles[0] || null;
@@ -280,6 +289,7 @@ function resetTraffic() {
   totalUp = 0;
   histDown.fill(0);
   histUp.fill(0);
+  chartDirty = true;
   paintTrafficNumbers();
 }
 
@@ -494,11 +504,17 @@ function paint() {
   const syncT = formatSyncTime(remoteAt);
   $("remoteTime").textContent = subscription && syncT ? `· ${syncT}` : "";
   renderQuota(T);
+  chartDirty = true;
 
-  // Nodes List inside Drawer
+  // Nodes List inside Drawer (memoized + DocumentFragment — zero DOM rebuild on unchanged state)
+  const selId = selected || (p && p.id) || "";
+  const sig = `${locale}|${running ? 1 : 0}|${activeId || ""}|${selId}|${profiles.map((x) => `${x.id}:${x.name}:${x.source}`).join(",")}`;
+  if (sig === lastNodesSig) return;
+  lastNodesSig = sig;
+
   const ul = $("nodes");
-  ul.innerHTML = "";
   if (!profiles.length) {
+    ul.innerHTML = "";
     const empty = document.createElement("div");
     empty.className = "empty-state";
     empty.innerHTML = `<p>${T.empty}</p><button type="button" class="btn-accent-sm" id="emptyDrawerCta">${T.emptyCta}</button>`;
@@ -507,7 +523,7 @@ function paint() {
     return;
   }
 
-  const selId = selected || (p && p.id);
+  const frag = document.createDocumentFragment();
   profiles.forEach((n) => {
     const li = document.createElement("li");
     li.className = "node-row";
@@ -560,8 +576,9 @@ function paint() {
       li.appendChild(del);
     }
 
-    ul.appendChild(li);
+    frag.appendChild(li);
   });
+  ul.replaceChildren(frag);
 }
 
 function showErr(msg) {
@@ -617,21 +634,27 @@ async function connectNow(targetId, proto) {
   connectingNote = "";
   busy = true;
   paint();
+  let hadErr = false;
   try {
     const res = await window.aether.connect(targetId, proto);
     if (mySeq !== toggleSeq) return;
     applyState(res);
   } catch (e) {
     if (mySeq !== toggleSeq) return;
+    hadErr = true;
     if (!String(e.message || "").includes("iptal edildi")) showErr(e.message || String(e));
     running = false;
   } finally {
     if (mySeq !== toggleSeq) return;
     busy = false;
     connectingNote = "";
-    const s = await window.aether.state();
-    if (mySeq !== toggleSeq) return;
-    applyState(s);
+    if (hadErr) {
+      try {
+        const s = await window.aether.state();
+        if (mySeq !== toggleSeq) return;
+        applyState(s);
+      } catch { /* yoksay */ }
+    }
     paint();
   }
 }
@@ -707,39 +730,46 @@ async function submitImport() {
 }
 
 // ============================================================================
-// 60FPS LIVING ATMOSPHERIC SILK CANVAS + DUAL-CURVE SPEED SPARKLINE
+// 60FPS LIVING ATMOSPHERIC SILK CANVAS + EVENT-DRIVEN DUAL-CURVE SPARKLINE
+// Zero per-frame buffer reallocations, zero layout reflows, delta-time smooth.
 // ============================================================================
 
 function drawSpeedChart() {
   const sc = $("speedChart");
-  if (!sc) return;
+  if (!sc || chartW <= 1 || chartH <= 1) return;
   const ctx = sc.getContext("2d");
-  const dpr = window.devicePixelRatio || 1;
-  const w = sc.width = Math.max(1, Math.floor(sc.offsetWidth * dpr));
-  const h = sc.height = Math.max(1, Math.floor(sc.offsetHeight * dpr));
+  const w = chartW;
+  const h = chartH;
+  const dpr = chartDpr;
   ctx.clearRect(0, 0, w, h);
 
   const mc = MOOD_COLORS[mood] || MOOD_COLORS.sage;
-  const maxVal = Math.max(256 * 1024, ...histDown, ...histUp) * 1.18;
+  let maxPeak = 256 * 1024;
+  for (let i = 0; i < histDown.length; i += 1) {
+    if (histDown[i] > maxPeak) maxPeak = histDown[i];
+    if (histUp[i] > maxPeak) maxPeak = histUp[i];
+  }
+  const maxVal = maxPeak * 1.18;
   const mutedLine = theme === "light" ? "rgba(28,25,22,0.14)" : "rgba(255,255,255,0.14)";
 
   function plot(arr, strokeCol, fillAlpha, lw) {
     if (arr.length < 2) return;
     const step = w / (arr.length - 1);
     const pad = 4 * dpr;
+    const span = h - pad * 2.4;
     ctx.beginPath();
     for (let i = 0; i < arr.length; i += 1) {
       const x = i * step;
-      const y = h - pad - (running ? (arr[i] / maxVal) * (h - pad * 2.4) : 0);
+      const y = h - pad - (running ? (arr[i] / maxVal) * span : 0);
       if (i === 0) {
         ctx.moveTo(x, y);
       } else {
         const px = (i - 1) * step;
-        const py = h - pad - (running ? (arr[i - 1] / maxVal) * (h - pad * 2.4) : 0);
-        ctx.quadraticCurveTo(px, py, (px + x) / 2, (py + y) / 2);
+        const py = h - pad - (running ? (arr[i - 1] / maxVal) * span : 0);
+        ctx.quadraticCurveTo(px, py, (px + x) * 0.5, (py + y) * 0.5);
       }
     }
-    const lastY = h - pad - (running ? (arr[arr.length - 1] / maxVal) * (h - pad * 2.4) : 0);
+    const lastY = h - pad - (running ? (arr[arr.length - 1] / maxVal) * span : 0);
     ctx.lineTo(w, lastY);
     ctx.strokeStyle = running ? strokeCol : mutedLine;
     ctx.lineWidth = lw * dpr;
@@ -764,56 +794,103 @@ function drawSpeedChart() {
 
 function startSilkEngine() {
   const c = $("silkCanvas");
+  const sc = $("speedChart");
   const root = $("solsticeRoot");
   const pebble = $("go");
   if (!c || !root) return;
-  const ctx = c.getContext("2d");
-  let t = 0;
+  const ctx = c.getContext("2d", { alpha: true, desynchronized: true }) || c.getContext("2d");
+
+  function syncCanvasSizes() {
+    rootRect = root.getBoundingClientRect();
+    // Soft atmospheric canvas renders at 1x CSS pixel resolution (crisp waves + 4x fewer pixels on HiDPI)
+    const nw = Math.max(1, Math.floor(c.clientWidth || rootRect.width || 880));
+    const nh = Math.max(1, Math.floor(c.clientHeight || rootRect.height || 620));
+    if (nw !== silkW || nh !== silkH) {
+      silkW = c.width = nw;
+      silkH = c.height = nh;
+    }
+    if (sc) {
+      chartDpr = Math.min(window.devicePixelRatio || 1, 2);
+      const cw = Math.max(1, Math.floor((sc.clientWidth || 300) * chartDpr));
+      const ch = Math.max(1, Math.floor((sc.clientHeight || 42) * chartDpr));
+      if (cw !== chartW || ch !== chartH) {
+        chartW = sc.width = cw;
+        chartH = sc.height = ch;
+        chartDirty = true;
+      }
+    }
+  }
+
+  syncCanvasSizes();
+  if (typeof ResizeObserver === "function") {
+    const ro = new ResizeObserver(syncCanvasSizes);
+    ro.observe(root);
+    if (sc) ro.observe(sc);
+  }
+  window.addEventListener("resize", syncCanvasSizes, { passive: true });
 
   root.addEventListener("mousemove", (e) => {
-    const r = root.getBoundingClientRect();
-    mouseX = (e.clientX - r.left) / Math.max(1, r.width);
-    mouseY = (e.clientY - r.top) / Math.max(1, r.height);
+    mouseX = (e.clientX - rootRect.left) / Math.max(1, rootRect.width);
+    mouseY = (e.clientY - rootRect.top) / Math.max(1, rootRect.height);
     if (pebble && !busy && !drawerOpen) {
       const dx = (mouseX - 0.5) * 10;
       const dy = (mouseY - 0.42) * 10;
-      pebble.style.transform = `translate(${dx.toFixed(1)}px, ${dy.toFixed(1)}px)`;
+      pebble.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
     }
-  });
+  }, { passive: true });
   root.addEventListener("mouseleave", () => {
     if (pebble) pebble.style.transform = "";
-  });
+  }, { passive: true });
 
-  function frame() {
-    if (document.hidden) {
-      requestAnimationFrame(frame);
+  let t = 0;
+  let lastTs = performance.now();
+  let smoothEnergy = 0.28;
+  let smoothIntensity = 0.09;
+  let smoothShift = 0;
+
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (document.hidden || silkW <= 1 || silkH <= 1) {
+      lastTs = now;
       return;
     }
-    const dpr = window.devicePixelRatio || 1;
-    const w = c.width = Math.max(1, Math.floor(c.offsetWidth * dpr));
-    const h = c.height = Math.max(1, Math.floor(c.offsetHeight * dpr));
+
+    const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
+    lastTs = now;
+    const step60 = dt * 60;
+
+    const w = silkW;
+    const h = silkH;
     ctx.clearRect(0, 0, w, h);
 
     const mc = MOOD_COLORS[mood] || MOOD_COLORS.sage;
     const isLight = theme === "light";
     const mbps = (downBps * 8) / 1000000;
-    const energy = running ? Math.min(2.2, 0.75 + mbps / 55) : 0.28;
-    const shift = (PROTO_SHIFTS[selectedProto] || 0) * 0.03;
-    t += 0.0085 * energy;
+    const targetEnergy = running ? Math.min(2.2, 0.78 + mbps / 55) : (busy ? 1.15 : 0.28);
+    const targetIntensity = running
+      ? (isLight ? 0.34 : 0.25)
+      : (busy ? (isLight ? 0.23 : 0.17) : (isLight ? 0.13 : 0.09));
+    const targetShift = (PROTO_SHIFTS[selectedProto] || 0) * 0.03;
+
+    const lerp = Math.min(1, 0.08 * step60);
+    smoothEnergy += (targetEnergy - smoothEnergy) * lerp;
+    smoothIntensity += (targetIntensity - smoothIntensity) * lerp;
+    smoothShift += (targetShift - smoothShift) * lerp;
+    t += 0.0085 * smoothEnergy * step60;
 
     const cx = w * (0.5 + (mouseX - 0.5) * 0.07);
     const cy = h * (0.39 + (mouseY - 0.42) * 0.07);
-    const intensity = running ? (isLight ? 0.34 : 0.25) : (isLight ? 0.13 : 0.09);
-    const hexA = Math.round(intensity * 255).toString(16).padStart(2, "0");
+    const hexA = Math.round(smoothIntensity * 255).toString(16).padStart(2, "0");
 
     const orbs = [
-      { x: cx + Math.cos(t + shift) * w * 0.14,     y: cy + Math.sin(t * 0.9) * h * 0.10,       r: w * 0.42, col: mc.c1 },
-      { x: cx + Math.cos(t * 0.7 + 2.2) * w * 0.18, y: cy + Math.sin(t * 0.8 + 1.1) * h * 0.12, r: w * 0.36, col: mc.c2 },
-      { x: cx + Math.sin(t * 1.1 + 4.1) * w * 0.12, y: cy + Math.cos(t * 0.6) * h * 0.11,       r: w * 0.32, col: mc.c3 },
+      { x: cx + Math.cos(t + smoothShift) * w * 0.14, y: cy + Math.sin(t * 0.9) * h * 0.10,       r: w * 0.42, col: mc.c1 },
+      { x: cx + Math.cos(t * 0.7 + 2.2) * w * 0.18,   y: cy + Math.sin(t * 0.8 + 1.1) * h * 0.12, r: w * 0.36, col: mc.c2 },
+      { x: cx + Math.sin(t * 1.1 + 4.1) * w * 0.12,   y: cy + Math.cos(t * 0.6) * h * 0.11,       r: w * 0.32, col: mc.c3 },
     ];
 
     ctx.globalCompositeOperation = isLight ? "multiply" : "screen";
-    for (const o of orbs) {
+    for (let i = 0; i < 3; i += 1) {
+      const o = orbs[i];
       const g = ctx.createRadialGradient(o.x, o.y, 0, o.x, o.y, o.r);
       g.addColorStop(0, o.col + hexA);
       g.addColorStop(0.55, `${o.col}12`);
@@ -825,37 +902,42 @@ function startSilkEngine() {
     }
     ctx.globalCompositeOperation = "source-over";
 
-    if (running) {
+    if (running || busy) {
+      const waveAlpha = running ? (isLight ? 0.24 : 0.17) : (isLight ? 0.14 : 0.10);
       for (let k = 0; k < 2; k += 1) {
         ctx.beginPath();
         const base = h * (0.41 + k * 0.06);
-        const amp = (14 + Math.min(26, mbps * 0.26)) * dpr;
-        for (let x = 0; x <= w; x += 16 * dpr) {
+        const amp = 14 + Math.min(26, mbps * 0.26);
+        for (let x = 0; x <= w; x += 20) {
           const nx = x / w;
           const y = base + Math.sin(nx * 3.8 + t * 1.35 + k * 1.6) * amp * Math.sin(nx * Math.PI);
           if (x === 0) ctx.moveTo(x, y);
           else ctx.lineTo(x, y);
         }
         ctx.strokeStyle = k === 0 ? mc.c1 : mc.c2;
-        ctx.globalAlpha = isLight ? 0.24 : 0.17;
-        ctx.lineWidth = 1.4 * dpr;
+        ctx.globalAlpha = waveAlpha;
+        ctx.lineWidth = 1.4;
         ctx.stroke();
       }
     }
 
-    for (const mt of MOTES) {
-      mt.x = (mt.x + mt.vx * energy + 1) % 1;
-      mt.y = (mt.y + mt.vy * energy + 1) % 1;
-      ctx.fillStyle = isLight ? mc.light : mc.c1;
-      ctx.globalAlpha = mt.a * (running ? 0.42 : 0.14);
+    ctx.fillStyle = isLight ? mc.light : mc.c1;
+    const moteBoost = running ? 0.42 : (busy ? 0.28 : 0.14);
+    for (let i = 0; i < MOTES.length; i += 1) {
+      const mt = MOTES[i];
+      mt.x = (mt.x + mt.vx * smoothEnergy * step60 + 1) % 1;
+      mt.y = (mt.y + mt.vy * smoothEnergy * step60 + 1) % 1;
+      ctx.globalAlpha = mt.a * moteBoost;
       ctx.beginPath();
-      ctx.arc(mt.x * w, mt.y * h, mt.r * dpr, 0, Math.PI * 2);
+      ctx.arc(mt.x * w, mt.y * h, mt.r, 0, Math.PI * 2);
       ctx.fill();
     }
     ctx.globalAlpha = 1;
 
-    drawSpeedChart();
-    requestAnimationFrame(frame);
+    if (chartDirty) {
+      chartDirty = false;
+      drawSpeedChart();
+    }
   }
   requestAnimationFrame(frame);
 }
@@ -1058,6 +1140,7 @@ window.aether.onTraffic((t) => {
   if (histDown.length > HIST_LEN) histDown.shift();
   histUp.push(upBps);
   if (histUp.length > HIST_LEN) histUp.shift();
+  chartDirty = true;
   paintTrafficNumbers();
 });
 

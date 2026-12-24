@@ -15,7 +15,7 @@ const net = require("net");
 const dns = require("dns");
 const tls = require("tls");
 const crypto = require("crypto");
-const { spawn, execFileSync } = require("child_process");
+const { spawn, execFile, execFileSync } = require("child_process");
 const {
   PKEXEC_AUTH_MARKER,
   buildCoreConfig,
@@ -339,6 +339,15 @@ function tryExec(cmd, args, timeout = 2500) {
   }
 }
 
+function tryExecAsync(cmd, args, timeout = 2500) {
+  return new Promise((resolve) => {
+    execFile(cmd, args, { timeout, windowsHide: true }, (err, stdout) => {
+      if (err) return resolve(null);
+      resolve(String(stdout || "").trim());
+    });
+  });
+}
+
 function pidMatchesExpected(pid, expectedName) {
   if (!pid || pid === process.pid) return false;
   if (process.platform === "win32") {
@@ -547,7 +556,7 @@ async function stopCore() {
     } finally {
       try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
       try { fs.unlinkSync(xrayPidPath()); } catch { /* yok */ }
-      clearSystemProxy();
+      await clearSystemProxyAsync();
       stopPromise = null;
       send("status", statusPayload());
     }
@@ -610,6 +619,13 @@ function winRegSet(name, type, value) {
   } else {
     winReg(["add", WIN_INET_KEY, "/v", name, "/t", type, "/d", String(value), "/f"]);
   }
+}
+
+function winRegSetAsync(name, type, value) {
+  const args = value === null || value === undefined
+    ? ["delete", WIN_INET_KEY, "/v", name, "/f"]
+    : ["add", WIN_INET_KEY, "/v", name, "/t", type, "/d", String(value), "/f"];
+  return tryExecAsync("reg", args, 4000);
 }
 
 function checkWindowsProxyPolicy() {
@@ -713,6 +729,81 @@ Add-Type -TypeDefinition $src -Language CSharp
     pushLog("proxy", `WinINet guncelleme uyarisi: ${stripAnsi(e.stderr || e.message).slice(0, 180)}`);
     return false;
   }
+}
+
+function applyWinInetOptionsAsync({ enable, server = "", bypass = "", autoDetect = false, pacUrl = "" }) {
+  if (process.platform !== "win32") return Promise.resolve(true);
+  const esc = (s) => String(s || "").replace(/'/g, "''");
+  const flags = 1 | (enable ? 2 : 0) | (pacUrl ? 4 : 0) | (autoDetect ? 8 : 0);
+  const ps = `
+$src = @'
+using System;
+using System.Runtime.InteropServices;
+public static class AetherWinInet {
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct INTERNET_PER_CONNECTION_OPTION {
+    public int dwOption;
+    public IntPtr Value;
+  }
+  [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+  struct INTERNET_PER_CONNECTION_OPTION_LIST {
+    public int dwSize;
+    public IntPtr pszConnection;
+    public int dwOptionCount;
+    public int dwOptionError;
+    public IntPtr pOptions;
+  }
+  [DllImport("wininet.dll", SetLastError = true, CharSet = CharSet.Unicode)]
+  static extern bool InternetSetOptionW(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
+  public static void Apply(int flags, string server, string bypass, string pacUrl) {
+    IntPtr pServer = Marshal.StringToHGlobalUni(server);
+    IntPtr pBypass = Marshal.StringToHGlobalUni(bypass);
+    IntPtr pPac = Marshal.StringToHGlobalUni(pacUrl);
+    int optSize = Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION));
+    IntPtr optsPtr = Marshal.AllocHGlobal(optSize * 4);
+    try {
+      var o = new INTERNET_PER_CONNECTION_OPTION[] {
+        new INTERNET_PER_CONNECTION_OPTION { dwOption = 1, Value = (IntPtr)flags },
+        new INTERNET_PER_CONNECTION_OPTION { dwOption = 2, Value = pServer },
+        new INTERNET_PER_CONNECTION_OPTION { dwOption = 3, Value = pBypass },
+        new INTERNET_PER_CONNECTION_OPTION { dwOption = 4, Value = pPac }
+      };
+      for (int i = 0; i < 4; i++) Marshal.StructureToPtr(o[i], IntPtr.Add(optsPtr, i * optSize), false);
+      var list = new INTERNET_PER_CONNECTION_OPTION_LIST {
+        dwSize = Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION_LIST)),
+        pszConnection = IntPtr.Zero, dwOptionCount = 4, dwOptionError = 0, pOptions = optsPtr
+      };
+      IntPtr listPtr = Marshal.AllocHGlobal(list.dwSize);
+      try {
+        Marshal.StructureToPtr(list, listPtr, false);
+        InternetSetOptionW(IntPtr.Zero, 75, listPtr, list.dwSize);
+      } finally { Marshal.FreeHGlobal(listPtr); }
+      InternetSetOptionW(IntPtr.Zero, 95, IntPtr.Zero, 0);
+      InternetSetOptionW(IntPtr.Zero, 39, IntPtr.Zero, 0);
+      InternetSetOptionW(IntPtr.Zero, 37, IntPtr.Zero, 0);
+    } finally {
+      Marshal.FreeHGlobal(pServer); Marshal.FreeHGlobal(pBypass); Marshal.FreeHGlobal(pPac); Marshal.FreeHGlobal(optsPtr);
+    }
+  }
+}
+'@
+Add-Type -TypeDefinition $src -Language CSharp
+[AetherWinInet]::Apply(${flags}, '${esc(server)}', '${esc(bypass)}', '${esc(pacUrl)}')
+`;
+  return new Promise((resolve) => {
+    execFile(
+      "powershell.exe",
+      ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
+      { windowsHide: true, timeout: 15000 },
+      (err, _stdout, stderr) => {
+        if (err) {
+          pushLog("proxy", `WinINet guncelleme uyarisi: ${stripAnsi(stderr || err.message).slice(0, 180)}`);
+          return resolve(false);
+        }
+        resolve(true);
+      },
+    );
+  });
 }
 
 function readPrevProxy() {
@@ -984,6 +1075,200 @@ function clearSystemProxy() {
     }
     if (kdeRestored) reloadKdeProxy();
     restoreSystemdUserProxy(p.systemdEnv);
+    delete process.env.http_proxy;
+    delete process.env.https_proxy;
+    delete process.env.all_proxy;
+  }
+  try { fs.unlinkSync(proxyPrevPath()); } catch { /* yok */ }
+  proxyArmed = false;
+}
+
+async function applySystemProxyAsync() {
+  if (proxyArmed) return;
+  proxyNote = "";
+  const local = `127.0.0.1:${LOCAL_PORT}`;
+  if (process.platform === "win32") {
+    snapshotSystemProxy();
+    const proxySpec = local;
+    await Promise.all([
+      winRegSetAsync("ProxyEnable", "REG_DWORD", 1),
+      winRegSetAsync("AutoDetect", "REG_DWORD", 0),
+      winRegSetAsync("ProxyServer", "REG_SZ", proxySpec),
+      winRegSetAsync("ProxyOverride", "REG_SZ", WIN_BYPASS),
+      winRegSetAsync("AutoConfigURL", "REG_SZ", null),
+    ]);
+    const ok = await applyWinInetOptionsAsync({ enable: true, server: proxySpec, bypass: WIN_BYPASS, autoDetect: false, pacUrl: "" });
+    if (!ok) proxyNote = "WinINet canlı bildirimi engellendi; açık tarayıcıyı yeniden başlatmanız veya TUN kullanmanız gerekebilir.";
+    proxyArmed = true;
+    pushLog("proxy", `Windows sistem proxy uygulandi (${proxySpec}, wininet=${ok})`);
+    return;
+  }
+  if (process.platform !== "linux") {
+    proxyArmed = true;
+    return;
+  }
+  snapshotSystemProxy();
+  const de = detectDesktopEnv();
+  const gs = (schema, key, value) => tryExecAsync("gsettings", ["set", schema, key, value]);
+  let gnomeSet = false;
+  if ((await gs("org.gnome.system.proxy", "use-same-proxy", "true")) !== null) {
+    await Promise.all([
+      ...["http", "https", "ftp", "socks"].flatMap((k) => [
+        gs(`org.gnome.system.proxy.${k}`, "host", "127.0.0.1"),
+        gs(`org.gnome.system.proxy.${k}`, "port", String(LOCAL_PORT)),
+      ]),
+      gs("org.gnome.system.proxy", "ignore-hosts", "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']"),
+    ]);
+    await gs("org.gnome.system.proxy", "mode", "manual");
+    gnomeSet = true;
+  }
+  let kdeVer = "";
+  for (const v of kdeWriteOrder()) {
+    const kw = (key, value) => tryExecAsync(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
+    if ((await kw("httpProxy", `http://127.0.0.1:${LOCAL_PORT}`)) !== null) {
+      await Promise.all([
+        kw("httpsProxy", `http://127.0.0.1:${LOCAL_PORT}`),
+        kw("ftpProxy", `http://127.0.0.1:${LOCAL_PORT}`),
+        kw("socksProxy", `socks://127.0.0.1:${LOCAL_PORT}`),
+        kw("NoProxyFor", LINUX_NO_PROXY),
+        kw("ReversedException", "false"),
+      ]);
+      await kw("ProxyType", "1");
+      kdeVer = v;
+      break;
+    }
+  }
+  if (kdeVer) {
+    await Promise.all([
+      tryExecAsync("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]),
+      tryExecAsync("qdbus6", ["org.kde.kded6", "/kded", "org.kde.kded6.loadModule", "proxyscout"]),
+    ]);
+  }
+  const envUrl = `http://${local}`;
+  const socksUrl = `socks5://${local}`;
+  const sdRes = await tryExecAsync("systemctl", [
+    "--user", "set-environment",
+    `http_proxy=${envUrl}`, `https_proxy=${envUrl}`, `all_proxy=${socksUrl}`,
+    `HTTP_PROXY=${envUrl}`, `HTTPS_PROXY=${envUrl}`, `ALL_PROXY=${socksUrl}`,
+    `no_proxy=${LINUX_NO_PROXY}`, `NO_PROXY=${LINUX_NO_PROXY}`,
+  ]);
+  process.env.http_proxy = envUrl;
+  process.env.https_proxy = envUrl;
+  process.env.all_proxy = socksUrl;
+  proxyArmed = true;
+  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, gnome=${gnomeSet}, kde=${kdeVer || "false"}, systemdEnv=${sdRes !== null})`);
+}
+
+async function disableSystemProxyForTunAsync() {
+  if (process.platform === "win32") {
+    const enabled = winRegGet("ProxyEnable");
+    const pac = winRegGet("AutoConfigURL");
+    if (enabled !== "1" && !pac) return;
+    snapshotSystemProxy();
+    await Promise.all([
+      winRegSetAsync("ProxyEnable", "REG_DWORD", 0),
+      winRegSetAsync("AutoDetect", "REG_DWORD", 0),
+      winRegSetAsync("AutoConfigURL", "REG_SZ", null),
+    ]);
+    await applyWinInetOptionsAsync({ enable: false, server: "", bypass: "", autoDetect: false, pacUrl: "" });
+    proxyArmed = true;
+    pushLog("proxy", "TUN modu icin mevcut Windows proxy gecici olarak kapatildi");
+    return;
+  }
+  if (process.platform !== "linux") return;
+  const [mode, kde5, kde6] = await Promise.all([
+    tryExecAsync("gsettings", ["get", "org.gnome.system.proxy", "mode"]),
+    tryExecAsync("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]),
+    tryExecAsync("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]),
+  ]);
+  if (!(mode && mode.includes("manual")) && kde5 !== "1" && kde6 !== "1") return;
+  snapshotSystemProxy();
+  const tasks = [];
+  if (mode && mode.includes("manual")) tasks.push(tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]));
+  if (kde5 === "1") tasks.push(tryExecAsync("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]));
+  if (kde6 === "1") tasks.push(tryExecAsync("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]));
+  await Promise.all(tasks);
+  if (kde5 === "1" || kde6 === "1") {
+    await tryExecAsync("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
+  }
+  await tryExecAsync("systemctl", ["--user", "unset-environment", "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"]);
+  proxyArmed = true;
+  pushLog("proxy", "TUN modu icin mevcut Linux proxy gecici olarak kapatildi");
+}
+
+async function clearSystemProxyAsync() {
+  const prev = readPrevProxy();
+  proxyNote = "";
+  if (!prev && !proxyArmed) return;
+  if (process.platform === "win32") {
+    const p = prev || {};
+    const wasEnabled = String(p.ProxyEnable || "0") === "1";
+    const wasAutoDetect = p.AutoDetect !== null && p.AutoDetect !== undefined ? String(p.AutoDetect) === "1" : true;
+    await Promise.all([
+      winRegSetAsync("ProxyEnable", "REG_DWORD", wasEnabled ? 1 : 0),
+      winRegSetAsync("AutoDetect", "REG_DWORD", wasAutoDetect ? 1 : 0),
+      winRegSetAsync("ProxyServer", "REG_SZ", p.ProxyServer || null),
+      winRegSetAsync("ProxyOverride", "REG_SZ", p.ProxyOverride || null),
+      winRegSetAsync("AutoConfigURL", "REG_SZ", p.AutoConfigURL || null),
+    ]);
+    await applyWinInetOptionsAsync({
+      enable: wasEnabled,
+      server: p.ProxyServer || "",
+      bypass: p.ProxyOverride || "",
+      autoDetect: wasAutoDetect,
+      pacUrl: p.AutoConfigURL || "",
+    });
+  } else if (process.platform === "linux") {
+    const p = prev || {};
+    const tasks = [];
+    if (p.gnome) {
+      const unq = (v) => String(v || "").replace(/^'|'$/g, "");
+      if (p.gnome.same) tasks.push(tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "use-same-proxy", p.gnome.same]));
+      for (const k of ["http", "https", "ftp", "socks"]) {
+        const o = p.gnome[k] || {};
+        if (o.host !== null && o.host !== undefined) tasks.push(tryExecAsync("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", unq(o.host)]));
+        if (o.port) tasks.push(tryExecAsync("gsettings", ["set", `org.gnome.system.proxy.${k}`, "port", o.port]));
+      }
+      if (p.gnome.ignore) tasks.push(tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", p.gnome.ignore]));
+      await Promise.all(tasks);
+      await tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "mode", unq(p.gnome.mode) || "none"]);
+    } else {
+      await tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]);
+    }
+    let kdeRestored = false;
+    for (const v of kdeWriteOrder()) {
+      const o = p[`kde${v}`];
+      const kw = (key, value) => tryExecAsync(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
+      if (o) {
+        const kt = [kw("httpProxy", o.httpProxy || ""), kw("httpsProxy", o.httpsProxy || "")];
+        if (o.ftpProxy !== null && o.ftpProxy !== undefined) kt.push(kw("ftpProxy", o.ftpProxy));
+        if (o.socksProxy !== null && o.socksProxy !== undefined) kt.push(kw("socksProxy", o.socksProxy));
+        if (o.NoProxyFor !== null && o.NoProxyFor !== undefined) kt.push(kw("NoProxyFor", o.NoProxyFor));
+        if (o.ReversedException !== null && o.ReversedException !== undefined) kt.push(kw("ReversedException", o.ReversedException));
+        await Promise.all(kt);
+        await kw("ProxyType", o.ProxyType || "0");
+        kdeRestored = true;
+        break;
+      } else if ((await kw("ProxyType", "0")) !== null) {
+        kdeRestored = true;
+        break;
+      }
+    }
+    if (kdeRestored) {
+      await tryExecAsync("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
+    }
+    if (p.systemdEnv) {
+      const toSet = [];
+      const toUnset = [];
+      for (const [k, val] of Object.entries(p.systemdEnv)) {
+        if (val === null || val === undefined) toUnset.push(k);
+        else toSet.push(`${k}=${val}`);
+      }
+      if (toUnset.length) await tryExecAsync("systemctl", ["--user", "unset-environment", ...toUnset]);
+      if (toSet.length) await tryExecAsync("systemctl", ["--user", "set-environment", ...toSet]);
+    } else {
+      await tryExecAsync("systemctl", ["--user", "unset-environment", "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"]);
+    }
     delete process.env.http_proxy;
     delete process.env.https_proxy;
     delete process.env.all_proxy;
@@ -1296,6 +1581,9 @@ function addFromText(raw) {
 
 const LINUX_SYSTEM_CORE = "/usr/local/lib/aether/aether-core";
 let bundledCoreHashCache = { path: "", hash: "" };
+let passwordlessCache = { key: "", value: null };
+let winElevatedCache = null;
+let pkexecCache = null;
 
 function fileSha256(file) {
   try {
@@ -1334,29 +1622,50 @@ function isLinuxRpFilterStrict() {
 function findPasswordlessTunCore() {
   if (process.platform !== "linux") return null;
   // Siki rp_filter=1 aktifken setcap'li cekirdek sysctl degistiremez; pkexec veya 1 kez kurulum gerekir.
-  if (isLinuxRpFilterStrict()) return null;
+  const strictRp = isLinuxRpFilterStrict();
+  if (strictRp) return null;
   const localBin = corePath();
-  if (hasCapNetAdmin(localBin)) return localBin;
+  let cacheKey = `rp0|${localBin}`;
   try {
-    const st = fs.statSync(LINUX_SYSTEM_CORE);
-    if (st.isFile() && st.uid === 0 && (st.mode & 0o022) === 0 && hasCapNetAdmin(LINUX_SYSTEM_CORE)) {
-      const wantHash = bundledCoreHash();
-      if (wantHash && fileSha256(LINUX_SYSTEM_CORE) === wantHash) return LINUX_SYSTEM_CORE;
-    }
-  } catch { /* kurulu degil */ }
-  return null;
+    const ls = fs.statSync(localBin);
+    cacheKey += `:${ls.mtimeMs}:${ls.size}`;
+  } catch { cacheKey += ":0"; }
+  try {
+    const ss = fs.statSync(LINUX_SYSTEM_CORE);
+    cacheKey += `|sys:${ss.mtimeMs}:${ss.size}:${ss.mode}:${ss.uid}`;
+  } catch { cacheKey += "|sys:0"; }
+  if (passwordlessCache.key === cacheKey) return passwordlessCache.value;
+
+  let found = null;
+  if (hasCapNetAdmin(localBin)) {
+    found = localBin;
+  } else {
+    try {
+      const st = fs.statSync(LINUX_SYSTEM_CORE);
+      if (st.isFile() && st.uid === 0 && (st.mode & 0o022) === 0 && hasCapNetAdmin(LINUX_SYSTEM_CORE)) {
+        const wantHash = bundledCoreHash();
+        if (wantHash && fileSha256(LINUX_SYSTEM_CORE) === wantHash) found = LINUX_SYSTEM_CORE;
+      }
+    } catch { /* kurulu degil */ }
+  }
+  passwordlessCache = { key: cacheKey, value: found };
+  return found;
 }
 
 function isElevated() {
   if (process.platform === "win32") {
+    if (winElevatedCache !== null) return winElevatedCache;
     try {
       execFileSync("fltmc", [], { windowsHide: true, stdio: "ignore", timeout: 4000 });
+      winElevatedCache = true;
       return true;
     } catch {
       try {
         execFileSync("net", ["session"], { windowsHide: true, stdio: "ignore", timeout: 4000 });
+        winElevatedCache = true;
         return true;
       } catch {
+        winElevatedCache = false;
         return false;
       }
     }
@@ -1401,6 +1710,7 @@ function installLinuxPasswordlessTun() {
     proc.on("close", (code) => {
       if (code === 0) {
         bundledCoreHashCache = { path: "", hash: "" };
+        passwordlessCache = { key: "", value: null };
         pushLog("tun", `sifresiz TUN yetkisi kuruldu (${LINUX_SYSTEM_CORE})`);
         send("status", statusPayload());
         finish(null, { ok: true, tunPasswordless: isElevated() });
@@ -1417,7 +1727,10 @@ function installLinuxPasswordlessTun() {
 }
 
 function hasPkexec() {
-  return process.platform === "linux" && Boolean(tryExec("which", ["pkexec"]));
+  if (process.platform !== "linux") return false;
+  if (pkexecCache !== null) return pkexecCache;
+  pkexecCache = Boolean(tryExec("which", ["pkexec"]));
+  return pkexecCache;
 }
 
 function isHostIpv6Enabled() {
@@ -1700,32 +2013,28 @@ async function waitForTunnel(proc, seq, isTun = false) {
 async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, uplink }) {
   const reality = isReality(profile.outbound);
   const sni = (profile.outbound.tls && profile.outbound.tls.server_name) || profile.outbound.server;
-  const network = reality
-    ? null
-    : await probeNetwork(profile.outbound.server, sni, profile.outbound.server_port || 443, seq);
+  const viaXray = needsXray(profile.outbound);
+  const bypassTarget = isTun
+    ? ((uplink && uplink.server) || (profile.outbound && profile.outbound.server) || "")
+    : "";
+  const [network, resolvedBypass] = await Promise.all([
+    reality ? Promise.resolve(null) : probeNetwork(profile.outbound.server, sni, profile.outbound.server_port || 443, seq),
+    bypassTarget ? resolveHostIPv4(bypassTarget) : Promise.resolve([]),
+  ]);
   if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
 
   const insecure = Boolean(!reality && network && network.mitm);
   const explain = (msg) => (reality || network ? msg : `${msg} (Ağ yoklanamadı; güvenlik için sertifika doğrulaması açık tutuldu.)`);
 
-  const viaXray = needsXray(profile.outbound);
   pushLog("core", `baslatiliyor: ${profile.name} (${profile.meta.proto}/${profile.meta.net}, tun=${isTun}, viaXray=${viaXray})`);
 
   // TUN modunda sunucu (veya kurum proxy) IP'sini TUN acilmadan once coz:
-  // 1) tun.route_exclude_address ile OS kernel yonlendirmesi Xray paketlerini hic TUN'a sokmadan fiziksel NIC'ten cikarir.
-  // 2) Xray dogrudan cozulen IP'ye baglanir (SNI/Host alan adi kalir), TUN acikken DNS dongusu olusmaz.
-  let bypassIps = [];
+  let bypassIps = resolvedBypass;
   let dialAddress = "";
   if (isTun) {
-    if (uplink && uplink.server) {
-      bypassIps = await resolveHostIPv4(uplink.server);
-    } else if (profile.outbound && profile.outbound.server) {
-      bypassIps = await resolveHostIPv4(profile.outbound.server);
-      if (viaXray && bypassIps.length && !net.isIP(profile.outbound.server)) {
-        dialAddress = bypassIps[0];
-      }
+    if (!(uplink && uplink.server) && viaXray && bypassIps.length && profile.outbound && !net.isIP(profile.outbound.server)) {
+      dialAddress = bypassIps[0];
     }
-    if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     pushLog("tun", `bypass IP: ${bypassIps.join(", ") || "yok"}${dialAddress ? ` (xray dial=${dialAddress})` : ""}`);
   }
 
@@ -1973,9 +2282,9 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     lastLatencyMs = r.ms;
     startTrafficMonitor(apiPort, apiSecret, proc);
     if (isTun) {
-      disableSystemProxyForTun();
+      await disableSystemProxyForTunAsync();
     } else {
-      applySystemProxy();
+      await applySystemProxyAsync();
     }
     const payload = statusPayload({ activeId: profile.id, connectingNote: "" });
     activeId = profile.id;

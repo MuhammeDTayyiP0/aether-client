@@ -6,7 +6,7 @@ use rustls::{ClientConfig, DigitallySignedStruct, RootCertStore, SignatureScheme
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::net::IpAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
@@ -133,14 +133,44 @@ impl ServerCertVerifier for ProbingCertVerifier {
     }
 }
 
-fn build_root_store() -> RootCertStore {
-    let mut store = RootCertStore::empty();
-    store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-    let native = rustls_native_certs::load_native_certs();
-    for cert in native.certs {
-        let _ = store.add(cert);
+static CRYPTO_PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
+static ROOT_STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
+static WEBPKI_VERIFIER: OnceLock<Arc<WebPkiServerVerifier>> = OnceLock::new();
+
+#[allow(deprecated)]
+fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    CRYPTO_PROVIDER
+        .get_or_init(|| Arc::new(rustls::crypto::ring::default_provider()))
+        .clone()
+}
+
+fn cached_root_store() -> Arc<RootCertStore> {
+    ROOT_STORE
+        .get_or_init(|| {
+            let mut store = RootCertStore::empty();
+            store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            let native = rustls_native_certs::load_native_certs();
+            for cert in native.certs {
+                let _ = store.add(cert);
+            }
+            Arc::new(store)
+        })
+        .clone()
+}
+
+fn cached_webpki_verifier() -> Result<Arc<WebPkiServerVerifier>, String> {
+    if let Some(v) = WEBPKI_VERIFIER.get() {
+        return Ok(v.clone());
     }
-    store
+    let v = WebPkiServerVerifier::builder_with_provider(cached_root_store(), crypto_provider())
+        .build()
+        .map_err(|e| format!("tls verifier: {e}"))?;
+    let _ = WEBPKI_VERIFIER.set(v.clone());
+    Ok(v)
+}
+
+pub fn warm_tls_cache() {
+    let _ = cached_webpki_verifier();
 }
 
 async fn connect_raw_or_proxy(
@@ -192,11 +222,6 @@ async fn connect_raw_or_proxy(
     }
 }
 
-#[allow(deprecated)]
-fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
-    Arc::new(rustls::crypto::ring::default_provider())
-}
-
 async fn open_probing_tls(
     host: &str,
     servername: &str,
@@ -205,10 +230,7 @@ async fn open_probing_tls(
 ) -> Result<(tokio_rustls::client::TlsStream<TcpStream>, Option<CapturedChain>), String> {
     let tcp = connect_raw_or_proxy(host, port, uplink).await?;
     let provider = crypto_provider();
-    let roots = Arc::new(build_root_store());
-    let inner = WebPkiServerVerifier::builder_with_provider(roots, provider.clone())
-        .build()
-        .map_err(|e| format!("tls verifier: {e}"))?;
+    let inner = cached_webpki_verifier()?;
     let captured = Arc::new(Mutex::new(None));
     let verifier = Arc::new(ProbingCertVerifier {
         inner,

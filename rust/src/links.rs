@@ -1205,6 +1205,7 @@ exit "$RC""#
     )
 }
 
+#[allow(dead_code)]
 pub fn build_tun_install_script(target_path: &str) -> String {
     let dir = target_path
         .rsplit_once('/')

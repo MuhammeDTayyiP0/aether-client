@@ -13,10 +13,11 @@ use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
+#[cfg(target_os = "linux")]
+use crate::links::build_tun_install_script;
 use crate::links::{
-    build_core_config, build_pkexec_wrapper, build_tun_install_script, build_xray_config,
-    fallback_candidates, is_reality, needs_xray, pick_profile, xray_pins, CoreConfigOpts,
-    PKEXEC_AUTH_MARKER,
+    build_core_config, build_pkexec_wrapper, build_xray_config, fallback_candidates, is_reality,
+    needs_xray, pick_profile, xray_pins, CoreConfigOpts, PKEXEC_AUTH_MARKER,
 };
 use crate::models::{
     Profile, StatusPayload, TrafficPayload, UplinkProxy, VlistPayload, LOCAL_PORT,
@@ -30,6 +31,7 @@ use crate::sysproxy::{
     detect_uplink, system_proxy_support_info,
 };
 
+#[cfg(target_os = "linux")]
 const LINUX_SYSTEM_CORE: &str = "/usr/local/lib/aether/aether-core";
 const MAX_LOGS: usize = 200;
 
@@ -224,6 +226,7 @@ impl CoreManager {
         cfg!(target_os = "linux") && which::which("pkexec").is_ok()
     }
 
+    #[cfg(target_os = "linux")]
     fn sha256_file(path: &Path) -> Option<String> {
         let bytes = fs::read(path).ok()?;
         Some(hex::encode(Sha256::digest(&bytes)))
@@ -971,7 +974,9 @@ impl CoreManager {
         }
 
         let is_tun = store.tun_mode;
+        #[allow(unused_mut)]
         let mut use_pkexec = false;
+        #[allow(unused_mut)]
         let mut core_bin = bundled_core.clone();
 
         if is_tun {

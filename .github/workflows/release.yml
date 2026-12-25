@@ -322,6 +322,7 @@ jobs:
           InstallDir "\$LOCALAPPDATA\\Aether"
           RequestExecutionLevel user
           !define MUI_ICON "..\\icons\\icon.ico"
+          !define MUI_UNICON "..\\icons\\icon.ico"
           !insertmacro MUI_PAGE_DIRECTORY
           !insertmacro MUI_PAGE_INSTFILES
           !insertmacro MUI_UNPAGE_CONFIRM
@@ -345,7 +346,18 @@ jobs:
             RMDir /r "\$INSTDIR"
           SectionEnd
           EOF
-          makensis dist/installer.nsi
+          MAKENSIS="$(command -v makensis || true)"
+          if [ -z "$MAKENSIS" ] && [ -x "/c/Program Files (x86)/NSIS/makensis.exe" ]; then
+            MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe"
+          fi
+          if [ -z "$MAKENSIS" ] && [ -x "/c/Program Files/NSIS/makensis.exe" ]; then
+            MAKENSIS="/c/Program Files/NSIS/makensis.exe"
+          fi
+          if [ -z "$MAKENSIS" ]; then
+            choco install nsis -y --no-progress
+            MAKENSIS="/c/Program Files (x86)/NSIS/makensis.exe"
+          fi
+          "$MAKENSIS" dist/installer.nsi
           ls -lh dist/aether-rs-*
       - uses: actions/upload-artifact@v4
         with:

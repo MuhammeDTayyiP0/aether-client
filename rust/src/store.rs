@@ -1,5 +1,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock, RwLock};
 use url::Url;
 
@@ -9,6 +10,7 @@ use crate::models::{Store, DEFAULT_SERVER, LEGACY_SERVERS};
 static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
 static STORE_CACHE: OnceLock<RwLock<Store>> = OnceLock::new();
 static DISK_WRITE_LOCK: Mutex<()> = Mutex::new(());
+static BG_WRITER_TX: OnceLock<Sender<()>> = OnceLock::new();
 
 pub fn data_dir() -> PathBuf {
     DATA_DIR_CACHE
@@ -113,10 +115,21 @@ pub fn save_store_bg(store: Store) {
     if let Ok(mut w) = store_lock().write() {
         *w = store;
     }
-    tokio::task::spawn_blocking(|| {
-        let latest = load_store();
-        let _ = flush_store_to_disk(&latest);
+    let tx = BG_WRITER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<()>();
+        let _ = std::thread::Builder::new()
+            .name("aether-store".into())
+            .spawn(move || {
+                while rx.recv().is_ok() {
+                    // Coalesce burst clicks into one atomic flush of the latest snapshot
+                    while rx.try_recv().is_ok() {}
+                    let latest = load_store();
+                    let _ = flush_store_to_disk(&latest);
+                }
+            });
+        tx
     });
+    let _ = tx.send(());
 }
 
 pub fn mask_subscription(raw_url: &str) -> String {

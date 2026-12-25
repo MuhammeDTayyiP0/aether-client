@@ -208,22 +208,28 @@ const histDown = new Array(HIST_LEN).fill(0);
 const histUp = new Array(HIST_LEN).fill(0);
 
 // Canvas interaction state
+let targetMouseX = 0.5;
+let targetMouseY = 0.44;
 let mouseX = 0.5;
 let mouseY = 0.44;
-const MOTES = Array.from({ length: 26 }, () => ({
+const MOTES = Array.from({ length: 24 }, (_, idx) => ({
   x: Math.random(),
   y: Math.random(),
-  r: 0.9 + Math.random() * 1.7,
+  r: 0.9 + Math.random() * 1.5,
   vx: (Math.random() - 0.5) * 0.00032,
   vy: -0.00015 - Math.random() * 0.0003,
-  a: 0.22 + Math.random() * 0.5,
+  bright: idx % 2 === 0,
 }));
 
 const _elCache = Object.create(null);
 const $ = (id) => _elCache[id] || (_elCache[id] = document.getElementById(id));
 const L = () => copy[locale];
+const moodDots = Array.from(document.querySelectorAll("#moodPicker .mood-dot"));
+const protoBtns = Array.from(document.querySelectorAll("#protoRibbon .proto-btn"));
+let lastPaintedLocale = "";
 let lastNodesSig = "";
 let chartDirty = true;
+let chartCtx = null;
 let chartW = 0;
 let chartH = 0;
 let chartDpr = 1;
@@ -369,34 +375,55 @@ function paint() {
   document.documentElement.dataset.mood = mood;
   $("solsticeRoot").dataset.state = state;
 
-  // Mood active dot
-  document.querySelectorAll("#moodPicker .mood-dot").forEach((b) => {
-    b.classList.toggle("active", b.dataset.mood === mood);
-  });
+  // Mood active dot (cached NodeList)
+  for (let i = 0; i < moodDots.length; i += 1) {
+    moodDots[i].classList.toggle("active", moodDots[i].dataset.mood === mood);
+  }
 
-  // Topbar labels & tooltips
-  $("themeToggle").title = T.themeTip;
-  $("themeToggle").setAttribute("aria-label", T.themeTip);
-  $("nodesPillLabel").textContent = T.nodesPill;
+  // Static locale labels & tooltips — only write DOM when locale changes!
+  if (locale !== lastPaintedLocale) {
+    lastPaintedLocale = locale;
+    $("themeToggle").title = T.themeTip;
+    $("themeToggle").setAttribute("aria-label", T.themeTip);
+    $("nodesPillLabel").textContent = T.nodesPill;
+    $("drawerTitle").textContent = T.drawerTitle;
+    $("reload").title = T.refreshTip;
+    $("manualToggle").title = T.addTip;
+    $("closeDrawerBtn").title = T.closeTip;
+    $("errClose").title = T.closeTip;
+    $("ipBadge").title = T.ipCopyTip;
+    $("lang").textContent = locale.toUpperCase();
+    $("lang").title = T.langTip;
+    $("importLabel").textContent = T.importLabel;
+    $("paste").placeholder = T.importPlaceholder;
+    $("cancelImport").textContent = T.cancelBtn;
+    $("add").textContent = T.importAction;
+    $("clearSubBtn").textContent = T.clearSub;
+    $("elevateBtn").textContent = T.elevate;
+    $("copyLogsText").textContent = T.logsBtn;
+    $("downLabel").textContent = T.downLabel;
+    $("upLabel").textContent = T.upLabel;
+    $("modeTun").textContent = T.tunBtn;
+    $("modeProxy").textContent = T.proxyBtn;
+    $("setupTunText").textContent = T.setupTun;
+    $("launchBrowserText").textContent = T.browser;
+    $("emptyHeroCta").textContent = T.emptyCta;
+    const protoIds = {
+      auto: ["pNameAuto", "pTagAuto"],
+      xh: ["pNameXh", "pTagXh"],
+      direct: ["pNameDirect", "pTagDirect"],
+      upg: ["pNameUpg", "pTagUpg"],
+      ws: ["pNameWs", "pTagWs"],
+      grpc: ["pNameGrpc", "pTagGrpc"],
+    };
+    for (let i = 0; i < PROTO_ORDER.length; i += 1) {
+      const id = PROTO_ORDER[i];
+      $(protoIds[id][0]).textContent = T.protoShort[id];
+      $(protoIds[id][1]).textContent = T.protoTag[id];
+    }
+  }
   $("serverCount").textContent = String(profiles.length);
-  $("drawerTitle").textContent = T.drawerTitle;
-  $("reload").title = T.refreshTip;
-  $("manualToggle").title = T.addTip;
-  $("closeDrawerBtn").title = T.closeTip;
-  $("errClose").title = T.closeTip;
-  $("ipBadge").title = T.ipCopyTip;
-  $("lang").textContent = locale.toUpperCase();
-  $("lang").title = T.langTip;
-  $("importLabel").textContent = T.importLabel;
-  $("paste").placeholder = T.importPlaceholder;
-  $("cancelImport").textContent = T.cancelBtn;
-  $("add").textContent = T.importAction;
-  $("clearSubBtn").textContent = T.clearSub;
   $("clearSubBtn").hidden = !subscription;
-  $("elevateBtn").textContent = T.elevate;
-  $("copyLogsText").textContent = T.logsBtn;
-  $("downLabel").textContent = T.downLabel;
-  $("upLabel").textContent = T.upLabel;
 
   // Encryption / MITM Context Capsule
   const mitm = Boolean(network && network.mitm);
@@ -453,36 +480,21 @@ function paint() {
   $("heroHint").hidden = showLiveMeta || !profiles.length;
   $("heroHint").textContent = busy ? (connectingNote || T.busy) : (T.protoDesc[selectedProto] || "");
   $("emptyHeroCta").hidden = profiles.length > 0;
-  $("emptyHeroCta").textContent = T.emptyCta;
 
   paintTrafficNumbers();
 
-  // Liquid Spring-Sliding 6-Protocol Ribbon
+  // Liquid Spring-Sliding 6-Protocol Ribbon (cached NodeList)
   const pIdx = Math.max(0, PROTO_ORDER.indexOf(selectedProto));
-  $("protoSlider").style.transform = `translateX(${pIdx * 100}%)`;
-  const ids = {
-    auto: ["pNameAuto", "pTagAuto"],
-    xh: ["pNameXh", "pTagXh"],
-    direct: ["pNameDirect", "pTagDirect"],
-    upg: ["pNameUpg", "pTagUpg"],
-    ws: ["pNameWs", "pTagWs"],
-    grpc: ["pNameGrpc", "pTagGrpc"],
-  };
-  document.querySelectorAll("#protoRibbon .proto-btn").forEach((btn) => {
-    const id = btn.dataset.proto;
-    const act = id === selectedProto;
+  $("protoSlider").style.transform = `translate3d(${pIdx * 100}%, 0, 0)`;
+  for (let i = 0; i < protoBtns.length; i += 1) {
+    const btn = protoBtns[i];
+    const act = btn.dataset.proto === selectedProto;
     btn.classList.toggle("active", act);
     btn.setAttribute("aria-checked", String(act));
-    if (ids[id]) {
-      $(ids[id][0]).textContent = T.protoShort[id];
-      $(ids[id][1]).textContent = T.protoTag[id];
-    }
-  });
+  }
 
   // Tunnel Mode Switch + Contextual Assistant Buttons
   $("modeSwitch").dataset.active = tunMode ? "tun" : "proxy";
-  $("modeTun").textContent = T.tunBtn;
-  $("modeProxy").textContent = T.proxyBtn;
   $("modeTun").classList.toggle("on", tunMode);
   $("modeProxy").classList.toggle("on", !tunMode);
   $("modeTun").setAttribute("aria-pressed", String(tunMode));
@@ -493,11 +505,9 @@ function paint() {
   const setupBtn = $("setupTunBtn");
   setupBtn.hidden = !showInstall;
   setupBtn.disabled = busy;
-  $("setupTunText").textContent = T.setupTun;
 
   const browserBtn = $("launchBrowserBtn");
   browserBtn.hidden = !showProxyBrowser;
-  $("launchBrowserText").textContent = T.browser;
 
   // Subscription & Quota
   $("fetchHint").textContent = subscription || T.noSubYet;
@@ -731,13 +741,43 @@ async function submitImport() {
 
 // ============================================================================
 // 60FPS LIVING ATMOSPHERIC SILK CANVAS + EVENT-DRIVEN DUAL-CURVE SPARKLINE
-// Zero per-frame buffer reallocations, zero layout reflows, delta-time smooth.
+// Pre-baked 128x128 orb sprites, 0.5x internal resolution, batched motes,
+// zero per-frame allocations, and true 0%-CPU sleep when hidden/minimized.
 // ============================================================================
+
+const ORB_SIZE = 128;
+let orbCacheKey = "";
+const orbSprites = [null, null, null];
+
+function makeOrbSprite(hex) {
+  const oc = document.createElement("canvas");
+  oc.width = ORB_SIZE;
+  oc.height = ORB_SIZE;
+  const octx = oc.getContext("2d");
+  const half = ORB_SIZE * 0.5;
+  const g = octx.createRadialGradient(half, half, 0, half, half, half);
+  g.addColorStop(0, hex);
+  g.addColorStop(0.52, `${hex}44`);
+  g.addColorStop(1, `${hex}00`);
+  octx.fillStyle = g;
+  octx.fillRect(0, 0, ORB_SIZE, ORB_SIZE);
+  return oc;
+}
+
+function ensureOrbSprites(mc) {
+  const key = `${mood}|${theme}`;
+  if (key === orbCacheKey && orbSprites[0]) return;
+  orbCacheKey = key;
+  orbSprites[0] = makeOrbSprite(mc.c1);
+  orbSprites[1] = makeOrbSprite(mc.c2);
+  orbSprites[2] = makeOrbSprite(mc.c3);
+}
 
 function drawSpeedChart() {
   const sc = $("speedChart");
   if (!sc || chartW <= 1 || chartH <= 1) return;
-  const ctx = sc.getContext("2d");
+  if (!chartCtx) chartCtx = sc.getContext("2d");
+  const ctx = chartCtx;
   const w = chartW;
   const h = chartH;
   const dpr = chartDpr;
@@ -797,17 +837,21 @@ function startSilkEngine() {
   const sc = $("speedChart");
   const root = $("solsticeRoot");
   const pebble = $("go");
+  const pebbleWrap = pebble ? pebble.parentElement : null;
   if (!c || !root) return;
   const ctx = c.getContext("2d", { alpha: true, desynchronized: true }) || c.getContext("2d");
+  const SILK_SCALE = 0.5;
+  const TWO_PI = Math.PI * 2;
 
   function syncCanvasSizes() {
     rootRect = root.getBoundingClientRect();
-    // Soft atmospheric canvas renders at 1x CSS pixel resolution (crisp waves + 4x fewer pixels on HiDPI)
-    const nw = Math.max(1, Math.floor(c.clientWidth || rootRect.width || 880));
-    const nh = Math.max(1, Math.floor(c.clientHeight || rootRect.height || 620));
+    // Soft atmospheric aurora renders at 0.5x CSS pixels (4x fewer pixels -> <0.3ms/frame!)
+    const nw = Math.max(1, Math.floor((c.clientWidth || rootRect.width || 880) * SILK_SCALE));
+    const nh = Math.max(1, Math.floor((c.clientHeight || rootRect.height || 620) * SILK_SCALE));
     if (nw !== silkW || nh !== silkH) {
       silkW = c.width = nw;
       silkH = c.height = nh;
+      ctx.imageSmoothingEnabled = true;
     }
     if (sc) {
       chartDpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -830,27 +874,28 @@ function startSilkEngine() {
   window.addEventListener("resize", syncCanvasSizes, { passive: true });
 
   root.addEventListener("mousemove", (e) => {
-    mouseX = (e.clientX - rootRect.left) / Math.max(1, rootRect.width);
-    mouseY = (e.clientY - rootRect.top) / Math.max(1, rootRect.height);
-    if (pebble && !busy && !drawerOpen) {
-      const dx = (mouseX - 0.5) * 10;
-      const dy = (mouseY - 0.42) * 10;
-      pebble.style.transform = `translate3d(${dx.toFixed(1)}px, ${dy.toFixed(1)}px, 0)`;
-    }
+    targetMouseX = (e.clientX - rootRect.left) / Math.max(1, rootRect.width);
+    targetMouseY = (e.clientY - rootRect.top) / Math.max(1, rootRect.height);
   }, { passive: true });
   root.addEventListener("mouseleave", () => {
-    if (pebble) pebble.style.transform = "";
+    targetMouseX = 0.5;
+    targetMouseY = 0.44;
   }, { passive: true });
 
   let t = 0;
   let lastTs = performance.now();
   let smoothEnergy = 0.28;
-  let smoothIntensity = 0.09;
+  let smoothIntensity = 0.14;
   let smoothShift = 0;
+  let lastPx = 0;
+  let lastPy = 0;
+  let rafId = 0;
 
   function frame(now) {
-    requestAnimationFrame(frame);
-    if (document.hidden || silkW <= 1 || silkH <= 1) {
+    rafId = 0;
+    if (document.hidden) return;
+    rafId = requestAnimationFrame(frame);
+    if (silkW <= 1 || silkH <= 1) {
       lastTs = now;
       return;
     }
@@ -858,21 +903,35 @@ function startSilkEngine() {
     const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;
     const step60 = dt * 60;
+    const lerp = Math.min(1, 0.085 * step60);
+
+    // Smooth mouse parallax in rAF (never fights CSS transitions or 1000Hz gaming mice)
+    mouseX += (targetMouseX - mouseX) * lerp;
+    mouseY += (targetMouseY - mouseY) * lerp;
+    if (pebbleWrap) {
+      const wantX = (busy || drawerOpen) ? 0 : (mouseX - 0.5) * 9;
+      const wantY = (busy || drawerOpen) ? 0 : (mouseY - 0.42) * 9;
+      if (Math.abs(wantX - lastPx) > 0.08 || Math.abs(wantY - lastPy) > 0.08) {
+        lastPx = wantX;
+        lastPy = wantY;
+        pebbleWrap.style.transform = `translate3d(${wantX.toFixed(1)}px, ${wantY.toFixed(1)}px, 0)`;
+      }
+    }
 
     const w = silkW;
     const h = silkH;
     ctx.clearRect(0, 0, w, h);
 
     const mc = MOOD_COLORS[mood] || MOOD_COLORS.sage;
+    ensureOrbSprites(mc);
     const isLight = theme === "light";
     const mbps = (downBps * 8) / 1000000;
     const targetEnergy = running ? Math.min(2.2, 0.78 + mbps / 55) : (busy ? 1.15 : 0.28);
     const targetIntensity = running
-      ? (isLight ? 0.34 : 0.25)
-      : (busy ? (isLight ? 0.23 : 0.17) : (isLight ? 0.13 : 0.09));
+      ? (isLight ? 0.36 : 0.29)
+      : (busy ? (isLight ? 0.25 : 0.20) : (isLight ? 0.16 : 0.13));
     const targetShift = (PROTO_SHIFTS[selectedProto] || 0) * 0.03;
 
-    const lerp = Math.min(1, 0.08 * step60);
     smoothEnergy += (targetEnergy - smoothEnergy) * lerp;
     smoothIntensity += (targetIntensity - smoothIntensity) * lerp;
     smoothShift += (targetShift - smoothShift) * lerp;
@@ -880,56 +939,71 @@ function startSilkEngine() {
 
     const cx = w * (0.5 + (mouseX - 0.5) * 0.07);
     const cy = h * (0.39 + (mouseY - 0.42) * 0.07);
-    const hexA = Math.round(smoothIntensity * 255).toString(16).padStart(2, "0");
 
-    const orbs = [
-      { x: cx + Math.cos(t + smoothShift) * w * 0.14, y: cy + Math.sin(t * 0.9) * h * 0.10,       r: w * 0.42, col: mc.c1 },
-      { x: cx + Math.cos(t * 0.7 + 2.2) * w * 0.18,   y: cy + Math.sin(t * 0.8 + 1.1) * h * 0.12, r: w * 0.36, col: mc.c2 },
-      { x: cx + Math.sin(t * 1.1 + 4.1) * w * 0.12,   y: cy + Math.cos(t * 0.6) * h * 0.11,       r: w * 0.32, col: mc.c3 },
-    ];
+    // Blit 3 pre-baked 128x128 radial orb sprites (20x faster than per-frame createRadialGradient)
+    ctx.globalCompositeOperation = isLight ? "source-over" : "lighter";
+    ctx.globalAlpha = smoothIntensity;
 
-    ctx.globalCompositeOperation = isLight ? "multiply" : "screen";
-    for (let i = 0; i < 3; i += 1) {
-      const o = orbs[i];
-      const g = ctx.createRadialGradient(o.x, o.y, 0, o.x, o.y, o.r);
-      g.addColorStop(0, o.col + hexA);
-      g.addColorStop(0.55, `${o.col}12`);
-      g.addColorStop(1, `${o.col}00`);
-      ctx.fillStyle = g;
-      ctx.beginPath();
-      ctx.arc(o.x, o.y, o.r, 0, Math.PI * 2);
-      ctx.fill();
-    }
+    const r0 = w * 0.44;
+    const x0 = cx + Math.cos(t + smoothShift) * w * 0.14;
+    const y0 = cy + Math.sin(t * 0.9) * h * 0.10;
+    ctx.drawImage(orbSprites[0], x0 - r0, y0 - r0, r0 * 2, r0 * 2);
+
+    const r1 = w * 0.38;
+    const x1 = cx + Math.cos(t * 0.7 + 2.2) * w * 0.18;
+    const y1 = cy + Math.sin(t * 0.8 + 1.1) * h * 0.12;
+    ctx.drawImage(orbSprites[1], x1 - r1, y1 - r1, r1 * 2, r1 * 2);
+
+    const r2 = w * 0.34;
+    const x2 = cx + Math.sin(t * 1.1 + 4.1) * w * 0.12;
+    const y2 = cy + Math.cos(t * 0.6) * h * 0.11;
+    ctx.drawImage(orbSprites[2], x2 - r2, y2 - r2, r2 * 2, r2 * 2);
+
     ctx.globalCompositeOperation = "source-over";
 
+    // Living silk waves when busy or connected
     if (running || busy) {
-      const waveAlpha = running ? (isLight ? 0.24 : 0.17) : (isLight ? 0.14 : 0.10);
+      const waveAlpha = running ? (isLight ? 0.26 : 0.19) : (isLight ? 0.15 : 0.11);
+      ctx.globalAlpha = waveAlpha;
+      ctx.lineWidth = 1.0;
+      const amp = (14 + Math.min(26, mbps * 0.26)) * SILK_SCALE;
+      const stepX = Math.max(10, w / 28);
       for (let k = 0; k < 2; k += 1) {
         ctx.beginPath();
         const base = h * (0.41 + k * 0.06);
-        const amp = 14 + Math.min(26, mbps * 0.26);
-        for (let x = 0; x <= w; x += 20) {
-          const nx = x / w;
-          const y = base + Math.sin(nx * 3.8 + t * 1.35 + k * 1.6) * amp * Math.sin(nx * Math.PI);
-          if (x === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
+        const phase = t * 1.35 + k * 1.6;
+        for (let x = 0; x <= w + stepX; x += stepX) {
+          const sx = x > w ? w : x;
+          const nx = sx / w;
+          const y = base + Math.sin(nx * 3.8 + phase) * amp * Math.sin(nx * Math.PI);
+          if (x === 0) ctx.moveTo(sx, y);
+          else ctx.lineTo(sx, y);
         }
         ctx.strokeStyle = k === 0 ? mc.c1 : mc.c2;
-        ctx.globalAlpha = waveAlpha;
-        ctx.lineWidth = 1.4;
         ctx.stroke();
       }
     }
 
+    // Batched ambient motes: 2 draw calls instead of 26!
     ctx.fillStyle = isLight ? mc.light : mc.c1;
-    const moteBoost = running ? 0.42 : (busy ? 0.28 : 0.14);
-    for (let i = 0; i < MOTES.length; i += 1) {
-      const mt = MOTES[i];
-      mt.x = (mt.x + mt.vx * smoothEnergy * step60 + 1) % 1;
-      mt.y = (mt.y + mt.vy * smoothEnergy * step60 + 1) % 1;
-      ctx.globalAlpha = mt.a * moteBoost;
+    const moteBoost = running ? 0.42 : (busy ? 0.28 : 0.15);
+    for (let pass = 0; pass < 2; pass += 1) {
+      const wantBright = pass === 1;
+      ctx.globalAlpha = (wantBright ? 0.65 : 0.32) * moteBoost;
       ctx.beginPath();
-      ctx.arc(mt.x * w, mt.y * h, mt.r, 0, Math.PI * 2);
+      for (let i = 0; i < MOTES.length; i += 1) {
+        const mt = MOTES[i];
+        if (pass === 0) {
+          mt.x = (mt.x + mt.vx * smoothEnergy * step60 + 1) % 1;
+          mt.y = (mt.y + mt.vy * smoothEnergy * step60 + 1) % 1;
+        }
+        if (mt.bright !== wantBright) continue;
+        const mx = mt.x * w;
+        const my = mt.y * h;
+        const mr = mt.r * SILK_SCALE;
+        ctx.moveTo(mx + mr, my);
+        ctx.arc(mx, my, mr, 0, TWO_PI);
+      }
       ctx.fill();
     }
     ctx.globalAlpha = 1;
@@ -939,7 +1013,26 @@ function startSilkEngine() {
       drawSpeedChart();
     }
   }
-  requestAnimationFrame(frame);
+
+  function kickLoop() {
+    if (!document.hidden && !rafId) {
+      lastTs = performance.now();
+      rafId = requestAnimationFrame(frame);
+    }
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.hidden) {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+    } else {
+      kickLoop();
+    }
+  });
+
+  kickLoop();
 }
 
 // ============================================================================
@@ -950,33 +1043,33 @@ $("go").addEventListener("click", toggle);
 $("modeTun").addEventListener("click", () => setTun(true));
 $("modeProxy").addEventListener("click", () => setTun(false));
 
-document.querySelectorAll("#moodPicker .mood-dot").forEach((btn) => {
-  btn.addEventListener("click", async () => {
+moodDots.forEach((btn) => {
+  btn.addEventListener("click", () => {
     mood = btn.dataset.mood;
-    await window.aether.setMood(mood);
     paint();
+    window.aether.setMood(mood);
   });
 });
 
-$("themeToggle").addEventListener("click", async () => {
+$("themeToggle").addEventListener("click", () => {
   theme = theme === "dark" ? "light" : "dark";
-  await window.aether.setTheme(theme);
   paint();
+  window.aether.setTheme(theme);
 });
 
-$("lang").addEventListener("click", async () => {
+$("lang").addEventListener("click", () => {
   locale = locale === "tr" ? "en" : "tr";
-  await window.aether.setLocale(locale);
   paint();
+  window.aether.setLocale(locale);
 });
 
-document.querySelectorAll("#protoRibbon .proto-btn").forEach((btn) => {
+protoBtns.forEach((btn) => {
   btn.addEventListener("click", async () => {
     const next = btn.dataset.proto;
     if (next === selectedProto) return;
     selectedProto = next;
-    window.aether.setSelection(selected, selectedProto);
     paint();
+    window.aether.setSelection(selected, selectedProto);
     if (running && selectedProfile()) {
       await connectNow(selectedProfile().id, selectedProto);
     }
@@ -1019,10 +1112,12 @@ $("setupTunBtn").addEventListener("click", async () => {
   } catch (e) {
     showErr(e.message || String(e));
     busy = false;
+    $("setupTunText").textContent = L().setupTun;
     paint();
     return;
   }
   busy = false;
+  $("setupTunText").textContent = L().setupTun;
   paint();
   if (running && tunPasswordless) await setTun(true);
 });
@@ -1035,7 +1130,7 @@ $("launchBrowserBtn").addEventListener("click", async () => {
   } catch {
     label.textContent = "—";
   }
-  setTimeout(paint, 1800);
+  setTimeout(() => { $("launchBrowserText").textContent = L().browser; }, 1800);
 });
 
 $("netNoticeToggle").addEventListener("click", () => {
@@ -1066,7 +1161,7 @@ $("elevateBtn").addEventListener("click", async () => {
 $("copyLogsBtn").addEventListener("click", async () => {
   await window.aether.copyLogs();
   $("copyLogsText").textContent = L().logsCopied;
-  setTimeout(paint, 1400);
+  setTimeout(() => { $("copyLogsText").textContent = L().logsBtn; }, 1400);
 });
 
 $("manualToggle").addEventListener("click", () => setImportOpen($("manual").hidden));

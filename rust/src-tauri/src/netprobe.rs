@@ -136,6 +136,7 @@ impl ServerCertVerifier for ProbingCertVerifier {
 static CRYPTO_PROVIDER: OnceLock<Arc<rustls::crypto::CryptoProvider>> = OnceLock::new();
 static ROOT_STORE: OnceLock<Arc<RootCertStore>> = OnceLock::new();
 static WEBPKI_VERIFIER: OnceLock<Arc<WebPkiServerVerifier>> = OnceLock::new();
+static NET_PROBE_CACHE: OnceLock<Mutex<HashMap<String, (Instant, NetworkInfo)>>> = OnceLock::new();
 
 #[allow(deprecated)]
 fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
@@ -274,8 +275,29 @@ pub async fn probe_network(
     uplink: Option<&UplinkProxy>,
 ) -> Option<NetworkInfo> {
     let sni = if servername.is_empty() { host } else { servername };
+    let key = format!(
+        "{host}|{sni}|{port}|{}",
+        uplink
+            .map(|u| format!("{}:{}", u.server, u.server_port))
+            .unwrap_or_default()
+    );
+    let cache = NET_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    if let Ok(guard) = cache.lock() {
+        if let Some((at, info)) = guard.get(&key) {
+            if at.elapsed() < Duration::from_secs(30) {
+                return Some(info.clone());
+            }
+        }
+    }
     let (_, cap) = open_probing_tls(host, sni, port, uplink).await.ok()?;
-    cap.map(|c| chain_to_network_info(sni, c))
+    let info = cap.map(|c| chain_to_network_info(sni, c))?;
+    if let Ok(mut guard) = cache.lock() {
+        if guard.len() > 16 {
+            guard.clear();
+        }
+        guard.insert(key, (Instant::now(), info.clone()));
+    }
+    Some(info)
 }
 
 fn decode_chunked(body: &[u8]) -> Vec<u8> {
@@ -544,7 +566,7 @@ async fn probe_http_ip(url_str: &str, via_proxy: bool) -> Result<(String, u64), 
 }
 
 pub async fn probe_exit_ip(via_proxy: bool) -> Result<(String, u64), String> {
-    let urls = if via_proxy {
+    let urls: [&'static str; 3] = if via_proxy {
         [
             "http://cloudflare.com/cdn-cgi/trace",
             "http://ipv4.icanhazip.com/",
@@ -557,15 +579,32 @@ pub async fn probe_exit_ip(via_proxy: bool) -> Result<(String, u64), String> {
             "http://cloudflare.com/cdn-cgi/trace",
         ]
     };
-    let f1 = probe_http_ip(urls[0], via_proxy);
-    let f2 = probe_http_ip(urls[1], via_proxy);
-    let f3 = probe_http_ip(urls[2], via_proxy);
-    tokio::pin!(f1);
-    tokio::pin!(f2);
-    tokio::pin!(f3);
 
-    let (r1, r2, r3) = tokio::join!(f1, f2, f3);
-    r1.or(r2).or(r3).map_err(|_| {
+    // True first-success race: return IMMEDIATELY when the fastest probe succeeds,
+    // instead of waiting up to 4 seconds for slow/blocked endpoints to time out!
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<Result<(String, u64), String>>(3);
+    let mut handles = Vec::with_capacity(3);
+    for url in urls {
+        let tx_c = tx.clone();
+        handles.push(tokio::spawn(async move {
+            let res = probe_http_ip(url, via_proxy).await;
+            let _ = tx_c.send(res).await;
+        }));
+    }
+    drop(tx);
+
+    let mut winner: Option<(String, u64)> = None;
+    while let Some(res) = rx.recv().await {
+        if let Ok(ok) = res {
+            winner = Some(ok);
+            break;
+        }
+    }
+    for h in handles {
+        h.abort();
+    }
+
+    winner.ok_or_else(|| {
         if via_proxy {
             "tunel zaman asimi".to_string()
         } else {

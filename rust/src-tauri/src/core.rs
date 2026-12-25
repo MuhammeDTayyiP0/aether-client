@@ -21,7 +21,7 @@ use crate::links::{
 };
 use crate::models::{Profile, StatusPayload, TrafficPayload, UplinkProxy, LOCAL_PORT};
 use crate::netprobe::{probe_exit_ip, probe_network, resolve_host_ipv4, warm_tls_cache};
-use crate::store::{data_path, load_store, mask_subscription, save_store, write_atomic};
+use crate::store::{data_path, load_store, mask_subscription, save_store_bg, write_atomic};
 use crate::sysproxy::{
     apply_system_proxy_async, clear_system_proxy, clear_system_proxy_async, detect_desktop_env,
     detect_uplink, system_proxy_support_info,
@@ -29,6 +29,15 @@ use crate::sysproxy::{
 
 const LINUX_SYSTEM_CORE: &str = "/usr/local/lib/aether/aether-core";
 const MAX_LOGS: usize = 200;
+
+fn apply_no_window(cmd: &mut Command) -> &mut Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x08000000);
+    }
+    cmd
+}
 
 pub struct CoreState {
     pub child: Option<Child>,
@@ -213,7 +222,9 @@ impl CoreManager {
         #[cfg(target_os = "windows")]
         {
             let _ = app;
-            return Command::new("fltmc")
+            let mut cmd = Command::new("fltmc");
+            apply_no_window(&mut cmd);
+            return cmd
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
                 .status()
@@ -632,7 +643,7 @@ impl CoreManager {
         if let Some(ref info) = network {
             let mut st = load_store();
             st.network = Some(info.clone());
-            let _ = save_store(&st);
+            save_store_bg(st);
         }
 
         if self.current_seq() != seq {
@@ -675,7 +686,9 @@ impl CoreManager {
                 &xcfg_path,
                 &serde_json::to_string_pretty(&xcfg).map_err(|e| e.to_string())?,
             )?;
-            let xproc = Command::new(xray_bin)
+            let mut xcmd = Command::new(xray_bin);
+            apply_no_window(&mut xcmd);
+            let xproc = xcmd
                 .args(["run", "-c"])
                 .arg(&xcfg_path)
                 .stdin(Stdio::null())
@@ -690,7 +703,7 @@ impl CoreManager {
         }
 
         if !Self::is_port_free(LOCAL_PORT) {
-            self.stop_sync(None);
+            self.stop_async(None).await;
             return Err(format!(
                 "Yerel proxy portu ({LOCAL_PORT}) başka bir uygulama tarafından kullanılıyor."
             ));
@@ -791,8 +804,9 @@ impl CoreManager {
                     self.status_payload(app, None, Some("TUN arayüzü başlatılıyor…".into())),
                 );
             }
-            Command::new(core_bin)
-                .args(["run", "-c"])
+            let mut ccmd = Command::new(core_bin);
+            apply_no_window(&mut ccmd);
+            ccmd.args(["run", "-c"])
                 .arg(&cfg_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -813,7 +827,7 @@ impl CoreManager {
         let mut exit_res = Err("tunel zaman asimi".to_string());
         for i in 0..4 {
             if self.current_seq() != seq {
-                self.stop_sync(None);
+                self.stop_async(None).await;
                 return Err("iptal edildi".into());
             }
             match probe_exit_ip(true).await {
@@ -831,7 +845,7 @@ impl CoreManager {
             let mut direct_ok = None;
             for i in 0..3 {
                 if self.current_seq() != seq {
-                    self.stop_sync(None);
+                    self.stop_async(None).await;
                     return Err("iptal edildi".into());
                 }
                 if let Ok(r) = probe_exit_ip(false).await {
@@ -843,7 +857,7 @@ impl CoreManager {
             if let Some(d) = direct_ok {
                 final_res = d;
             } else {
-                self.stop_sync(None);
+                self.stop_async(None).await;
                 return Err("TUN arayüzünden internet trafiği geçmedi.".into());
             }
             clear_system_proxy_async().await;

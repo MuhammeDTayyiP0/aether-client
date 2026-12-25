@@ -1,21 +1,30 @@
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock, RwLock};
 use url::Url;
 
 use crate::links::migrate_subscription_url;
 use crate::models::{Store, DEFAULT_SERVER, LEGACY_SERVERS};
 
+static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
+static STORE_CACHE: OnceLock<RwLock<Store>> = OnceLock::new();
+static DISK_WRITE_LOCK: Mutex<()> = Mutex::new(());
+
 pub fn data_dir() -> PathBuf {
-    for arg in std::env::args() {
-        if let Some(custom) = arg.strip_prefix("--aether-data-dir=") {
-            let trimmed = custom.trim();
-            if !trimmed.is_empty() {
-                return PathBuf::from(trimmed);
+    DATA_DIR_CACHE
+        .get_or_init(|| {
+            for arg in std::env::args() {
+                if let Some(custom) = arg.strip_prefix("--aether-data-dir=") {
+                    let trimmed = custom.trim();
+                    if !trimmed.is_empty() {
+                        return PathBuf::from(trimmed);
+                    }
+                }
             }
-        }
-    }
-    let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
-    base.join("aether-rs")
+            let base = dirs::config_dir().unwrap_or_else(|| PathBuf::from("."));
+            base.join("aether-rs")
+        })
+        .clone()
 }
 
 pub fn data_path(name: &str) -> PathBuf {
@@ -66,7 +75,7 @@ pub fn migrate_store(mut store: Store) -> Store {
     store
 }
 
-pub fn load_store() -> Store {
+fn load_store_from_disk() -> Store {
     let path = data_path("profiles.json");
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
@@ -76,9 +85,38 @@ pub fn load_store() -> Store {
     migrate_store(parsed)
 }
 
-pub fn save_store(store: &Store) -> Result<(), String> {
+fn store_lock() -> &'static RwLock<Store> {
+    STORE_CACHE.get_or_init(|| RwLock::new(load_store_from_disk()))
+}
+
+pub fn load_store() -> Store {
+    store_lock()
+        .read()
+        .map(|g| g.clone())
+        .unwrap_or_else(|_| load_store_from_disk())
+}
+
+fn flush_store_to_disk(store: &Store) -> Result<(), String> {
+    let _guard = DISK_WRITE_LOCK.lock().map_err(|_| "disk lock".to_string())?;
     let text = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
     write_atomic(&data_path("profiles.json"), &text)
+}
+
+pub fn save_store(store: &Store) -> Result<(), String> {
+    if let Ok(mut w) = store_lock().write() {
+        *w = store.clone();
+    }
+    flush_store_to_disk(store)
+}
+
+pub fn save_store_bg(store: Store) {
+    if let Ok(mut w) = store_lock().write() {
+        *w = store;
+    }
+    tokio::task::spawn_blocking(|| {
+        let latest = load_store();
+        let _ = flush_store_to_disk(&latest);
+    });
 }
 
 pub fn mask_subscription(raw_url: &str) -> String {

@@ -1,8 +1,24 @@
 use std::fs;
 use std::process::Command;
+use std::sync::OnceLock;
 
 use crate::models::{BrowserLaunchResult, SystemProxyInfo, UplinkProxy, LOCAL_PORT};
 use crate::store::{data_path, write_atomic};
+
+static DESKTOP_ENV_CACHE: OnceLock<String> = OnceLock::new();
+#[cfg(target_os = "linux")]
+static LINUX_PROXY_TOOLS: OnceLock<(bool, bool, bool)> = OnceLock::new();
+
+#[cfg(target_os = "linux")]
+fn linux_proxy_tools() -> (bool, bool, bool) {
+    *LINUX_PROXY_TOOLS.get_or_init(|| {
+        (
+            which::which("gsettings").is_ok(),
+            which::which("kwriteconfig6").is_ok(),
+            which::which("kwriteconfig5").is_ok(),
+        )
+    })
+}
 
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
@@ -37,48 +53,52 @@ async fn try_cmd_async<const N: usize>(bin: &str, args: [&str; N]) -> Option<Str
 }
 
 pub fn detect_desktop_env() -> String {
-    #[cfg(target_os = "windows")]
-    {
-        return "win32".into();
-    }
-    #[cfg(target_os = "macos")]
-    {
-        return "darwin".into();
-    }
-    #[cfg(target_os = "linux")]
-    {
-        let raw = format!(
-            "{} {}",
-            std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
-            std::env::var("DESKTOP_SESSION").unwrap_or_default()
-        )
-        .to_ascii_lowercase();
-        if raw.contains("gnome")
-            || raw.contains("cinnamon")
-            || raw.contains("budgie")
-            || raw.contains("pantheon")
-            || raw.contains("unity")
-        {
-            return "gnome".into();
-        }
-        if raw.contains("kde") || raw.contains("plasma") {
-            return "kde".into();
-        }
-        if raw.contains("xfce") {
-            return "xfce".into();
-        }
-        if raw.contains("mate") {
-            return "mate".into();
-        }
-        if raw.contains("lxqt") || raw.contains("lxde") {
-            return "lxqt".into();
-        }
-        if raw.trim().is_empty() {
-            "linux".into()
-        } else {
-            raw.trim().into()
-        }
-    }
+    DESKTOP_ENV_CACHE
+        .get_or_init(|| {
+            #[cfg(target_os = "windows")]
+            {
+                return "win32".into();
+            }
+            #[cfg(target_os = "macos")]
+            {
+                return "darwin".into();
+            }
+            #[cfg(target_os = "linux")]
+            {
+                let raw = format!(
+                    "{} {}",
+                    std::env::var("XDG_CURRENT_DESKTOP").unwrap_or_default(),
+                    std::env::var("DESKTOP_SESSION").unwrap_or_default()
+                )
+                .to_ascii_lowercase();
+                if raw.contains("gnome")
+                    || raw.contains("cinnamon")
+                    || raw.contains("budgie")
+                    || raw.contains("pantheon")
+                    || raw.contains("unity")
+                {
+                    return "gnome".into();
+                }
+                if raw.contains("kde") || raw.contains("plasma") {
+                    return "kde".into();
+                }
+                if raw.contains("xfce") {
+                    return "xfce".into();
+                }
+                if raw.contains("mate") {
+                    return "mate".into();
+                }
+                if raw.contains("lxqt") || raw.contains("lxde") {
+                    return "lxqt".into();
+                }
+                if raw.trim().is_empty() {
+                    "linux".into()
+                } else {
+                    raw.trim().into()
+                }
+            }
+        })
+        .clone()
 }
 
 pub fn system_proxy_support_info() -> SystemProxyInfo {
@@ -179,9 +199,15 @@ pub fn clear_system_proxy() {
     }
     #[cfg(target_os = "linux")]
     {
-        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
-        for k in ["kwriteconfig6", "kwriteconfig5"] {
-            let _ = try_cmd(k, &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+        let (has_gs, has_k6, has_k5) = linux_proxy_tools();
+        if has_gs {
+            let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
+        }
+        if has_k6 {
+            let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+        }
+        if has_k5 {
+            let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
         }
     }
     #[cfg(target_os = "windows")]
@@ -200,21 +226,37 @@ pub async fn apply_system_proxy_async() {
     let http_url = format!("http://{addr}");
     #[cfg(target_os = "linux")]
     {
-        let _ = tokio::join!(
-            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"]),
-            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "port", &port_s]),
-            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"]),
-            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &port_s]),
-            try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
-            try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
-            try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
-            try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
-        );
-        let _ = tokio::join!(
-            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "manual"]),
-            try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]),
-            try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]),
-        );
+        let (has_gs, has_k6, has_k5) = linux_proxy_tools();
+        let gs_task = async {
+            if has_gs {
+                let _ = tokio::join!(
+                    try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "host", "127.0.0.1"]),
+                    try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "port", &port_s]),
+                    try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"]),
+                    try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &port_s]),
+                );
+                let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "manual"]).await;
+            }
+        };
+        let k6_task = async {
+            if has_k6 {
+                let _ = tokio::join!(
+                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
+                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
+                );
+                let _ = try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]).await;
+            }
+        };
+        let k5_task = async {
+            if has_k5 {
+                let _ = tokio::join!(
+                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
+                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
+                );
+                let _ = try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]).await;
+            }
+        };
+        tokio::join!(gs_task, k6_task, k5_task);
     }
     #[cfg(target_os = "windows")]
     {
@@ -239,10 +281,23 @@ pub async fn clear_system_proxy_async() {
     }
     #[cfg(target_os = "linux")]
     {
+        let (has_gs, has_k6, has_k5) = linux_proxy_tools();
         let _ = tokio::join!(
-            try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]),
-            try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]),
-            try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]),
+            async {
+                if has_gs {
+                    let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]).await;
+                }
+            },
+            async {
+                if has_k6 {
+                    let _ = try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]).await;
+                }
+            },
+            async {
+                if has_k5 {
+                    let _ = try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]).await;
+                }
+            },
         );
     }
     #[cfg(target_os = "windows")]

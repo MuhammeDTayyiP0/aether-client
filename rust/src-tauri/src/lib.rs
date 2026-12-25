@@ -19,8 +19,8 @@ use crate::models::{
     DEFAULT_SERVER, LEGACY_SERVERS, LOCAL_PORT,
 };
 use crate::netprobe::pull_remote_subscription;
-use crate::store::{load_store, save_store};
-use crate::sysproxy::{clear_system_proxy, detect_uplink, launch_isolated_browser};
+use crate::store::{load_store, save_store, save_store_bg};
+use crate::sysproxy::{clear_system_proxy_async, detect_uplink, launch_isolated_browser};
 
 #[tauri::command]
 async fn state(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<FullStatePayload, String> {
@@ -39,35 +39,38 @@ async fn state(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<FullStateP
 }
 
 #[tauri::command]
-fn set_locale(locale: String) -> String {
+async fn set_locale(locale: String) -> String {
     let mut st = load_store();
-    st.locale = if locale == "en" { "en".into() } else { "tr".into() };
-    let _ = save_store(&st);
-    st.locale
+    let val: String = if locale == "en" { "en".into() } else { "tr".into() };
+    st.locale = val.clone();
+    save_store_bg(st);
+    val
 }
 
 #[tauri::command]
-fn set_theme(theme: String) -> String {
+async fn set_theme(theme: String) -> String {
     let mut st = load_store();
-    st.theme = if theme == "light" { "light".into() } else { "dark".into() };
-    let _ = save_store(&st);
-    st.theme
+    let val: String = if theme == "light" { "light".into() } else { "dark".into() };
+    st.theme = val.clone();
+    save_store_bg(st);
+    val
 }
 
 #[tauri::command]
-fn set_mood(mood: String) -> String {
+async fn set_mood(mood: String) -> String {
     let mut st = load_store();
-    st.mood = if matches!(mood.as_str(), "sage" | "apricot" | "pearl" | "rose") {
+    let val: String = if matches!(mood.as_str(), "sage" | "apricot" | "pearl" | "rose") {
         mood
     } else {
         "sage".into()
     };
-    let _ = save_store(&st);
-    st.mood
+    st.mood = val.clone();
+    save_store_bg(st);
+    val
 }
 
 #[tauri::command]
-fn set_selection(
+async fn set_selection(
     selected_id: Option<String>,
     selected_proto: Option<String>,
 ) -> serde_json::Value {
@@ -80,8 +83,9 @@ fn set_selection(
             st.selected_proto = p;
         }
     }
-    let _ = save_store(&st);
-    serde_json::json!({ "selectedId": st.selected_id, "selectedProto": st.selected_proto })
+    let out = serde_json::json!({ "selectedId": st.selected_id, "selectedProto": st.selected_proto });
+    save_store_bg(st);
+    out
 }
 
 #[tauri::command]
@@ -270,8 +274,14 @@ async fn disconnect(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<Statu
 }
 
 #[tauri::command]
-fn launch_browser() -> BrowserLaunchResult {
-    launch_isolated_browser()
+async fn launch_browser() -> BrowserLaunchResult {
+    tokio::task::spawn_blocking(launch_isolated_browser)
+        .await
+        .unwrap_or_else(|_| BrowserLaunchResult {
+            ok: false,
+            browser: None,
+            error: Some("Tarayıcı başlatılamadı".into()),
+        })
 }
 
 #[tauri::command]
@@ -280,18 +290,26 @@ async fn refresh_vlist(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<Vl
 }
 
 #[tauri::command]
-fn copy_text(text: String) -> bool {
-    arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_text(text))
-        .is_ok()
+async fn copy_text(text: String) -> bool {
+    tokio::task::spawn_blocking(move || {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(text))
+            .is_ok()
+    })
+    .await
+    .unwrap_or(false)
 }
 
 #[tauri::command]
-fn copy_logs(mgr: State<'_, CoreManager>) -> bool {
+async fn copy_logs(mgr: State<'_, CoreManager>) -> Result<bool, String> {
     let text = mgr.dump_logs();
-    arboard::Clipboard::new()
-        .and_then(|mut cb| cb.set_text(text))
-        .is_ok()
+    Ok(tokio::task::spawn_blocking(move || {
+        arboard::Clipboard::new()
+            .and_then(|mut cb| cb.set_text(text))
+            .is_ok()
+    })
+    .await
+    .unwrap_or(false))
 }
 
 #[tauri::command]
@@ -311,36 +329,38 @@ async fn install_tun_service(
 }
 
 #[tauri::command]
-fn relaunch_admin(app: AppHandle, mgr: State<'_, CoreManager>) -> bool {
+async fn relaunch_admin(app: AppHandle, mgr: State<'_, CoreManager>) -> Result<bool, String> {
     #[cfg(target_os = "windows")]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x08000000;
         let Ok(exe) = std::env::current_exe() else {
-            return false;
+            return Ok(false);
         };
-        mgr.stop_sync(None);
+        mgr.stop_async(None).await;
         let cmd = format!(
             "Start-Process -FilePath '{}' -Verb RunAs",
             exe.to_string_lossy().replace('\'', "''")
         );
         if std::process::Command::new("powershell")
             .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .is_ok()
         {
             app.exit(0);
-            return true;
+            return Ok(true);
         }
-        false
+        Ok(false)
     }
     #[cfg(not(target_os = "windows"))]
     {
         let _ = (app, mgr);
-        false
+        Ok(false)
     }
 }
 
 pub fn run() {
-    clear_system_proxy();
     let mgr = CoreManager::new();
     let mgr_for_exit = mgr.clone();
 
@@ -363,8 +383,11 @@ pub fn run() {
                         }
                     }
                     "disconnect" => {
-                        let m = app.state::<CoreManager>();
-                        m.stop_sync(Some(app));
+                        let app_c = app.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let m = app_c.state::<CoreManager>();
+                            m.stop_async(Some(&app_c)).await;
+                        });
                     }
                     "quit" => {
                         let m = app.state::<CoreManager>();
@@ -392,18 +415,21 @@ pub fn run() {
             }
             let _ = tray_builder.build(app);
 
-            // Background startup cache warmup + subscription refresh
+            // Background startup: clean any stale proxy, warm TLS/caps caches, and refresh subscription
             let app_handle = app.handle().clone();
-            let st = load_store();
-            let _ = save_store(&st);
-            let has_sub = st.subscription.is_some();
+            let has_sub = load_store().subscription.is_some();
             tauri::async_runtime::spawn(async move {
                 let app_warm = app_handle.clone();
-                let _ = tokio::task::spawn_blocking(move || {
-                    let m = app_warm.state::<CoreManager>();
-                    m.warm_caches(&app_warm);
-                })
-                .await;
+                let (_, _) = tokio::join!(
+                    clear_system_proxy_async(),
+                    async {
+                        let _ = tokio::task::spawn_blocking(move || {
+                            let m = app_warm.state::<CoreManager>();
+                            m.warm_caches(&app_warm);
+                        })
+                        .await;
+                    }
+                );
                 if has_sub {
                     let m = app_handle.state::<CoreManager>();
                     match do_pull_subscription(&app_handle, &m).await {

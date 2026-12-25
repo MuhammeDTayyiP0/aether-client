@@ -18,10 +18,11 @@
   --border-strong: rgba(255, 255, 255, 0.15);
   --well: rgba(255, 255, 255, 0.055);
   --well-hover: rgba(255, 255, 255, 0.09);
-  --pillow-bg: rgba(22, 24, 31, 0.58);
-  --pillow-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.11), 0 14px 36px rgba(0, 0, 0, 0.34);
-  --drawer-bg: rgba(18, 20, 27, 0.86);
-  --backdrop: rgba(4, 5, 8, 0.32);
+  --pillow-bg: rgba(20, 22, 29, 0.74);
+  --pillow-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.055), rgba(255, 255, 255, 0.006));
+  --pillow-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 10px 28px rgba(0, 0, 0, 0.30);
+  --drawer-bg: rgba(16, 18, 25, 0.95);
+  --backdrop: rgba(4, 5, 8, 0.36);
 
   --warn: #fbbf24;
   --warn-border: rgba(251, 191, 36, 0.38);
@@ -75,10 +76,11 @@ html[data-theme="light"] {
   --border-strong: rgba(28, 25, 22, 0.16);
   --well: rgba(28, 25, 22, 0.055);
   --well-hover: rgba(28, 25, 22, 0.09);
-  --pillow-bg: rgba(255, 254, 250, 0.74);
-  --pillow-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 12px 32px rgba(30, 24, 18, 0.08);
-  --drawer-bg: rgba(252, 250, 245, 0.90);
-  --backdrop: rgba(24, 20, 16, 0.18);
+  --pillow-bg: rgba(255, 254, 250, 0.86);
+  --pillow-sheen: linear-gradient(180deg, rgba(255, 255, 255, 0.65), rgba(255, 255, 255, 0.08));
+  --pillow-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.96), 0 10px 26px rgba(30, 24, 18, 0.08);
+  --drawer-bg: rgba(252, 250, 245, 0.96);
+  --backdrop: rgba(24, 20, 16, 0.22);
 
   --warn: #b45309;
   --warn-border: rgba(180, 83, 9, 0.35);
@@ -157,9 +159,8 @@ button, input, textarea {
 }
 
 .pillow {
-  background: var(--pillow-bg);
-  backdrop-filter: blur(16px) saturate(130%);
-  -webkit-backdrop-filter: blur(16px) saturate(130%);
+  background-color: var(--pillow-bg);
+  background-image: var(--pillow-sheen);
   border: 1px solid var(--border);
   box-shadow: var(--pillow-shadow);
 }
@@ -174,14 +175,12 @@ button, input, textarea {
   justify-content: space-between;
   padding: 16px 24px 20px;
   gap: 10px;
-  will-change: transform, opacity;
-  transition: transform 440ms var(--ease-soft), opacity 400ms ease, filter 400ms ease;
+  transition: transform 360ms var(--ease-soft), opacity 320ms ease;
 }
 
 .solstice-root.drawer-open .stage-layer {
-  transform: scale(0.968) translateX(-14px);
-  opacity: 0.56;
-  filter: blur(1.5px);
+  transform: scale3d(0.972, 0.972, 1) translate3d(-12px, 0, 0);
+  opacity: 0.54;
 }
 
 /* ==========================================================================
@@ -501,6 +500,8 @@ html[data-theme="light"] .icon-sun { display: none; }
   height: 158px;
   display: grid;
   place-items: center;
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
 }
 
 .silk-ripple {
@@ -529,40 +530,66 @@ html[data-theme="light"] .icon-sun { display: none; }
   gap: 4px;
   border: 1px solid var(--border-strong);
   cursor: pointer;
-  background: radial-gradient(circle at 32% 28%, rgba(255, 255, 255, 0.09) 0%, rgba(22, 24, 30, 0.88) 100%);
-  box-shadow: 0 18px 44px rgba(0, 0, 0, 0.44), inset 0 1px 2px rgba(255, 255, 255, 0.14);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
-  border-radius: 46% 54% 50% 50% / 50% 45% 55% 50%;
-  will-change: transform, border-radius;
-  transform: translateZ(0);
-  animation: pebbleIdle 7s ease-in-out infinite;
-  transition: border-color 420ms ease, box-shadow 420ms ease, transform 240ms var(--ease-soft);
+  background: radial-gradient(circle at 32% 28%, rgba(255, 255, 255, 0.10) 0%, rgba(22, 24, 30, 0.92) 100%);
+  box-shadow: 0 14px 32px rgba(0, 0, 0, 0.40), inset 0 1px 2px rgba(255, 255, 255, 0.14);
+  border-radius: 47% 53% 51% 49% / 49% 46% 54% 51%;
+  will-change: transform;
+  transform: translate3d(0, 0, 0);
+  animation: pebbleIdle 6.5s ease-in-out infinite;
+  transition: border-color 320ms ease, box-shadow 320ms ease;
+}
+
+/* Pure GPU-composited living organic orbital halo (zero border-radius repaints!) */
+.pebble-btn::before {
+  content: "";
+  position: absolute;
+  inset: -6px;
+  border-radius: 44% 56% 52% 48% / 52% 44% 56% 48%;
+  border: 1.5px solid transparent;
+  border-top-color: var(--c1);
+  border-right-color: var(--c2);
+  opacity: 0.24;
+  pointer-events: none;
+  will-change: transform, opacity;
+  transform: translate3d(0, 0, 0);
+  animation: pebbleOrbit 14s linear infinite;
+  transition: opacity 300ms ease;
 }
 
 html[data-theme="light"] .pebble-btn {
   background: radial-gradient(circle at 32% 28%, #ffffff 0%, #eae6de 100%);
-  box-shadow: 0 16px 38px rgba(30, 24, 18, 0.10), inset 0 2px 3px rgba(255, 255, 255, 0.96);
+  box-shadow: 0 12px 28px rgba(30, 24, 18, 0.10), inset 0 2px 3px rgba(255, 255, 255, 0.96);
 }
 
 .solstice-root[data-state="up"] .pebble-btn {
   border-color: var(--accent);
-  background: radial-gradient(circle at 32% 26%, rgba(255, 255, 255, 0.20) 0%, color-mix(in srgb, var(--c1) 26%, transparent) 48%, color-mix(in srgb, var(--c2) 20%, transparent) 82%, rgba(15, 17, 22, 0.84) 100%);
-  box-shadow: 0 24px 64px var(--accent-glow), inset 0 2px 3px rgba(255, 255, 255, 0.28);
-  animation: pebbleAlive 5.2s ease-in-out infinite;
+  background: radial-gradient(circle at 32% 26%, rgba(255, 255, 255, 0.20) 0%, color-mix(in srgb, var(--c1) 26%, transparent) 48%, color-mix(in srgb, var(--c2) 20%, transparent) 82%, rgba(15, 17, 22, 0.90) 100%);
+  box-shadow: 0 18px 40px var(--accent-glow), inset 0 2px 3px rgba(255, 255, 255, 0.28);
+  animation: pebbleAlive 4.8s ease-in-out infinite;
+}
+
+.solstice-root[data-state="up"] .pebble-btn::before {
+  opacity: 0.68;
+  animation: pebbleOrbit 7.5s linear infinite;
 }
 
 html[data-theme="light"] .solstice-root[data-state="up"] .pebble-btn {
   background: radial-gradient(circle at 32% 28%, #ffffff 0%, color-mix(in srgb, var(--c1) 26%, #ffffff) 56%, color-mix(in srgb, var(--c2) 24%, #ffffff) 100%);
-  box-shadow: 0 22px 54px var(--accent-glow), inset 0 2px 4px rgba(255, 255, 255, 0.98);
+  box-shadow: 0 16px 36px var(--accent-glow), inset 0 2px 4px rgba(255, 255, 255, 0.98);
 }
 
 .solstice-root[data-state="busy"] .pebble-btn {
   border-color: var(--accent);
-  animation: pebbleBusy 1.3s ease-in-out infinite;
+  animation: pebbleBusy 1.35s ease-in-out infinite;
 }
 
-.pebble-btn:active { transform: scale(0.95) !important; }
+.solstice-root[data-state="busy"] .pebble-btn::before {
+  opacity: 0.95;
+  border-width: 2px;
+  animation: pebbleOrbit 1.05s linear infinite;
+}
+
+.pebble-btn:active { transform: scale3d(0.95, 0.95, 1) !important; }
 
 .pebble-emblem {
   width: 32px;
@@ -821,7 +848,9 @@ button.meta-pill:hover { background: var(--well-hover); }
   width: calc(50% - 3px);
   border-radius: 999px;
   background: var(--accent);
-  transition: transform 380ms var(--ease-pop), background 300ms ease;
+  will-change: transform;
+  transform: translateZ(0);
+  transition: transform 340ms var(--ease-pop), background 280ms ease;
 }
 
 .mode-switch[data-active="proxy"] .mode-slider { transform: translateX(100%); }
@@ -909,13 +938,16 @@ button.meta-pill:hover { background: var(--well-hover); }
   width: min(350px, 86vw);
   height: 100%;
   background: var(--drawer-bg);
+  background-image: none;
   border: 0;
   border-left: 1px solid var(--border-strong);
   padding: 20px;
   display: flex;
   flex-direction: column;
   gap: 14px;
-  animation: sheetSlide 340ms var(--ease-soft);
+  contain: layout paint style;
+  will-change: transform, opacity;
+  animation: sheetSlide 280ms var(--ease-soft);
 }
 
 .drawer-head {
@@ -1186,35 +1218,39 @@ button.meta-pill:hover { background: var(--well-hover); }
    ========================================================================== */
 
 @keyframes pebbleIdle {
-  0%, 100% { border-radius: 44% 56% 52% 48% / 48% 46% 54% 52%; }
-  50%      { border-radius: 52% 48% 46% 54% / 54% 52% 48% 46%; }
+  0%, 100% { transform: scale3d(1, 1, 1); }
+  50%      { transform: scale3d(1.022, 0.988, 1); }
 }
 
 @keyframes pebbleAlive {
-  0%, 100% { border-radius: 46% 54% 50% 50% / 50% 45% 55% 50%; }
-  33%      { border-radius: 53% 47% 55% 45% / 47% 54% 46% 53%; }
-  66%      { border-radius: 48% 52% 44% 56% / 55% 48% 52% 45%; }
+  0%, 100% { transform: scale3d(1, 1, 1); }
+  33%      { transform: scale3d(1.03, 0.985, 1); }
+  66%      { transform: scale3d(0.99, 1.025, 1); }
 }
 
 @keyframes pebbleBusy {
-  0%   { border-radius: 50%; transform: scale(0.93) rotate(0deg); }
-  50%  { border-radius: 42% 58% 42% 58% / 58% 42% 58% 42%; transform: scale(1.03) rotate(180deg); }
-  100% { border-radius: 50%; transform: scale(0.93) rotate(360deg); }
+  0%, 100% { transform: scale3d(0.955, 0.955, 1); }
+  50%      { transform: scale3d(1.03, 1.03, 1); }
+}
+
+@keyframes pebbleOrbit {
+  from { transform: rotate(0deg) translate3d(0, 0, 0); }
+  to   { transform: rotate(360deg) translate3d(0, 0, 0); }
 }
 
 @keyframes silkRipple {
-  0%   { transform: scale(0.86); opacity: 0.42; }
-  100% { transform: scale(1.68); opacity: 0; }
+  0%   { transform: scale3d(0.86, 0.86, 1); opacity: 0.42; }
+  100% { transform: scale3d(1.68, 1.68, 1); opacity: 0; }
 }
 
 @keyframes softRise {
-  from { opacity: 0; transform: translateY(6px); }
-  to   { opacity: 1; transform: translateY(0); }
+  from { opacity: 0; transform: translate3d(0, 6px, 0); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
 @keyframes sheetSlide {
-  from { opacity: 0; transform: translateX(28px); }
-  to   { opacity: 1; transform: translateX(0); }
+  from { opacity: 0; transform: translate3d(28px, 0, 0); }
+  to   { opacity: 1; transform: translate3d(0, 0, 0); }
 }
 
 @keyframes fadeIn {
@@ -1228,5 +1264,5 @@ button.meta-pill:hover { background: var(--well-hover); }
 }
 
 @media (prefers-reduced-motion: reduce) {
-  .pebble-btn, .silk-ripple { animation: none !important; }
+  .pebble-btn, .pebble-btn::before, .silk-ripple { animation: none !important; }
 }

@@ -1,8 +1,8 @@
 use chrono::{DateTime, Local, Utc};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
-    FontId, Id, Key, Layout, Mesh, Order, PaintCallback, Pos2, Rect, RichText, Sense, Shape,
-    Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    FontId, Id, Key, Layout, Mesh, Order, PaintCallback, Pos2, Rect, RichText, Sense, Shadow,
+    Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2,
 };
 use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -1123,13 +1123,13 @@ impl AetherApp {
             0.38
         };
         let target_intensity = if self.running {
-            if is_light { 0.36 } else { 0.31 }
+            if is_light { 0.40 } else { 0.36 }
         } else if self.busy {
-            if is_light { 0.25 } else { 0.22 }
+            if is_light { 0.28 } else { 0.26 }
         } else if is_light {
-            0.17
+            0.22
         } else {
-            0.14
+            0.21
         };
         let target_wave_alpha = if self.running {
             if is_light { 0.32 } else { 0.24 }
@@ -1259,25 +1259,25 @@ impl AetherApp {
         border_col: Option<Color32>,
     ) {
         let cr = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
-        // Subtle soft ground shadow
-        let shadow_rect = rect.translate(Vec2::new(0.0, 4.0)).expand(1.5);
-        let shadow_alpha = if pal.light > 0.5 { 16 } else { 52 };
-        painter.rect_filled(
-            shadow_rect,
-            CornerRadius::same((radius + 2.0).round().clamp(0.0, 255.0) as u8),
-            Color32::from_rgba_unmultiplied(0, 0, 0, shadow_alpha),
-        );
+        // True feathered GPU soft shadow (matches CSS box-shadow: 0 12px 28px)
+        let shadow = Shadow {
+            offset: [0, 6],
+            blur: 20,
+            spread: 0,
+            color: Color32::from_rgba_unmultiplied(0, 0, 0, if pal.light > 0.5 { 18 } else { 78 }),
+        };
+        painter.add(shadow.as_shape(rect, cr));
         // Main frosted velvet body
         painter.rect_filled(rect, cr, pal.pillow_bg);
-        // Top specular rim highlight
-        let inset = (radius * 0.65).min(rect.width() * 0.25);
+        // Subtle 1px top specular sheen inside the rounded cap
+        let inset = (radius * 0.72).min(rect.width() * 0.28);
         if rect.width() > inset * 2.0 + 4.0 {
             painter.line_segment(
                 [
                     Pos2::new(rect.left() + inset, rect.top() + 1.0),
                     Pos2::new(rect.right() - inset, rect.top() + 1.0),
                 ],
-                st(1.0, pal.pillow_sheen),
+                st(1.0, with_alpha(pal.pillow_sheen, if pal.light > 0.5 { 210 } else { 26 })),
             );
         }
         painter.rect_stroke(
@@ -1291,6 +1291,8 @@ impl AetherApp {
     fn draw_topbar(&mut self, ui: &mut Ui, rect: Rect, pal: &Palette) {
         let t = strings(&self.locale);
         let p = ui.painter();
+        let interactive = !self.drawer_open;
+        let sense = if interactive { Sense::click() } else { Sense::hover() };
 
         // 1. Left: Brand Jewel + "Aether"
         let jewel_rect = Rect::from_min_size(
@@ -1298,12 +1300,7 @@ impl AetherApp {
             Vec2::new(30.0, 30.0),
         );
         self.paint_pillow(p, jewel_rect, 11.0, pal, Some(pal.border_strong));
-        p.circle_filled(jewel_rect.center(), 5.5, pal.c1);
-        p.circle_filled(
-            jewel_rect.center() + Vec2::new(1.8, 1.8),
-            3.6,
-            with_alpha(pal.c2, 210),
-        );
+        draw_gradient_circle(p, jewel_rect.center(), 5.8, pal.c1, pal.c2);
         p.text(
             Pos2::new(jewel_rect.right() + 9.0, rect.center().y),
             Align2::LEFT_CENTER,
@@ -1323,8 +1320,8 @@ impl AetherApp {
             Pos2::new(rect.right() - nodes_w, rect.center().y - 16.0),
             Vec2::new(nodes_w, 32.0),
         );
-        let nodes_resp = ui.interact(nodes_rect, Id::new("open_drawer_btn"), Sense::click());
-        if nodes_resp.hovered() {
+        let nodes_resp = ui.interact(nodes_rect, Id::new("open_drawer_btn"), sense);
+        if interactive && nodes_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         self.paint_pillow(
@@ -1332,13 +1329,13 @@ impl AetherApp {
             nodes_rect,
             16.0,
             pal,
-            Some(if nodes_resp.hovered() {
+            Some(if interactive && nodes_resp.hovered() {
                 pal.accent
             } else {
                 pal.border_strong
             }),
         );
-        if nodes_resp.hovered() {
+        if interactive && nodes_resp.hovered() {
             p.rect_filled(nodes_rect, CornerRadius::same(16), pal.well);
         }
         p.galley(
@@ -1365,7 +1362,7 @@ impl AetherApp {
             nodes_cnt_gal,
             pal.sub,
         );
-        if nodes_resp.clicked() {
+        if interactive && nodes_resp.clicked() {
             self.drawer_open = true;
         }
 
@@ -1374,10 +1371,13 @@ impl AetherApp {
             Pos2::new(nodes_rect.left() - 7.0 - 32.0, rect.center().y - 16.0),
             Vec2::new(32.0, 32.0),
         );
-        let theme_resp = ui
-            .interact(theme_rect, Id::new("theme_toggle"), Sense::click())
-            .on_hover_text(t.theme_tip);
-        if theme_resp.hovered() {
+        let theme_resp = ui.interact(theme_rect, Id::new("theme_toggle"), sense);
+        let theme_resp = if interactive {
+            theme_resp.on_hover_text(t.theme_tip)
+        } else {
+            theme_resp
+        };
+        if interactive && theme_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         self.paint_pillow(
@@ -1385,28 +1385,31 @@ impl AetherApp {
             theme_rect,
             16.0,
             pal,
-            Some(if theme_resp.hovered() {
+            Some(if interactive && theme_resp.hovered() {
                 pal.border_strong
             } else {
                 pal.border
             }),
         );
-        let icon_col = if theme_resp.hovered() { pal.text } else { pal.sub };
+        let icon_col = if interactive && theme_resp.hovered() {
+            pal.text
+        } else {
+            pal.sub
+        };
         let tc = theme_rect.center();
         if self.theme == "dark" {
-            // Sun icon
+            // Crisp Sun vector icon
             p.circle_stroke(tc, 3.2, st(1.5, icon_col));
             for i in 0..8 {
                 let a = (i as f32) * std::f32::consts::FRAC_PI_4;
                 let dir = Vec2::new(a.cos(), a.sin());
-                p.line_segment([tc + dir * 5.2, tc + dir * 7.0], st(1.4, icon_col));
+                p.line_segment([tc + dir * 5.2, tc + dir * 6.9], st(1.4, icon_col));
             }
         } else {
-            // Crescent Moon icon
-            p.circle_stroke(tc, 5.2, st(1.5, icon_col));
-            p.circle_filled(tc + Vec2::new(3.0, -2.5), 4.2, pal.pillow_bg);
+            // Crisp closed crescent Moon vector icon
+            draw_crescent_moon(p, tc, 5.6, st(1.5, icon_col));
         }
-        if theme_resp.clicked() {
+        if interactive && theme_resp.clicked() {
             self.theme = if self.theme == "dark" {
                 "light".into()
             } else {
@@ -1415,7 +1418,7 @@ impl AetherApp {
             self.save_ui_prefs();
         }
 
-        // Mood picker pill (4 dots)
+        // Mood picker pill (4 diagonal-gradient dots)
         let mood_w = 88.0;
         let mood_rect = Rect::from_min_size(
             Pos2::new(theme_rect.left() - 7.0 - mood_w, rect.center().y - 14.0),
@@ -1426,38 +1429,50 @@ impl AetherApp {
             let cx = mood_rect.left() + 15.0 + (idx as f32) * 19.3;
             let cy = mood_rect.center().y;
             let dot_rect = Rect::from_center_size(Pos2::new(cx, cy), Vec2::splat(17.0));
-            let resp = ui
-                .interact(dot_rect, Id::new(("mood_dot", idx)), Sense::click())
-                .on_hover_text(t.mood_names[idx]);
-            if resp.hovered() {
+            let resp = ui.interact(dot_rect, Id::new(("mood_dot", idx)), sense);
+            let resp = if interactive {
+                resp.on_hover_text(t.mood_names[idx])
+            } else {
+                resp
+            };
+            if interactive && resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             let active = self.mood == *mid;
             let md = mood_def(mid);
             let r = if active {
-                6.8
-            } else if resp.hovered() {
-                6.3
+                6.4
+            } else if interactive && resp.hovered() {
+                6.0
             } else {
-                5.5
+                5.3
             };
-            let alpha = if active || resp.hovered() { 255 } else { 175 };
+            let alpha = if active || (interactive && resp.hovered()) {
+                255
+            } else {
+                185
+            };
             if active {
-                p.circle_stroke(Pos2::new(cx, cy), r + 2.4, st(1.4, pal.text));
+                p.circle_stroke(
+                    Pos2::new(cx, cy),
+                    r + 2.3,
+                    st(1.4, with_alpha(pal.text, 210)),
+                );
             }
-            p.circle_filled(Pos2::new(cx, cy), r, rgb_to_color32(md.c1, alpha));
-            p.circle_filled(
-                Pos2::new(cx + 1.5, cy + 1.5),
-                r * 0.52,
+            draw_gradient_circle(
+                p,
+                Pos2::new(cx, cy),
+                r,
+                rgb_to_color32(md.c1, alpha),
                 rgb_to_color32(md.c2, alpha),
             );
-            if resp.clicked() {
+            if interactive && resp.clicked() {
                 self.mood = (*mid).to_string();
                 self.save_ui_prefs();
             }
         }
 
-        // 3. Center Dynamic Context Pill
+        // 3. Center Dynamic Context Pill — TRUE WINDOW CENTER aligned above Pebble!
         let ap = self.active_profile();
         let mitm = self.network.as_ref().map(|n| n.mitm).unwrap_or(false);
         let is_enc = ap.map(|x| x.meta.encrypted).unwrap_or(false);
@@ -1496,7 +1511,6 @@ impl AetherApp {
         let right_bound = mood_rect.left() - 12.0;
         let avail_w = (right_bound - left_bound).max(120.0);
 
-        let priv_gal = p.layout_no_wrap(priv_text, font_reg(12.0), pal.sub);
         let timer_gal = if self.running {
             Some(p.layout_no_wrap(
                 fmt_duration(self.running, self.connected_at),
@@ -1516,20 +1530,18 @@ impl AetherApp {
         } else {
             None
         };
+        let extra_w = timer_gal.as_ref().map(|g| 16.0 + g.size().x).unwrap_or(0.0)
+            + mitm_gal.as_ref().map(|g| 22.0 + g.size().x).unwrap_or(0.0);
+        let max_priv_w = (avail_w - 40.0 - extra_w).max(60.0);
+        let priv_gal = layout_single_line_ellipsis(p, &priv_text, font_reg(12.0), pal.sub, max_priv_w);
 
-        let mut pill_w = 13.0 + 7.0 + 7.0 + priv_gal.size().x + 13.0;
-        if let Some(ref tg) = timer_gal {
-            pill_w += 14.0 + tg.size().x;
-        }
-        if let Some(ref mg) = mitm_gal {
-            pill_w += 8.0 + mg.size().x + 14.0;
-        }
-        pill_w = pill_w.min(avail_w);
+        let pill_w = (13.0 + 14.0 + priv_gal.size().x + extra_w + 13.0).min(avail_w);
 
-        let center_x = ((left_bound + right_bound) * 0.5).clamp(
-            left_bound + pill_w * 0.5,
-            (right_bound - pill_w * 0.5).max(left_bound + pill_w * 0.5),
-        );
+        // Anchor directly to window center, clamping only if it would touch side controls
+        let min_cx = left_bound + pill_w * 0.5;
+        let max_cx = (right_bound - pill_w * 0.5).max(min_cx);
+        let center_x = rect.center().x.clamp(min_cx, max_cx);
+
         let pill_rect = Rect::from_center_size(
             Pos2::new(center_x, rect.center().y),
             Vec2::new(pill_w, 28.0),
@@ -1552,7 +1564,11 @@ impl AetherApp {
             pal.muted
         };
         if self.running && !is_warn {
-            p.circle_filled(Pos2::new(x + 3.5, pill_rect.center().y), 6.5, with_alpha(pal.accent, 55));
+            p.circle_filled(
+                Pos2::new(x + 3.5, pill_rect.center().y),
+                6.5,
+                with_alpha(pal.accent, 60),
+            );
         }
         p.circle_filled(Pos2::new(x + 3.5, pill_rect.center().y), 3.5, dot_col);
         x += 14.0;
@@ -1589,14 +1605,18 @@ impl AetherApp {
                 Pos2::new(x, pill_rect.center().y - 9.5),
                 Vec2::new(bw, 19.0),
             );
-            let bresp = ui.interact(brect, Id::new("mitm_toggle_btn"), Sense::click());
-            if bresp.hovered() {
+            let bresp = ui.interact(brect, Id::new("mitm_toggle_btn"), sense);
+            if interactive && bresp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             p.rect_filled(
                 brect,
                 CornerRadius::same(10),
-                if bresp.hovered() { pal.well_hover } else { pal.well },
+                if interactive && bresp.hovered() {
+                    pal.well_hover
+                } else {
+                    pal.well
+                },
             );
             p.rect_stroke(
                 brect,
@@ -1612,7 +1632,7 @@ impl AetherApp {
                 mg,
                 pal.text,
             );
-            if bresp.clicked() {
+            if interactive && bresp.clicked() {
                 self.mitm_expanded = !self.mitm_expanded;
             }
         }
@@ -1713,8 +1733,8 @@ impl AetherApp {
             egui::Frame::NONE
                 .fill(pal.err_bg)
                 .stroke(st(1.0, pal.err_border))
-                .corner_radius(CornerRadius::same(16))
-                .inner_margin(egui::Margin::symmetric(14, 9))
+                .corner_radius(CornerRadius::same(14))
+                .inner_margin(egui::Margin::symmetric(14, 7))
                 .show(ui, |ui| {
                     ui.set_width((width - 28.0).max(200.0));
                     ui.horizontal(|ui| {
@@ -1747,25 +1767,27 @@ impl AetherApp {
     fn draw_pebble_and_hero(&mut self, ui: &mut Ui, stage_rect: Rect, pal: &Palette) {
         let t = strings(&self.locale);
         let cx = stage_rect.center().x;
+        let interactive = !self.drawer_open;
+        let sense = if interactive { Sense::click() } else { Sense::hover() };
 
-        // 1. Living Organic Morphing Pebble (GPU SDF Shader + Crisp Vector Emblem)
+        // 1. Living Organic Morphing Pebble (280x280 GPU SDF Shader + Crisp Vector Emblem)
         let pebble_box = Rect::from_center_size(
             Pos2::new(
                 cx + self.pebble_x.value,
-                stage_rect.top() + 94.0 + self.pebble_y.value,
+                stage_rect.top() + 86.0 + self.pebble_y.value,
             ),
-            Vec2::splat(252.0),
+            Vec2::splat(280.0),
         );
         let hit_rect = Rect::from_center_size(pebble_box.center(), Vec2::splat(154.0));
-        let resp = ui.interact(hit_rect, Id::new("solstice_pebble"), Sense::click());
+        let resp = ui.interact(hit_rect, Id::new("solstice_pebble"), sense);
 
-        let hovered = resp.hovered();
-        let pressed = resp.is_pointer_button_down_on();
+        let hovered = interactive && resp.hovered();
+        let pressed = interactive && resp.is_pointer_button_down_on();
         if hovered {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         let target_scale = if pressed {
-            0.935
+            0.94
         } else if hovered {
             1.028
         } else {
@@ -1803,38 +1825,48 @@ impl AetherApp {
                 callback: Arc::new(cb),
             });
         } else {
-            p.circle_filled(pebble_box.center(), 74.0 * self.pebble_scale.value, pal.pillow_bg);
+            p.circle_filled(
+                pebble_box.center(),
+                74.0 * self.pebble_scale.value,
+                pal.pillow_bg,
+            );
         }
 
-        // Crisp Anti-Aliased Solstice Triple-Arc Emblem inside Pebble
+        // Crisp Anti-Aliased Solstice Triple-Arc Emblem inside Pebble (opens top-right, rounded caps!)
         let pc = pebble_box.center();
         let s = self.pebble_scale.value;
         let emblem_center = pc + Vec2::new(0.0, -24.0 * s);
         let emblem_col = lerp_color(pal.text, pal.accent, self.smooth_up);
-        let outer_alpha = (130.0 + 125.0 * self.smooth_up) as u8;
-        let inner_alpha = (85.0 + 145.0 * self.smooth_up) as u8;
-        draw_arc(
+        let outer_alpha = (135.0 + 120.0 * self.smooth_up) as u8;
+        let inner_alpha = (90.0 + 145.0 * self.smooth_up) as u8;
+        draw_rounded_arc(
             p,
             emblem_center,
-            12.0 * s,
-            std::f32::consts::FRAC_PI_2 * 3.0,
+            11.8 * s,
+            0.0,
             std::f32::consts::TAU * 0.75,
-            24,
-            st(1.8, with_alpha(emblem_col, outer_alpha)),
+            28,
+            1.75,
+            with_alpha(emblem_col, outer_alpha),
         );
-        draw_arc(
+        draw_rounded_arc(
             p,
             emblem_center,
             6.8 * s,
-            std::f32::consts::FRAC_PI_2 * 3.0,
+            0.0,
             std::f32::consts::TAU * 0.75,
-            20,
-            st(1.7, with_alpha(emblem_col, inner_alpha)),
+            22,
+            1.65,
+            with_alpha(emblem_col, inner_alpha),
         );
         p.circle_filled(
             emblem_center,
-            2.6 * s,
-            lerp_color(pal.muted, pal.accent, self.smooth_up.max(self.smooth_busy * 0.8)),
+            2.5 * s,
+            lerp_color(
+                pal.muted,
+                pal.accent,
+                self.smooth_up.max(self.smooth_busy * 0.8),
+            ),
         );
 
         let status_word = if self.busy {
@@ -1852,27 +1884,27 @@ impl AetherApp {
             t.touch_connect
         };
         p.text(
-            pc + Vec2::new(0.0, 9.0 * s),
+            pc + Vec2::new(0.0, 8.0 * s),
             Align2::CENTER_CENTER,
             status_word,
             font_semi(14.5),
             pal.text,
         );
         p.text(
-            pc + Vec2::new(0.0, 27.0 * s),
+            pc + Vec2::new(0.0, 26.0 * s),
             Align2::CENTER_CENTER,
             sub_word,
-            font_mono(10.0),
+            font_reg(10.5),
             pal.sub,
         );
 
-        if resp.clicked() {
+        if interactive && resp.clicked() {
             let ctx = ui.ctx().clone();
             self.trigger_toggle(&ctx);
         }
 
         // 2. Hero Node Title & Live IP / Ping Pills
-        let title_y = stage_rect.top() + 194.0;
+        let title_y = stage_rect.top() + 188.0;
         let node_name = self
             .active_profile()
             .map(|x| x.name.as_str())
@@ -1913,10 +1945,13 @@ impl AetherApp {
                 Pos2::new(start_x, pills_y - 12.0),
                 Vec2::new(ip_w, 24.0),
             );
-            let ip_resp = ui
-                .interact(ip_rect, Id::new("exit_ip_pill"), Sense::click())
-                .on_hover_text(t.ip_copy_tip);
-            if ip_resp.hovered() {
+            let ip_resp = ui.interact(ip_rect, Id::new("exit_ip_pill"), sense);
+            let ip_resp = if interactive {
+                ip_resp.on_hover_text(t.ip_copy_tip)
+            } else {
+                ip_resp
+            };
+            if interactive && ip_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             self.paint_pillow(
@@ -1924,7 +1959,7 @@ impl AetherApp {
                 ip_rect,
                 12.0,
                 pal,
-                Some(if ip_resp.hovered() {
+                Some(if interactive && ip_resp.hovered() {
                     pal.accent
                 } else {
                     pal.border_strong
@@ -1943,7 +1978,7 @@ impl AetherApp {
                 ip_gal,
                 pal.text,
             );
-            if ip_resp.clicked() {
+            if interactive && ip_resp.clicked() {
                 self.copy_async(self.exit_ip.clone());
                 self.ip_copied_until = Some(Instant::now() + Duration::from_millis(1400));
             }
@@ -1969,8 +2004,8 @@ impl AetherApp {
                 Pos2::new(cx, pills_y + 2.0),
                 Vec2::new(cta_gal.size().x + 30.0, 28.0),
             );
-            let cta_resp = ui.interact(cta_rect, Id::new("empty_cta_btn"), Sense::click());
-            if cta_resp.hovered() {
+            let cta_resp = ui.interact(cta_rect, Id::new("empty_cta_btn"), sense);
+            if interactive && cta_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             p.rect_filled(cta_rect, CornerRadius::same(14), pal.accent);
@@ -1982,7 +2017,7 @@ impl AetherApp {
                 cta_gal,
                 pal.on_accent,
             );
-            if cta_resp.clicked() {
+            if interactive && cta_resp.clicked() {
                 self.drawer_open = true;
                 self.import_open = true;
             }
@@ -2008,7 +2043,7 @@ impl AetherApp {
         // 3. Live Speed Telemetry Pillow + Retina Dual-Curve Sparkline
         let sp_w = stage_rect.width().min(640.0);
         let sp_rect = Rect::from_center_size(
-            Pos2::new(cx, (pills_y + 58.0).min(stage_rect.bottom() - 36.0)),
+            Pos2::new(cx, (pills_y + 56.0).min(stage_rect.bottom() - 36.0)),
             Vec2::new(sp_w, 66.0),
         );
         self.paint_pillow(
@@ -2038,7 +2073,7 @@ impl AetherApp {
             Pos2::new(lx, sp_rect.center().y + 2.0),
             Align2::LEFT_CENTER,
             fmt_speed(self.running, self.down_bps),
-            font_mono(15.0),
+            font_semi(15.5),
             dim_text,
         );
         let down_sub = if self.running {
@@ -2068,7 +2103,7 @@ impl AetherApp {
             Pos2::new(rx, sp_rect.center().y + 2.0),
             Align2::RIGHT_CENTER,
             fmt_speed(self.running, self.up_bps),
-            font_mono(15.0),
+            font_semi(15.5),
             dim_text,
         );
         let up_sub = if self.running {
@@ -2095,6 +2130,15 @@ impl AetherApp {
     }
 
     fn draw_sparkline(&self, painter: &egui::Painter, rect: Rect, pal: &Palette) {
+        if !self.running {
+            let y = rect.bottom() - 5.0;
+            let muted = with_alpha(pal.text, if pal.light > 0.5 { 36 } else { 32 });
+            painter.line_segment(
+                [Pos2::new(rect.left(), y), Pos2::new(rect.right(), y)],
+                st(1.4, muted),
+            );
+            return;
+        }
         let mut max_peak = 256.0 * 1024.0_f32;
         for &v in &self.hist_down {
             if v > max_peak {
@@ -2107,24 +2151,22 @@ impl AetherApp {
             }
         }
         let max_val = max_peak * 1.18;
-        let muted_line = with_alpha(pal.text, 34);
 
         let plot = |arr: &VecDeque<f32>, stroke_col: Color32, fill_alpha: u8, lw: f32| {
             let n = arr.len();
             if n < 2 {
                 return;
             }
-            let pad = 3.0;
+            let pad = 4.0;
             let span = (rect.height() - pad * 2.0).max(1.0);
             let step = rect.width() / (n - 1) as f32;
 
-            // Smooth subdivided Catmull-Rom points
             let raw: Vec<Pos2> = arr
                 .iter()
                 .enumerate()
                 .map(|(i, &v)| {
                     let x = rect.left() + i as f32 * step;
-                    let norm = if self.running { (v / max_val).clamp(0.0, 1.0) } else { 0.0 };
+                    let norm = (v / max_val).clamp(0.0, 1.0);
                     let y = rect.bottom() - pad - norm * span;
                     Pos2::new(x, y)
                 })
@@ -2152,7 +2194,7 @@ impl AetherApp {
             }
             pts.push(*raw.last().unwrap());
 
-            if self.running && fill_alpha > 0 {
+            if fill_alpha > 0 {
                 let mut mesh = Mesh::default();
                 let top_c = with_alpha(stroke_col, fill_alpha);
                 let bot_c = with_alpha(stroke_col, 0);
@@ -2167,10 +2209,7 @@ impl AetherApp {
                 }
                 painter.add(Shape::mesh(mesh));
             }
-            painter.add(Shape::line(
-                pts,
-                st(lw, if self.running { stroke_col } else { muted_line }),
-            ));
+            painter.add(Shape::line(pts, st(lw, stroke_col)));
         };
 
         plot(&self.hist_up, pal.c2, 36, 1.4);
@@ -2180,12 +2219,11 @@ impl AetherApp {
     fn draw_bottom_dock(&mut self, ui: &mut Ui, dock_rect: Rect, pal: &Palette) {
         let t = strings(&self.locale);
         let p = ui.painter();
+        let interactive = !self.drawer_open;
+        let sense = if interactive { Sense::click() } else { Sense::hover() };
 
         // 1. 6-Protocol Liquid Spring Ribbon
-        let ribbon_rect = Rect::from_min_size(
-            dock_rect.min,
-            Vec2::new(dock_rect.width(), 50.0),
-        );
+        let ribbon_rect = Rect::from_min_size(dock_rect.min, Vec2::new(dock_rect.width(), 50.0));
         self.paint_pillow(p, ribbon_rect, 19.0, pal, Some(pal.border_strong));
 
         let inner = ribbon_rect.shrink(5.0);
@@ -2195,12 +2233,14 @@ impl AetherApp {
             Pos2::new(slider_x, inner.top()),
             Vec2::new(col_w, inner.height()),
         );
-        // Accent glow under liquid spring slider
-        p.rect_filled(
-            slider_rect.translate(Vec2::new(0.0, 3.0)).expand(1.5),
-            CornerRadius::same(15),
-            with_alpha(pal.accent, 60),
-        );
+        // True soft feathered accent glow shadow under active slider pill
+        let slider_glow = Shadow {
+            offset: [0, 4],
+            blur: 16,
+            spread: 0,
+            color: with_alpha(pal.accent, if pal.light > 0.5 { 68 } else { 80 }),
+        };
+        p.add(slider_glow.as_shape(slider_rect, CornerRadius::same(13)));
         p.rect_filled(slider_rect, CornerRadius::same(13), pal.accent);
 
         for (i, proto) in PROTO_ORDER.iter().enumerate() {
@@ -2208,14 +2248,13 @@ impl AetherApp {
                 Pos2::new(inner.left() + i as f32 * col_w, inner.top()),
                 Vec2::new(col_w, inner.height()),
             );
-            let resp = ui.interact(cell, Id::new(("proto_tab", i)), Sense::click());
-            if resp.hovered() {
+            let resp = ui.interact(cell, Id::new(("proto_tab", i)), sense);
+            if interactive && resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            // Smooth visual crossfade as spring glides across slots!
             let prox = (1.0 - (self.proto_spring.value - i as f32).abs()).clamp(0.0, 1.0);
             let name_col = lerp_color(pal.text, pal.on_accent, prox);
-            let tag_col = lerp_color(pal.muted, with_alpha(pal.on_accent, 210), prox);
+            let tag_col = lerp_color(pal.muted, with_alpha(pal.on_accent, 215), prox);
             p.text(
                 Pos2::new(cell.center().x, cell.center().y - 6.5),
                 Align2::CENTER_CENTER,
@@ -2230,7 +2269,7 @@ impl AetherApp {
                 font_mono(9.8),
                 tag_col,
             );
-            if resp.clicked() && self.selected_proto != *proto {
+            if interactive && resp.clicked() && self.selected_proto != *proto {
                 self.selected_proto = (*proto).to_string();
                 self.save_ui_prefs();
                 if self.running {
@@ -2265,20 +2304,24 @@ impl AetherApp {
             Pos2::new(sw_inner.left() + half_w, sw_inner.top()),
             Vec2::new(half_w, sw_inner.height()),
         );
-        let tun_resp = ui.interact(tun_cell, Id::new("mode_tun_btn"), Sense::click());
-        let proxy_resp = ui.interact(proxy_cell, Id::new("mode_proxy_btn"), Sense::click());
-        if tun_resp.hovered() || proxy_resp.hovered() {
+        let tun_resp = ui.interact(tun_cell, Id::new("mode_tun_btn"), sense);
+        let proxy_resp = ui.interact(proxy_cell, Id::new("mode_proxy_btn"), sense);
+        if interactive && (tun_resp.hovered() || proxy_resp.hovered()) {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
-        let tun_col = lerp_color(pal.sub, pal.on_accent, (1.0 - self.mode_spring.value).clamp(0.0, 1.0));
+        let tun_col = lerp_color(
+            pal.sub,
+            pal.on_accent,
+            (1.0 - self.mode_spring.value).clamp(0.0, 1.0),
+        );
         let proxy_col = lerp_color(pal.sub, pal.on_accent, self.mode_spring.value.clamp(0.0, 1.0));
         p.text(tun_cell.center(), Align2::CENTER_CENTER, t.tun_btn, font_semi(11.5), tun_col);
         p.text(proxy_cell.center(), Align2::CENTER_CENTER, t.proxy_btn, font_semi(11.5), proxy_col);
-        if tun_resp.clicked() {
+        if interactive && tun_resp.clicked() {
             let ctx = ui.ctx().clone();
             self.trigger_set_tun(&ctx, true);
         }
-        if proxy_resp.clicked() {
+        if interactive && proxy_resp.clicked() {
             let ctx = ui.ctx().clone();
             self.trigger_set_tun(&ctx, false);
         }
@@ -2293,17 +2336,27 @@ impl AetherApp {
             };
             let gal = p.layout_no_wrap(lbl.into(), font_semi(11.5), pal.text);
             let r = Rect::from_min_size(Pos2::new(cur_x, row_y), Vec2::new(gal.size().x + 26.0, row_h));
-            let resp = ui.interact(r, Id::new("setup_tun_btn"), Sense::click());
-            if resp.hovered() && !self.busy {
+            let resp = ui.interact(r, Id::new("setup_tun_btn"), sense);
+            if interactive && resp.hovered() && !self.busy {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            self.paint_pillow(p, r, 17.0, pal, Some(if resp.hovered() { pal.accent } else { pal.border_strong }));
+            self.paint_pillow(
+                p,
+                r,
+                17.0,
+                pal,
+                Some(if interactive && resp.hovered() {
+                    pal.accent
+                } else {
+                    pal.border_strong
+                }),
+            );
             p.galley(
                 Pos2::new(r.center().x - gal.size().x * 0.5, r.center().y - gal.size().y * 0.5),
                 gal,
                 pal.text,
             );
-            if resp.clicked() && !self.busy {
+            if interactive && resp.clicked() && !self.busy {
                 let ctx = ui.ctx().clone();
                 self.trigger_install_tun(&ctx);
             }
@@ -2320,8 +2373,8 @@ impl AetherApp {
                 .unwrap_or(t.browser);
             let gal = p.layout_no_wrap(lbl.into(), font_semi(11.5), pal.accent);
             let r = Rect::from_min_size(Pos2::new(cur_x, row_y), Vec2::new(gal.size().x + 26.0, row_h));
-            let resp = ui.interact(r, Id::new("launch_browser_btn"), Sense::click());
-            if resp.hovered() {
+            let resp = ui.interact(r, Id::new("launch_browser_btn"), sense);
+            if interactive && resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             self.paint_pillow(p, r, 17.0, pal, Some(pal.accent));
@@ -2330,7 +2383,7 @@ impl AetherApp {
                 gal,
                 pal.accent,
             );
-            if resp.clicked() {
+            if interactive && resp.clicked() {
                 let ctx = ui.ctx().clone();
                 self.trigger_launch_browser(&ctx);
             }
@@ -2353,24 +2406,44 @@ impl AetherApp {
                     Pos2::new(dock_rect.right() - total_w, row_y),
                     Vec2::new(total_w, row_h),
                 );
-                let qresp = ui.interact(qr, Id::new("quota_pill_btn"), Sense::click());
-                if qresp.hovered() {
+                let qresp = ui.interact(qr, Id::new("quota_pill_btn"), sense);
+                if interactive && qresp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
-                self.paint_pillow(p, qr, 17.0, pal, Some(if qresp.hovered() { pal.border_strong } else { pal.border }));
+                self.paint_pillow(
+                    p,
+                    qr,
+                    17.0,
+                    pal,
+                    Some(if interactive && qresp.hovered() {
+                        pal.border_strong
+                    } else {
+                        pal.border
+                    }),
+                );
                 let mut qx = qr.left() + 14.0;
-                p.galley(Pos2::new(qx, qr.center().y - q_gal.size().y * 0.5), q_gal.clone(), pal.sub);
+                p.galley(
+                    Pos2::new(qx, qr.center().y - q_gal.size().y * 0.5),
+                    q_gal.clone(),
+                    pal.sub,
+                );
                 qx += q_gal.size().x + 9.0;
                 if has_total {
                     let tr = Rect::from_min_size(Pos2::new(qx, qr.center().y - 2.5), Vec2::new(track_w, 5.0));
                     p.rect_filled(tr, CornerRadius::same(3), pal.well);
-                    let fill_col = if pct >= 0.90 { pal.err } else if pct >= 0.75 { pal.warn } else { pal.c1 };
+                    let fill_col = if pct >= 0.90 {
+                        pal.err
+                    } else if pct >= 0.75 {
+                        pal.warn
+                    } else {
+                        pal.c1
+                    };
                     let fr = Rect::from_min_size(tr.min, Vec2::new((track_w * pct).max(2.0), 5.0));
                     p.rect_filled(fr, CornerRadius::same(3), fill_col);
                     qx += track_w + 9.0;
                 }
                 p.galley(Pos2::new(qx, qr.center().y - e_gal.size().y * 0.5), e_gal, pal.muted);
-                if qresp.clicked() {
+                if interactive && qresp.clicked() {
                     self.drawer_open = true;
                 }
             }
@@ -2386,15 +2459,20 @@ impl AetherApp {
         let sheet_w = (screen.width() * 0.86).min(354.0);
         let slide_x = screen.right() - sheet_w * dt_val.clamp(0.0, 1.05);
 
-        // Backdrop scrim (captures clicks outside drawer to close cleanly)
+        // Backdrop scrim (captures clicks outside drawer)
         egui::Area::new(Id::new("drawer_backdrop_area"))
-            .order(Order::Foreground)
+            .order(Order::Middle)
             .fixed_pos(screen.min)
             .interactable(self.drawer_open)
             .show(ctx, |ui| {
                 let (r, resp) = ui.allocate_exact_size(screen.size(), Sense::click());
-                let scrim_alpha = ((if pal.light > 0.5 { 55.0 } else { 115.0 }) * dt_val.clamp(0.0, 1.0)) as u8;
-                ui.painter().rect_filled(r, 0.0, Color32::from_rgba_unmultiplied(4, 5, 8, scrim_alpha));
+                let scrim_alpha =
+                    ((if pal.light > 0.5 { 62.0 } else { 125.0 }) * dt_val.clamp(0.0, 1.0)) as u8;
+                ui.painter().rect_filled(
+                    r,
+                    0.0,
+                    Color32::from_rgba_unmultiplied(4, 5, 8, scrim_alpha),
+                );
                 if resp.clicked() {
                     if let Some(pos) = resp.interact_pointer_pos() {
                         if pos.x < slide_x {
@@ -2404,18 +2482,25 @@ impl AetherApp {
                 }
             });
 
-        // Sliding Sheet
+        // Sliding Sheet (Order::Foreground so tooltips cleanly appear above it!)
         egui::Area::new(Id::new("drawer_sheet_area"))
-            .order(Order::Tooltip)
+            .order(Order::Foreground)
             .fixed_pos(Pos2::new(slide_x, screen.top()))
             .show(ctx, |ui| {
                 let sheet_rect = Rect::from_min_size(
                     Pos2::new(slide_x, screen.top()),
                     Vec2::new(sheet_w, screen.height()),
                 );
-                let p = ui.painter();
-                p.rect_filled(sheet_rect, 0.0, pal.drawer_bg);
-                p.line_segment(
+                // Soft left drop shadow cast over stage
+                let sheet_shadow = Shadow {
+                    offset: [-8, 0],
+                    blur: 28,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, if pal.light > 0.5 { 36 } else { 110 }),
+                };
+                ui.painter().add(sheet_shadow.as_shape(sheet_rect, CornerRadius::ZERO));
+                ui.painter().rect_filled(sheet_rect, 0.0, pal.drawer_bg);
+                ui.painter().line_segment(
                     [sheet_rect.left_top(), sheet_rect.left_bottom()],
                     st(1.0, pal.border_strong),
                 );
@@ -2429,120 +2514,170 @@ impl AetherApp {
                 let ui = &mut child;
                 ui.set_clip_rect(sheet_rect);
 
-                // Header
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new(t.drawer_title).font(font_semi(14.5)).color(pal.text));
-                        let sub_line = if self.refreshing || self.importing {
-                            t.fetching.to_string()
-                        } else if self.subscription.is_empty() {
-                            t.no_sub_yet.to_string()
+                // 1. HEADER (exact fixed height 38px — zero text overlap with icon buttons!)
+                let (hdr_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(inner.width(), 38.0), Sense::hover());
+                let btns_w = 30.0 * 3.0 + 6.0 * 2.0; // 102px
+                let copy_max_w = (hdr_rect.width() - btns_w - 10.0).max(80.0);
+                {
+                    let hp = ui.painter();
+                    let title_gal = layout_single_line_ellipsis(
+                        hp,
+                        t.drawer_title,
+                        font_semi(14.5),
+                        pal.text,
+                        copy_max_w,
+                    );
+                    hp.galley(Pos2::new(hdr_rect.left(), hdr_rect.top() + 1.0), title_gal, pal.text);
+
+                    let sub_line = if self.refreshing || self.importing {
+                        t.fetching.to_string()
+                    } else if self.subscription.is_empty() {
+                        t.no_sub_yet.to_string()
+                    } else {
+                        let sync_t = format_sync_time(self.remote_at.as_deref());
+                        if sync_t.is_empty() {
+                            self.subscription.clone()
                         } else {
-                            let sync_t = format_sync_time(self.remote_at.as_deref());
-                            if sync_t.is_empty() {
-                                self.subscription.clone()
-                            } else {
-                                format!("{} · {}", self.subscription, sync_t)
-                            }
-                        };
-                        ui.label(RichText::new(sub_line).font(font_mono(10.5)).color(pal.muted));
-                    });
-                    ui.with_layout(Layout::right_to_left(Align::TOP), |ui| {
-                        if circle_icon_btn(ui, Id::new("drawer_close"), pal, t.close_tip, |p, c, col| {
-                            p.line_segment([c + Vec2::new(-4.0, -4.0), c + Vec2::new(4.0, 4.0)], st(1.6, col));
-                            p.line_segment([c + Vec2::new(4.0, -4.0), c + Vec2::new(-4.0, 4.0)], st(1.6, col));
-                        })
-                        .clicked()
-                        {
-                            self.drawer_open = false;
+                            format!("{} · {}", self.subscription, sync_t)
                         }
-                        if circle_icon_btn(ui, Id::new("drawer_add"), pal, t.add_tip, |p, c, col| {
-                            p.line_segment([c + Vec2::new(0.0, -5.0), c + Vec2::new(0.0, 5.0)], st(1.7, col));
-                            p.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)], st(1.7, col));
-                        })
-                        .clicked()
-                        {
-                            self.import_open = !self.import_open;
-                        }
-                        let spin = if self.refreshing { self.pebble_time * 6.5 } else { 0.0 };
-                        if circle_icon_btn(ui, Id::new("drawer_reload"), pal, t.refresh_tip, |p, c, col| {
-                            draw_arc(p, c, 5.2, spin, std::f32::consts::PI * 1.45, 16, st(1.6, col));
-                        })
-                        .clicked()
-                        {
-                            let c = ui.ctx().clone();
-                            self.trigger_refresh(&c);
-                        }
-                    });
-                });
+                    };
+                    let sub_gal = layout_single_line_ellipsis(
+                        hp,
+                        &sub_line,
+                        font_mono(10.5),
+                        pal.muted,
+                        copy_max_w,
+                    );
+                    hp.galley(Pos2::new(hdr_rect.left(), hdr_rect.top() + 22.0), sub_gal, pal.muted);
+                }
 
-                ui.add_space(10.0);
+                // Header right icon buttons placed cleanly at explicit rects
+                let cy = hdr_rect.top() + 16.0;
+                let close_r = Rect::from_center_size(Pos2::new(hdr_rect.right() - 15.0, cy), Vec2::splat(30.0));
+                let add_r = Rect::from_center_size(Pos2::new(close_r.left() - 21.0, cy), Vec2::splat(30.0));
+                let reload_r = Rect::from_center_size(Pos2::new(add_r.left() - 21.0, cy), Vec2::splat(30.0));
 
-                // Quota Detail Card
+                if circle_icon_at(ui, close_r, Id::new("drawer_close"), pal, t.close_tip, |p, c, col| {
+                    p.line_segment([c + Vec2::new(-4.0, -4.0), c + Vec2::new(4.0, 4.0)], st(1.6, col));
+                    p.line_segment([c + Vec2::new(4.0, -4.0), c + Vec2::new(-4.0, 4.0)], st(1.6, col));
+                })
+                .clicked()
+                {
+                    self.drawer_open = false;
+                }
+                if circle_icon_at(ui, add_r, Id::new("drawer_add"), pal, t.add_tip, |p, c, col| {
+                    p.line_segment([c + Vec2::new(0.0, -5.0), c + Vec2::new(0.0, 5.0)], st(1.7, col));
+                    p.line_segment([c + Vec2::new(-5.0, 0.0), c + Vec2::new(5.0, 0.0)], st(1.7, col));
+                })
+                .clicked()
+                {
+                    self.import_open = !self.import_open;
+                }
+                let spin = if self.refreshing { self.pebble_time * 6.5 } else { 0.0 };
+                if circle_icon_at(ui, reload_r, Id::new("drawer_reload"), pal, t.refresh_tip, |p, c, col| {
+                    draw_refresh_icon(p, c, 5.5, spin, col);
+                })
+                .clicked()
+                {
+                    let c = ui.ctx().clone();
+                    self.trigger_refresh(&c);
+                }
+
+                ui.add_space(12.0);
+
+                // 2. QUOTA DETAIL CARD (compact exact height — NEVER stretches vertically!)
                 if !self.subscription.is_empty() {
                     if let Some(info) = self.sub_info.clone() {
                         let (q_str, e_str, pct, has_total) = format_quota_info(&info, t);
-                        egui::Frame::NONE
-                            .fill(pal.well)
-                            .stroke(st(1.0, pal.border))
-                            .corner_radius(CornerRadius::same(14))
-                            .inner_margin(egui::Margin::symmetric(12, 10))
-                            .show(ui, |ui| {
-                                ui.set_width(inner.width() - 24.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(RichText::new(q_str).font(font_mono(11.5)).color(pal.text));
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        ui.label(RichText::new(e_str).font(font_mono(11.0)).color(pal.muted));
-                                    });
-                                });
-                                if has_total {
-                                    ui.add_space(5.0);
-                                    let (tr, _) = ui.allocate_exact_size(
-                                        Vec2::new(inner.width() - 24.0, 5.0),
-                                        Sense::hover(),
-                                    );
-                                    ui.painter().rect_filled(tr, CornerRadius::same(3), pal.border);
-                                    let fc = if pct >= 0.90 {
-                                        pal.err
-                                    } else if pct >= 0.75 {
-                                        pal.warn
-                                    } else {
-                                        pal.c1
-                                    };
-                                    let fr = Rect::from_min_size(tr.min, Vec2::new((tr.width() * pct).max(2.0), 5.0));
-                                    ui.painter().rect_filled(fr, CornerRadius::same(3), fc);
-                                }
-                                ui.add_space(5.0);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    let armed = self.confirm_clear_until.is_some();
-                                    let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
-                                    let resp = ui.add(
-                                        egui::Label::new(
-                                            RichText::new(lbl)
-                                                .font(font_reg(11.0))
-                                                .color(if armed { pal.err } else { pal.muted }),
-                                        )
-                                        .sense(Sense::click()),
-                                    );
-                                    if resp.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    if resp.clicked() {
-                                        if armed {
-                                            let c = ui.ctx().clone();
-                                            self.trigger_clear_sub(&c);
-                                        } else {
-                                            self.confirm_clear_until =
-                                                Some(Instant::now() + Duration::from_secs(3));
-                                        }
-                                    }
-                                });
-                            });
+                        let card_h = if has_total { 70.0 } else { 58.0 };
+                        let (card_rect, _) = ui.allocate_exact_size(
+                            Vec2::new(inner.width(), card_h),
+                            Sense::hover(),
+                        );
+                        {
+                            let cp = ui.painter();
+                            cp.rect_filled(card_rect, CornerRadius::same(14), pal.well);
+                            cp.rect_stroke(
+                                card_rect,
+                                CornerRadius::same(14),
+                                st(1.0, pal.border),
+                                StrokeKind::Inside,
+                            );
+                            cp.text(
+                                Pos2::new(card_rect.left() + 13.0, card_rect.top() + 17.0),
+                                Align2::LEFT_CENTER,
+                                q_str,
+                                font_mono(11.5),
+                                pal.text,
+                            );
+                            cp.text(
+                                Pos2::new(card_rect.right() - 13.0, card_rect.top() + 17.0),
+                                Align2::RIGHT_CENTER,
+                                e_str,
+                                font_mono(11.0),
+                                pal.muted,
+                            );
+                            if has_total {
+                                let tr = Rect::from_min_size(
+                                    Pos2::new(card_rect.left() + 13.0, card_rect.top() + 31.0),
+                                    Vec2::new(card_rect.width() - 26.0, 5.0),
+                                );
+                                cp.rect_filled(tr, CornerRadius::same(3), pal.border);
+                                let fc = if pct >= 0.90 {
+                                    pal.err
+                                } else if pct >= 0.75 {
+                                    pal.warn
+                                } else {
+                                    pal.c1
+                                };
+                                let fr = Rect::from_min_size(
+                                    tr.min,
+                                    Vec2::new((tr.width() * pct).max(2.0), 5.0),
+                                );
+                                cp.rect_filled(fr, CornerRadius::same(3), fc);
+                            }
+                        }
+                        let armed = self.confirm_clear_until.is_some();
+                        let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
+                        let lbl_gal = ui.painter().layout_no_wrap(
+                            lbl.into(),
+                            font_reg(11.0),
+                            if armed { pal.err } else { pal.muted },
+                        );
+                        let link_rect = Rect::from_min_size(
+                            Pos2::new(
+                                card_rect.right() - 13.0 - lbl_gal.size().x,
+                                card_rect.bottom() - 22.0,
+                            ),
+                            Vec2::new(lbl_gal.size().x, 16.0),
+                        );
+                        let lresp = ui.interact(link_rect, Id::new("clear_sub_link"), Sense::click());
+                        if lresp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let col = if armed || lresp.hovered() { pal.err } else { pal.muted };
+                        ui.painter().text(
+                            Pos2::new(link_rect.right(), link_rect.center().y),
+                            Align2::RIGHT_CENTER,
+                            lbl,
+                            font_reg(11.0),
+                            col,
+                        );
+                        if lresp.clicked() {
+                            if armed {
+                                let c = ui.ctx().clone();
+                                self.trigger_clear_sub(&c);
+                            } else {
+                                self.confirm_clear_until =
+                                    Some(Instant::now() + Duration::from_secs(3));
+                            }
+                        }
                         ui.add_space(10.0);
                     }
                 }
 
-                // Inline Import Sheet
+                // 3. INLINE IMPORT SHEET
                 if self.import_open {
                     egui::Frame::NONE
                         .fill(pal.well)
@@ -2551,7 +2686,11 @@ impl AetherApp {
                         .inner_margin(egui::Margin::symmetric(12, 10))
                         .show(ui, |ui| {
                             ui.set_width(inner.width() - 24.0);
-                            ui.label(RichText::new(t.import_label).font(font_semi(11.5)).color(pal.sub));
+                            ui.label(
+                                RichText::new(t.import_label)
+                                    .font(font_semi(11.5))
+                                    .color(pal.sub),
+                            );
                             ui.add_space(4.0);
                             let te_resp = ui.add(
                                 TextEdit::multiline(&mut self.import_text)
@@ -2567,22 +2706,36 @@ impl AetherApp {
                                 self.trigger_import(&c);
                             }
                             ui.add_space(6.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if pill_btn(ui, t.import_action, pal.accent, pal.on_accent, None).clicked() {
-                                    let c = ui.ctx().clone();
-                                    self.trigger_import(&c);
-                                }
-                                if pill_btn(ui, t.cancel_btn, pal.well, pal.text, Some(pal.border_strong)).clicked() {
-                                    self.import_open = false;
-                                }
-                            });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(inner.width() - 24.0, 26.0),
+                                Layout::right_to_left(Align::Center),
+                                |ui| {
+                                    if pill_btn(ui, t.import_action, pal.accent, pal.on_accent, None)
+                                        .clicked()
+                                    {
+                                        let c = ui.ctx().clone();
+                                        self.trigger_import(&c);
+                                    }
+                                    if pill_btn(
+                                        ui,
+                                        t.cancel_btn,
+                                        pal.well,
+                                        pal.text,
+                                        Some(pal.border_strong),
+                                    )
+                                    .clicked()
+                                    {
+                                        self.import_open = false;
+                                    }
+                                },
+                            );
                         });
                     ui.add_space(10.0);
                 }
 
-                // Scrollable Node List (leaves 42px for footer)
-                let footer_h = 38.0;
-                let list_h = (inner.bottom() - ui.cursor().top() - footer_h).max(80.0);
+                // 4. SCROLLABLE NODE LIST (fills exact remaining space above footer!)
+                let footer_h = 44.0;
+                let list_h = (inner.bottom() - ui.cursor().top() - footer_h).max(120.0);
                 let sel_id = self
                     .selected_id
                     .clone()
@@ -2608,24 +2761,37 @@ impl AetherApp {
                         } else {
                             for prof in &self.profiles {
                                 let is_sel = prof.id == sel_id;
-                                let is_conn = self.running && self.active_id.as_deref() == Some(prof.id.as_str());
+                                let is_conn = self.running
+                                    && self.active_id.as_deref() == Some(prof.id.as_str());
                                 let is_local = prof.source == "local";
-                                let row_w = inner.width() - 6.0;
+                                let row_w = inner.width() - 8.0;
                                 let del_w = if is_local { 32.0 } else { 0.0 };
                                 let main_w = (row_w - del_w).max(120.0);
 
                                 ui.horizontal(|ui| {
-                                    let (rect, resp) = ui.allocate_exact_size(Vec2::new(main_w, 48.0), Sense::click());
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(Vec2::new(main_w, 48.0), Sense::click());
                                     if resp.hovered() {
                                         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                                     }
                                     let rp = ui.painter();
-                                    let bg = if is_sel || resp.hovered() { pal.well } else { Color32::TRANSPARENT };
+                                    let bg = if is_sel {
+                                        pal.well_hover
+                                    } else if resp.hovered() {
+                                        pal.well
+                                    } else {
+                                        Color32::TRANSPARENT
+                                    };
                                     let bd = if is_sel { pal.accent } else { pal.border };
                                     rp.rect_filled(rect, CornerRadius::same(14), bg);
-                                    rp.rect_stroke(rect, CornerRadius::same(14), st(1.0, bd), StrokeKind::Inside);
+                                    rp.rect_stroke(
+                                        rect,
+                                        CornerRadius::same(14),
+                                        st(1.0, bd),
+                                        StrokeKind::Inside,
+                                    );
 
-                                    let dot_pos = Pos2::new(rect.left() + 15.0, rect.center().y);
+                                    let dot_pos = Pos2::new(rect.left() + 14.0, rect.center().y);
                                     let dot_col = if is_conn {
                                         pal.accent
                                     } else if is_sel {
@@ -2634,16 +2800,14 @@ impl AetherApp {
                                         pal.border_strong
                                     };
                                     if is_conn {
-                                        rp.circle_filled(dot_pos, 6.0, with_alpha(pal.accent, 55));
+                                        rp.circle_filled(dot_pos, 6.0, with_alpha(pal.accent, 60));
                                     }
                                     rp.circle_filled(dot_pos, 3.5, dot_col);
 
                                     let (tag_text, tag_accent) = node_tag_info(prof, t);
-                                    let tag_gal = rp.layout_no_wrap(
-                                        tag_text.into(),
-                                        font_mono(9.8),
-                                        if tag_accent { pal.accent } else { pal.sub },
-                                    );
+                                    let tag_col = if tag_accent { pal.accent } else { pal.sub };
+                                    let tag_gal =
+                                        rp.layout_no_wrap(tag_text.into(), font_mono(9.8), tag_col);
                                     let tag_w = tag_gal.size().x + 14.0;
                                     let tag_rect = Rect::from_min_size(
                                         Pos2::new(rect.right() - 10.0 - tag_w, rect.center().y - 9.0),
@@ -2656,20 +2820,24 @@ impl AetherApp {
                                             tag_rect.center().y - tag_gal.size().y * 0.5,
                                         ),
                                         tag_gal,
-                                        if tag_accent { pal.accent } else { pal.sub },
+                                        tag_col,
                                     );
 
-                                    let text_x = rect.left() + 28.0;
+                                    let text_x = rect.left() + 27.0;
                                     let max_tx = (tag_rect.left() - text_x - 8.0).max(40.0);
-                                    let name_gal = rp.layout(
-                                        prof.name.clone(),
+                                    let name_gal = layout_single_line_ellipsis(
+                                        rp,
+                                        &prof.name,
                                         font_semi(12.5),
                                         pal.text,
                                         max_tx,
                                     );
                                     rp.galley(Pos2::new(text_x, rect.top() + 8.0), name_gal, pal.text);
-                                    let sub_gal = rp.layout(
-                                        format!("{} · {}", prof.meta.proto, prof.domain),
+
+                                    let sub_str = format!("{} · {}", prof.meta.proto, prof.domain);
+                                    let sub_gal = layout_single_line_ellipsis(
+                                        rp,
+                                        &sub_str,
                                         font_mono(10.0),
                                         pal.muted,
                                         max_tx,
@@ -2681,8 +2849,13 @@ impl AetherApp {
                                     }
 
                                     if is_local
-                                        && icon_x_btn(ui, Id::new(("del_node", &prof.id)), pal, t.remove_node)
-                                            .clicked()
+                                        && icon_x_btn(
+                                            ui,
+                                            Id::new(("del_node", &prof.id)),
+                                            pal,
+                                            t.remove_node,
+                                        )
+                                        .clicked()
                                     {
                                         delete_node = Some(prof.id.clone());
                                     }
@@ -2707,10 +2880,13 @@ impl AetherApp {
                     self.trigger_remove_profile(&c, did);
                 }
 
-                // Drawer Footer pinned at bottom
-                let foot_top = inner.bottom() - 28.0;
+                // 5. DRAWER FOOTER pinned cleanly at bottom
+                let foot_top = inner.bottom() - 26.0;
                 ui.painter().line_segment(
-                    [Pos2::new(inner.left(), foot_top - 8.0), Pos2::new(inner.right(), foot_top - 8.0)],
+                    [
+                        Pos2::new(inner.left(), foot_top - 8.0),
+                        Pos2::new(inner.right(), foot_top - 8.0),
+                    ],
                     st(1.0, pal.border),
                 );
                 let foot_rect = Rect::from_min_max(Pos2::new(inner.left(), foot_top - 2.0), inner.max);
@@ -2877,21 +3053,151 @@ impl eframe::App for AetherApp {
 // HELPER DRAWING & FORMATTING FUNCTIONS
 // ============================================================================
 
-fn draw_arc(
+/// Smooth 135° diagonal gradient circle (matches CSS linear-gradient(135deg, c1, c2))
+fn draw_gradient_circle(
+    painter: &egui::Painter,
+    center: Pos2,
+    radius: f32,
+    c1: Color32,
+    c2: Color32,
+) {
+    let segs = 20usize;
+    let mut mesh = Mesh::default();
+    let mid = lerp_color(c1, c2, 0.5);
+    mesh.colored_vertex(center, mid);
+    for i in 0..=segs {
+        let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
+        let dx = a.cos();
+        let dy = a.sin();
+        let t = ((dx + dy) * 0.35355 + 0.5).clamp(0.0, 1.0);
+        mesh.colored_vertex(
+            Pos2::new(center.x + dx * radius, center.y + dy * radius),
+            lerp_color(c1, c2, t),
+        );
+    }
+    for i in 1..=segs as u32 {
+        mesh.add_triangle(0, i, i + 1);
+    }
+    painter.add(Shape::mesh(mesh));
+}
+
+/// Crisp anti-aliased arc with smooth rounded end caps
+fn draw_rounded_arc(
     painter: &egui::Painter,
     center: Pos2,
     radius: f32,
     start_angle: f32,
     sweep: f32,
     segments: usize,
-    stroke: Stroke,
+    width: f32,
+    color: Color32,
 ) {
     let mut pts = Vec::with_capacity(segments + 1);
     for i in 0..=segments {
         let a = start_angle + sweep * (i as f32 / segments as f32);
         pts.push(Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius));
     }
+    if let Some(&first) = pts.first() {
+        painter.circle_filled(first, width * 0.5, color);
+    }
+    if let Some(&last) = pts.last() {
+        painter.circle_filled(last, width * 0.5, color);
+    }
+    painter.add(Shape::line(pts, st(width, color)));
+}
+
+/// Crisp closed vector crescent moon icon (never uses opaque circle masks!)
+fn draw_crescent_moon(painter: &egui::Painter, center: Pos2, r: f32, stroke: Stroke) {
+    let mut pts = Vec::with_capacity(28);
+    let a0 = -0.22_f32;
+    let a1 = std::f32::consts::PI * 1.32;
+    for i in 0..=16 {
+        let a = a0 + (a1 - a0) * (i as f32 / 16.0);
+        pts.push(Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r));
+    }
+    let ic = center + Vec2::new(r * 0.52, -r * 0.44);
+    let ir = r * 0.84;
+    let p_start = *pts.last().unwrap();
+    let p_end = pts[0];
+    let b0 = (p_start.y - ic.y).atan2(p_start.x - ic.x);
+    let mut b1 = (p_end.y - ic.y).atan2(p_end.x - ic.x);
+    if b1 > b0 {
+        b1 -= std::f32::consts::TAU;
+    }
+    for i in 1..=10 {
+        let a = b0 + (b1 - b0) * (i as f32 / 10.0);
+        pts.push(Pos2::new(ic.x + a.cos() * ir, ic.y + a.sin() * ir));
+    }
+    pts.push(p_end);
     painter.add(Shape::line(pts, stroke));
+}
+
+/// Proper dual-arrow spinning refresh icon
+fn draw_refresh_icon(painter: &egui::Painter, center: Pos2, r: f32, angle: f32, col: Color32) {
+    for k in 0..2 {
+        let base = angle + k as f32 * std::f32::consts::PI;
+        let sweep = std::f32::consts::PI * 0.72;
+        draw_rounded_arc(painter, center, r, base, sweep, 10, 1.5, col);
+        let tip_a = base + sweep;
+        let tip = Pos2::new(center.x + tip_a.cos() * r, center.y + tip_a.sin() * r);
+        let tang = Vec2::new(-tip_a.sin(), tip_a.cos());
+        let rad = Vec2::new(tip_a.cos(), tip_a.sin());
+        painter.line_segment([tip, tip - tang * 3.0 + rad * 1.4], st(1.4, col));
+        painter.line_segment([tip, tip - tang * 2.2 - rad * 2.3], st(1.4, col));
+    }
+}
+
+/// Single-line text layout with clean ellipsis truncation (zero wrapping, zero overflow!)
+fn layout_single_line_ellipsis(
+    painter: &egui::Painter,
+    text: &str,
+    font: FontId,
+    color: Color32,
+    max_width: f32,
+) -> Arc<egui::Galley> {
+    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
+    if full.size().x <= max_width {
+        return full;
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let mut lo = 0usize;
+    let mut hi = chars.len();
+    while lo < hi {
+        let mid = (lo + hi + 1) / 2;
+        let mut s: String = chars[..mid].iter().collect();
+        s.push('…');
+        if painter.layout_no_wrap(s, font.clone(), color).size().x <= max_width {
+            lo = mid;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    let mut out: String = chars[..lo].iter().collect();
+    out.push('…');
+    painter.layout_no_wrap(out, font, color)
+}
+
+fn circle_icon_at<F: FnOnce(&egui::Painter, Pos2, Color32)>(
+    ui: &mut Ui,
+    rect: Rect,
+    id: Id,
+    pal: &Palette,
+    tip: &str,
+    draw_icon: F,
+) -> egui::Response {
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_text(tip);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    p.circle_filled(
+        rect.center(),
+        14.5,
+        if resp.hovered() { pal.well_hover } else { pal.well },
+    );
+    p.circle_stroke(rect.center(), 14.5, st(1.0, pal.border_strong));
+    draw_icon(p, rect.center(), if resp.hovered() { pal.text } else { pal.sub });
+    resp
 }
 
 fn pill_btn(
@@ -2961,25 +3267,6 @@ fn icon_x_btn(ui: &mut Ui, id: Id, pal: &Palette, tip: &str) -> egui::Response {
     ui.painter().line_segment([c + Vec2::new(-3.8, -3.8), c + Vec2::new(3.8, 3.8)], st(1.5, col));
     ui.painter().line_segment([c + Vec2::new(3.8, -3.8), c + Vec2::new(-3.8, 3.8)], st(1.5, col));
     let _ = id;
-    resp
-}
-
-fn circle_icon_btn<F: FnOnce(&egui::Painter, Pos2, Color32)>(
-    ui: &mut Ui,
-    _id: Id,
-    pal: &Palette,
-    tip: &str,
-    draw_icon: F,
-) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::click());
-    let resp = resp.on_hover_text(tip);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    let p = ui.painter();
-    p.circle_filled(rect.center(), 14.5, if resp.hovered() { pal.well_hover } else { pal.well });
-    p.circle_stroke(rect.center(), 14.5, st(1.0, pal.border_strong));
-    draw_icon(p, rect.center(), if resp.hovered() { pal.text } else { pal.sub });
     resp
 }
 

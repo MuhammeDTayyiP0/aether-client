@@ -40,72 +40,73 @@ void main() {
     float aspect = u_res.x / max(1.0, u_res.y);
     vec2 p = vec2((uv.x - 0.5) * aspect, uv.y - 0.5);
 
-    vec2 center = vec2((u_mouse.x - 0.5) * 0.09 * aspect, -0.10 + (u_mouse.y - 0.42) * 0.09);
+    vec2 center = vec2((u_mouse.x - 0.5) * 0.08 * aspect, -0.09 + (u_mouse.y - 0.42) * 0.08);
 
-    vec2 o0 = center + vec2(cos(u_time + u_shift) * 0.16 * aspect, sin(u_time * 0.9) * 0.12);
-    vec2 o1 = center + vec2(cos(u_time * 0.72 + 2.2) * 0.21 * aspect, sin(u_time * 0.82 + 1.1) * 0.14);
-    vec2 o2 = center + vec2(sin(u_time * 1.08 + 4.1) * 0.14 * aspect, cos(u_time * 0.63) * 0.13);
+    // Three richly separated drifting Solstice silk orbs (c1 primary, c2 warm contrast, c3 soft mist)
+    vec2 o0 = center + vec2(cos(u_time + u_shift) * 0.22 * aspect, sin(u_time * 0.85) * 0.14);
+    vec2 o1 = center + vec2(cos(u_time * 0.72 + 2.35) * 0.26 * aspect, sin(u_time * 0.78 + 1.15) * 0.16);
+    vec2 o2 = center + vec2(sin(u_time * 1.04 + 4.2) * 0.19 * aspect, cos(u_time * 0.62) * 0.15);
 
-    float d0 = length(p - o0) / (0.48 * aspect);
-    float d1 = length(p - o1) / (0.42 * aspect);
-    float d2 = length(p - o2) / (0.38 * aspect);
+    float d0 = length(p - o0) / (0.44 * aspect);
+    float d1 = length(p - o1) / (0.38 * aspect);
+    float d2 = length(p - o2) / (0.34 * aspect);
 
-    float g0 = exp(-d0 * d0 * 2.55);
-    float g1 = exp(-d1 * d1 * 2.65);
-    float g2 = exp(-d2 * d2 * 2.80);
+    float g0 = exp(-d0 * d0 * 2.85);
+    float g1 = exp(-d1 * d1 * 2.95);
+    float g2 = exp(-d2 * d2 * 3.10);
 
     vec3 col = u_bg;
 
-    // Dark velvet atmospheric bloom
-    vec3 aura_dark = (u_c1 * g0 + u_c2 * g1 + u_c3 * g2) * u_intensity * 1.18;
-    vec3 col_dark = 1.0 - (1.0 - col) * (1.0 - clamp(aura_dark, 0.0, 0.92));
+    // Dark Velvet Dusk: soft luminous screen-blend with crisp chromatic depth
+    vec3 aura_dark = (u_c1 * g0 * 1.05 + u_c2 * g1 * 0.95 + u_c3 * g2 * 0.80) * u_intensity * 1.25;
+    vec3 col_dark = 1.0 - (1.0 - col) * (1.0 - clamp(aura_dark, 0.0, 0.88));
 
-    // Light porcelain watercolor wash
-    float w0 = clamp(g0 * u_intensity * 0.85, 0.0, 0.42);
-    float w1 = clamp(g1 * u_intensity * 0.78, 0.0, 0.38);
-    float w2 = clamp(g2 * u_intensity * 0.72, 0.0, 0.34);
+    // Light Morning Porcelain: airy warm silk wash
+    float w0 = clamp(g0 * u_intensity * 0.82, 0.0, 0.36);
+    float w1 = clamp(g1 * u_intensity * 0.74, 0.0, 0.32);
+    float w2 = clamp(g2 * u_intensity * 0.68, 0.0, 0.28);
     vec3 col_light = mix(col, u_c1, w0);
     col_light = mix(col_light, u_c2, w1);
     col_light = mix(col_light, u_c3, w2);
 
     col = mix(col_dark, col_light, u_is_light);
 
-    // Dual living speed-reactive silk light ribbons
+    // Dual living speed-reactive silk light ribbons when connecting/connected
     if (u_wave_alpha > 0.002) {
         float env = sin(clamp(uv.x, 0.0, 1.0) * 3.14159265);
         for (int k = 0; k < 2; k++) {
             float fk = float(k);
-            float base_y = 0.41 + fk * 0.065;
-            float wave_y = base_y + sin(uv.x * 4.0 + u_time * 1.38 + fk * 1.65) * u_wave_amp * env;
+            float base_y = 0.40 + fk * 0.065;
+            float wave_y = base_y + sin(uv.x * 3.9 + u_time * 1.35 + fk * 1.65) * u_wave_amp * env;
             float dist_px = abs(uv.y - wave_y) * u_res.y;
-            float core = exp(-dist_px * 0.65);
-            float halo = exp(-dist_px * 0.14) * 0.28;
+            float core = exp(-dist_px * 0.72);
+            float halo = exp(-dist_px * 0.16) * 0.24;
             vec3 wcol = (k == 0) ? u_c1 : u_c2;
             float alpha = (core + halo) * u_wave_alpha;
-            col = mix(col, wcol, clamp(alpha, 0.0, 0.75));
+            col = mix(col, wcol, clamp(alpha, 0.0, 0.72));
         }
     }
 
-    // Soft twinkling atmospheric light motes (22 procedural GPU particles)
+    // Soft twinkling atmospheric light motes
     if (u_mote_boost > 0.01) {
         float mote_sum = 0.0;
-        for (int i = 0; i < 22; i++) {
+        for (int i = 0; i < 24; i++) {
             float fi = float(i);
             float seed_x = hash21(vec2(fi * 1.17, 3.71));
             float seed_y = hash21(vec2(fi * 2.31, 7.13));
             float vx = (hash21(vec2(fi, 11.4)) - 0.5) * 0.018;
-            float vy = -0.014 - hash21(vec2(fi, 19.8)) * 0.022;
+            float vy = -0.015 - hash21(vec2(fi, 19.8)) * 0.022;
             vec2 mp = vec2(fract(seed_x + u_time * vx), fract(seed_y + u_time * vy));
             vec2 diff = (uv - mp) * u_res;
-            float r = 1.2 + hash21(vec2(fi, 29.2)) * 1.5;
+            float r = 1.1 + hash21(vec2(fi, 29.2)) * 1.4;
             float d = length(diff);
-            float twinkle = 0.55 + 0.45 * sin(u_time * 2.1 + fi * 1.9);
-            mote_sum += smoothstep(r + 1.1, 0.0, d) * twinkle;
+            float twinkle = 0.50 + 0.50 * sin(u_time * 2.1 + fi * 1.9);
+            mote_sum += smoothstep(r + 1.0, 0.0, d) * twinkle;
         }
-        col = mix(col, u_mote_col, clamp(mote_sum * u_mote_boost * 0.55, 0.0, 0.65));
+        col = mix(col, u_mote_col, clamp(mote_sum * u_mote_boost * 0.50, 0.0, 0.62));
     }
 
-    // Subtle filmic dither to eliminate 8-bit gradient banding on dark displays
+    // Sub-LSB filmic dither to eliminate 8-bit gradient banding
     float dither = (hash21(gl_FragCoord.xy + fract(u_time)) - 0.5) / 255.0;
     out_color = vec4(clamp(col + dither, 0.0, 1.0), 1.0);
 }
@@ -126,40 +127,48 @@ uniform float u_hover;
 uniform float u_scale;
 
 void main() {
-    // Centered local coordinates in [-1, 1] inside 260x260 shader box
+    // Centered local coordinates in [-1, 1] inside 280x280 shader box
     vec2 p = (vec2(v_uv.x, 1.0 - v_uv.y) - 0.5) * 2.0;
-    float px = 2.0 / 260.0;
+    float px = 2.0 / 280.0;
     float r_len = length(p);
     float ang = atan(p.y, p.x);
 
-    // Living organic morphing blob radius (pure GPU SDF — zero polygon edges!)
-    float morph_amp = mix(0.018, 0.028, max(u_up, u_busy));
-    float speed = mix(0.95, 1.75, u_up) + u_busy * 2.4;
+    // Edge fade so radial bloom/ripples vanish cleanly before box boundary (zero square clipping!)
+    float edge_fade = smoothstep(1.0, 0.80, max(abs(p.x), abs(p.y)));
+
+    // Subtle, graceful organic river-stone morphing (matches Solstice CSS 46%/54% curves!)
+    float morph_amp = mix(0.011, 0.018, max(u_up, u_busy));
+    float speed = mix(0.75, 1.35, u_up) + u_busy * 2.1;
     float deform =
         cos(2.0 * ang + u_time * speed) * morph_amp +
-        sin(3.0 * ang - u_time * speed * 0.78) * (morph_amp * 0.72) +
-        cos(4.0 * ang + u_time * 0.55) * (morph_amp * 0.35);
+        sin(3.0 * ang - u_time * speed * 0.72) * (morph_amp * 0.45);
 
-    float base_r = 0.575 * u_scale;
+    float base_r = 0.545 * u_scale;
     float blob_r = base_r + deform * u_scale;
     float sdf = r_len - blob_r;
 
     vec4 col = vec4(0.0);
 
-    // 1. Soft radial bloom halo behind pebble
-    float bloom_str = mix(0.11, 0.42, u_up) + u_busy * 0.22 + u_hover * 0.08;
-    float bloom = exp(-max(0.0, sdf) * 5.2) * bloom_str;
-    vec3 bloom_tint = mix(u_c1, u_c2, 0.35 + 0.35 * sin(ang + u_time * 0.8));
-    col.rgb += bloom_tint * bloom;
-    col.a = max(col.a, clamp(bloom * (1.0 - u_is_light * 0.35), 0.0, 0.85));
+    // 1. Soft ground shadow (offset slightly down) + mood-tinted ambient bloom when up/busy
+    vec2 sp = p - vec2(0.0, 0.055);
+    float shadow_d = max(0.0, length(sp) - blob_r * 0.96);
+    float shadow_a = exp(-shadow_d * 8.5) * mix(0.34, 0.11, u_is_light) * (1.0 - u_up * 0.55) * edge_fade;
+    col = vec4(vec3(0.0), shadow_a);
 
-    // 2. Three expanding silk ripple rings when connected
+    float bloom_str = mix(0.06, 0.42, u_up) + u_busy * 0.24 + u_hover * 0.08;
+    float bloom = exp(-max(0.0, sdf) * 6.5) * bloom_str * edge_fade;
+    vec3 bloom_tint = mix(u_c1, u_c2, 0.35 + 0.35 * sin(ang + u_time * 0.7));
+    float ba = clamp(bloom * mix(1.0, 0.55, u_is_light), 0.0, 0.85);
+    col.rgb = mix(col.rgb, bloom_tint, clamp(ba / max(0.001, col.a + ba), 0.0, 1.0));
+    col.a = clamp(col.a + ba * (1.0 - col.a), 0.0, 1.0);
+
+    // 2. Three concentric expanding silk ripple rings when connected
     if (u_up > 0.01) {
         for (int i = 0; i < 3; i++) {
-            float phase = fract(u_time * 0.28 + float(i) / 3.0);
-            float rr = mix(base_r * 0.92, 0.97, 1.0 - pow(1.0 - phase, 2.4));
-            float ring = exp(-abs(r_len - rr) / (px * 1.45));
-            float fade = (1.0 - phase) * (1.0 - phase) * 0.52 * u_up;
+            float phase = fract(u_time * 0.27 + float(i) / 3.0);
+            float rr = mix(base_r * 0.96, 0.93, 1.0 - pow(1.0 - phase, 2.2));
+            float ring = exp(-abs(r_len - rr) / (px * 1.4));
+            float fade = (1.0 - phase) * (1.0 - phase) * 0.50 * u_up * edge_fade;
             vec3 rcol = (i == 1) ? u_c2 : u_accent;
             float ra = ring * fade;
             col.rgb = mix(col.rgb, rcol, clamp(ra, 0.0, 1.0));
@@ -167,56 +176,58 @@ void main() {
         }
     }
 
-    // 3. Outer luminous orbital ring (ambient shimmer when idle/up, brisk comet arc when busy)
-    float orbit_r = blob_r + 0.044 * u_scale;
-    float orbit_d = abs(r_len - orbit_r);
-    float orbit_w = px * mix(1.35, 2.2, u_busy);
-    float orbit_mask = smoothstep(orbit_w * 2.2, 0.0, orbit_d);
-    float orbit_speed = mix(0.45, 1.05, u_up) + u_busy * 4.4;
-    float rel_ang = fract((ang - u_time * orbit_speed) / 6.2831853);
-    float tail = pow(rel_ang, mix(2.2, 4.5, u_busy));
-    float head = smoothstep(0.95, 1.0, rel_ang) * 0.6;
-    float orbit_vis = mix(0.20, 0.62, u_up) + u_busy * 0.85;
-    vec3 orbit_col = mix(u_c1, u_c2, rel_ang);
-    float oa = orbit_mask * (tail + head) * clamp(orbit_vis, 0.0, 1.0);
-    col.rgb = mix(col.rgb, orbit_col, clamp(oa, 0.0, 1.0));
-    col.a = clamp(col.a + oa, 0.0, 1.0);
+    // 3. Luminous orbital comet arc when connecting (busy) or subtle rim glint when connected
+    float orbit_vis = u_up * 0.45 + u_busy * 0.95;
+    if (orbit_vis > 0.01) {
+        float orbit_r = blob_r + 0.042 * u_scale;
+        float orbit_d = abs(r_len - orbit_r);
+        float orbit_w = px * mix(1.4, 2.3, u_busy);
+        float orbit_mask = smoothstep(orbit_w * 2.0, 0.0, orbit_d);
+        float orbit_speed = mix(0.8, 4.6, u_busy);
+        float rel_ang = fract((ang - u_time * orbit_speed) / 6.2831853);
+        float tail = pow(rel_ang, mix(2.0, 4.2, u_busy));
+        float head = smoothstep(0.95, 1.0, rel_ang) * 0.55;
+        vec3 orbit_col = mix(u_c1, u_c2, rel_ang);
+        float oa = orbit_mask * (tail + head) * clamp(orbit_vis, 0.0, 1.0) * edge_fade;
+        col.rgb = mix(col.rgb, orbit_col, clamp(oa, 0.0, 1.0));
+        col.a = clamp(col.a + oa, 0.0, 1.0);
+    }
 
-    // 4. Inner liquid-crystal velvety body
-    float body_mask = smoothstep(px * 1.3, -px * 1.3, sdf);
+    // 4. Inner velvety glass-porcelain body
+    float body_mask = smoothstep(px * 1.25, -px * 1.25, sdf);
     if (body_mask > 0.001) {
         vec2 local = p / max(0.001, base_r);
-        float light_spot = exp(-dot(local - vec2(-0.34, -0.36), local - vec2(-0.34, -0.36)) * 1.9);
+        float spot = exp(-dot(local - vec2(-0.34, -0.36), local - vec2(-0.34, -0.36)) * 1.65);
 
-        // Dark Velvet body
-        vec3 dark_base = mix(vec3(0.082, 0.090, 0.118), vec3(0.145, 0.155, 0.195), light_spot * 0.72);
-        vec3 dark_refract = mix(u_c1, u_c2, clamp(local.x * 0.5 + local.y * 0.4 + 0.5, 0.0, 1.0));
-        vec3 dark_up = mix(vec3(0.062, 0.070, 0.092), dark_refract, 0.28 + light_spot * 0.24) + vec3(0.20) * light_spot * 0.55;
-        vec3 body_dark = mix(dark_base, dark_up, u_up * 0.92 + u_busy * 0.30);
+        // Dark Velvet Dusk body (matches radial-gradient(circle at 32% 28%, rgba(255,255,255,0.09), rgba(22,24,30,0.92)))
+        vec3 dark_idle = mix(vec3(0.086, 0.094, 0.120), vec3(0.155, 0.165, 0.200), spot * 0.75);
+        vec3 dark_tint = mix(u_c1, u_c2, clamp(local.x * 0.45 + local.y * 0.45 + 0.5, 0.0, 1.0));
+        vec3 dark_up = mix(vec3(0.062, 0.072, 0.096), dark_tint, 0.26 + spot * 0.22) + vec3(0.18) * spot * 0.65;
+        vec3 body_dark = mix(dark_idle, dark_up, u_up * 0.95 + u_busy * 0.28);
 
-        // Light Porcelain body
-        vec3 light_base = mix(vec3(0.915, 0.900, 0.870), vec3(1.0, 1.0, 1.0), light_spot * 0.85);
-        vec3 light_refract = mix(u_c1, u_c2, clamp(local.x * 0.5 + local.y * 0.4 + 0.5, 0.0, 1.0));
-        vec3 light_up = mix(vec3(1.0), light_refract, 0.24 * (1.0 - light_spot * 0.55));
-        vec3 body_light = mix(light_base, light_up, u_up * 0.92 + u_busy * 0.25);
+        // Light Morning Porcelain body (matches radial-gradient(circle at 32% 28%, #ffffff, #eae6de))
+        vec3 light_idle = mix(vec3(0.925, 0.910, 0.880), vec3(1.0, 1.0, 1.0), spot * 0.92);
+        vec3 light_tint = mix(u_c1, u_c2, clamp(local.x * 0.45 + local.y * 0.45 + 0.5, 0.0, 1.0));
+        vec3 light_up = mix(vec3(1.0), light_tint, 0.24 * (1.0 - spot * 0.55));
+        vec3 body_light = mix(light_idle, light_up, u_up * 0.95 + u_busy * 0.22);
 
         vec3 body = mix(body_dark, body_light, u_is_light);
 
-        // Subtle inner rim specular highlight
-        float inner_rim = smoothstep(-0.08, 0.0, sdf) * smoothstep(0.01, -0.01, sdf);
+        // Soft inner top-left specular bevel
+        float inner_rim = smoothstep(-0.07, 0.0, sdf) * smoothstep(0.01, -0.01, sdf);
         float top_spec = clamp((-local.y * 0.65 - local.x * 0.35) * 0.7 + 0.35, 0.0, 1.0);
-        body += vec3(1.0) * inner_rim * top_spec * mix(0.18, 0.32, u_up);
+        body += vec3(1.0) * inner_rim * top_spec * mix(0.20, 0.45, u_is_light);
 
-        // Crisp outer rim border
-        float border_mask = smoothstep(px * 2.2, 0.0, abs(sdf));
-        vec3 idle_border = mix(vec3(1.0), vec3(0.15, 0.14, 0.12), u_is_light);
-        float idle_border_a = mix(0.18, 0.14, u_is_light) + u_hover * 0.12;
+        // Crisp 1.2px outer border
+        float border_mask = smoothstep(px * 1.9, 0.0, abs(sdf));
+        vec3 idle_border = mix(vec3(1.0), vec3(0.22, 0.20, 0.18), u_is_light);
+        float idle_border_a = mix(0.16, 0.14, u_is_light) + u_hover * 0.12;
         vec3 border_col = mix(idle_border, u_accent, clamp(u_up + u_busy, 0.0, 1.0));
-        float border_a = mix(idle_border_a, 0.92, clamp(u_up + u_busy, 0.0, 1.0));
+        float border_a = mix(idle_border_a, 0.94, clamp(u_up + u_busy, 0.0, 1.0));
 
         vec3 final_body = mix(body, border_col, border_mask * border_a);
         col.rgb = mix(col.rgb, final_body, body_mask);
-        col.a = mix(col.a, 0.96, body_mask);
+        col.a = mix(col.a, 0.97, body_mask);
     }
 
     out_color = vec4(col.rgb * col.a, col.a);

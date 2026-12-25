@@ -8,10 +8,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tauri::async_runtime::JoinHandle;
-use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
+use tokio::task::JoinHandle;
 use tokio::time::sleep;
 
 use crate::links::{
@@ -19,9 +18,13 @@ use crate::links::{
     fallback_candidates, is_reality, needs_xray, pick_profile, xray_pins, CoreConfigOpts,
     PKEXEC_AUTH_MARKER,
 };
-use crate::models::{Profile, StatusPayload, TrafficPayload, UplinkProxy, LOCAL_PORT};
-use crate::netprobe::{probe_exit_ip, probe_network, resolve_host_ipv4, warm_tls_cache};
-use crate::store::{data_path, load_store, mask_subscription, save_store_bg, write_atomic};
+use crate::models::{
+    Profile, StatusPayload, TrafficPayload, UplinkProxy, VlistPayload, LOCAL_PORT,
+};
+use crate::netprobe::{
+    probe_exit_ip, probe_network, pull_remote_subscription, resolve_host_ipv4, warm_tls_cache,
+};
+use crate::store::{data_path, load_store, mask_subscription, save_store, save_store_bg, write_atomic};
 use crate::sysproxy::{
     apply_system_proxy_async, clear_system_proxy, clear_system_proxy_async, detect_desktop_env,
     detect_uplink, system_proxy_support_info,
@@ -29,6 +32,23 @@ use crate::sysproxy::{
 
 const LINUX_SYSTEM_CORE: &str = "/usr/local/lib/aether/aether-core";
 const MAX_LOGS: usize = 200;
+
+pub fn app_version() -> &'static str {
+    option_env!("AETHER_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
+}
+
+#[derive(Debug, Clone)]
+pub enum AppEvent {
+    Status(StatusPayload),
+    Traffic(TrafficPayload),
+    Vlist(VlistPayload),
+    VlistError(String),
+    ShowWindow,
+    DisconnectFromTray,
+    QuitApp,
+}
+
+pub type EventSink = Arc<dyn Fn(AppEvent) + Send + Sync>;
 
 fn apply_no_window(cmd: &mut Command) -> &mut Command {
     #[cfg(target_os = "windows")]
@@ -56,6 +76,7 @@ pub struct CoreState {
     pub cached_core_ok: Option<bool>,
     pub cached_xray_ok: Option<bool>,
     pub cached_pw_core: Option<Option<PathBuf>>,
+    pub sink: Option<EventSink>,
 }
 
 impl Default for CoreState {
@@ -77,6 +98,7 @@ impl Default for CoreState {
             cached_core_ok: None,
             cached_xray_ok: None,
             cached_pw_core: None,
+            sink: None,
         }
     }
 }
@@ -91,6 +113,30 @@ impl CoreManager {
         Self {
             inner: Arc::new(Mutex::new(CoreState::default())),
         }
+    }
+
+    pub fn set_sink(&self, sink: EventSink) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.sink = Some(sink);
+        }
+    }
+
+    pub fn emit(&self, ev: AppEvent) {
+        let sink = self.inner.lock().ok().and_then(|s| s.sink.clone());
+        if let Some(f) = sink {
+            f(ev);
+        }
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.inner
+            .lock()
+            .map(|s| s.child.is_some())
+            .unwrap_or(false)
+    }
+
+    pub fn active_id(&self) -> Option<String> {
+        self.inner.lock().ok().and_then(|s| s.active_id.clone())
     }
 
     pub fn push_log(&self, tag: &str, msg: &str) {
@@ -114,7 +160,7 @@ impl CoreManager {
             .unwrap_or_default()
     }
 
-    pub fn resolve_bin(app: &AppHandle, base: &str) -> PathBuf {
+    pub fn resolve_bin(base: &str) -> PathBuf {
         let name = if cfg!(target_os = "windows") {
             format!("{base}.exe")
         } else {
@@ -128,28 +174,31 @@ impl CoreManager {
             "linux"
         };
 
-        if let Ok(res_dir) = app.path().resource_dir() {
-            let p1 = res_dir.join("resources").join("bin").join(os_dir).join(&name);
-            if p1.exists() {
-                return p1;
-            }
-            let p2 = res_dir.join("bin").join(os_dir).join(&name);
-            if p2.exists() {
-                return p2;
-            }
-            let p3 = res_dir.join("bin").join(&name);
-            if p3.exists() {
-                return p3;
-            }
-        }
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                let p = dir.join("resources").join("bin").join(os_dir).join(&name);
-                if p.exists() {
-                    return p;
+                // Portable / AppImage / NSIS side-by-side layout
+                for rel in [
+                    dir.join("resources").join("bin").join(os_dir).join(&name),
+                    dir.join("resources").join("bin").join(&name),
+                    dir.join("..").join("lib").join("aether-rs").join("resources").join("bin").join(os_dir).join(&name),
+                    dir.join("..").join("share").join("aether-rs").join("resources").join("bin").join(os_dir).join(&name),
+                    dir.join("..").join("resources").join("bin").join(os_dir).join(&name),
+                ] {
+                    if rel.exists() {
+                        return rel;
+                    }
                 }
             }
         }
+
+        #[cfg(target_os = "linux")]
+        {
+            let sys = PathBuf::from("/usr/lib/aether-rs/resources/bin/linux").join(&name);
+            if sys.exists() {
+                return sys;
+            }
+        }
+
         let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("resources")
             .join("bin")
@@ -161,7 +210,6 @@ impl CoreManager {
         // Fallback to parent Electron repo resources during local development
         let parent_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
-            .join("..")
             .join("resources")
             .join("bin")
             .join(os_dir)
@@ -169,14 +217,7 @@ impl CoreManager {
         if parent_repo.exists() {
             return parent_repo;
         }
-        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("..")
-            .join("..")
-            .join("aether-client")
-            .join("resources")
-            .join("bin")
-            .join(os_dir)
-            .join(&name)
+        dev
     }
 
     pub fn has_pkexec() -> bool {
@@ -188,15 +229,14 @@ impl CoreManager {
         Some(hex::encode(Sha256::digest(&bytes)))
     }
 
-    pub fn find_passwordless_tun_core(app: &AppHandle) -> Option<PathBuf> {
+    pub fn find_passwordless_tun_core() -> Option<PathBuf> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = app;
             None
         }
         #[cfg(target_os = "linux")]
         {
-            let bundled = Self::resolve_bin(app, "aether-core");
+            let bundled = Self::resolve_bin("aether-core");
             let bundled_hash = Self::sha256_file(&bundled);
             for cand in [PathBuf::from(LINUX_SYSTEM_CORE), bundled] {
                 if !cand.exists() {
@@ -218,10 +258,9 @@ impl CoreManager {
         }
     }
 
-    pub fn is_elevated(app: &AppHandle) -> bool {
+    pub fn is_elevated() -> bool {
         #[cfg(target_os = "windows")]
         {
-            let _ = app;
             let mut cmd = Command::new("fltmc");
             apply_no_window(&mut cmd);
             return cmd
@@ -236,11 +275,10 @@ impl CoreManager {
             if unsafe { libc::geteuid() } == 0 {
                 return true;
             }
-            return Self::find_passwordless_tun_core(app).is_some();
+            return Self::find_passwordless_tun_core().is_some();
         }
         #[cfg(not(any(target_os = "windows", target_os = "linux")))]
         {
-            let _ = app;
             false
         }
     }
@@ -252,13 +290,13 @@ impl CoreManager {
         }
     }
 
-    pub fn warm_caches(&self, app: &AppHandle) {
+    pub fn warm_caches(&self) {
         warm_tls_cache();
-        let elevated = Self::is_elevated(app);
+        let elevated = Self::is_elevated();
         let pkexec = Self::has_pkexec();
-        let core_ok = Self::resolve_bin(app, "aether-core").exists();
-        let xray_ok = Self::resolve_bin(app, "aether-xray").exists();
-        let pw_core = Self::find_passwordless_tun_core(app);
+        let core_ok = Self::resolve_bin("aether-core").exists();
+        let xray_ok = Self::resolve_bin("aether-xray").exists();
+        let pw_core = Self::find_passwordless_tun_core();
         if let Ok(mut st) = self.inner.lock() {
             st.cached_elevated = Some(elevated);
             st.cached_has_pkexec = Some(pkexec);
@@ -266,11 +304,11 @@ impl CoreManager {
             st.cached_xray_ok = Some(xray_ok);
             st.cached_pw_core = Some(pw_core);
         }
+        self.emit(AppEvent::Status(self.status_payload(None, None)));
     }
 
     pub fn status_payload(
         &self,
-        app: &AppHandle,
         last_error: Option<String>,
         connecting_note: Option<String>,
     ) -> StatusPayload {
@@ -305,10 +343,10 @@ impl CoreManager {
             })
             .unwrap_or((false, None, String::new(), 0, 0, false, None, None, None, None));
 
-        let elevated = c_elev.unwrap_or_else(|| Self::is_elevated(app));
+        let elevated = c_elev.unwrap_or_else(Self::is_elevated);
         let has_pkexec = c_pkexec.unwrap_or_else(Self::has_pkexec);
-        let core_ok = c_core.unwrap_or_else(|| Self::resolve_bin(app, "aether-core").exists());
-        let xray_ok = c_xray.unwrap_or_else(|| Self::resolve_bin(app, "aether-xray").exists());
+        let core_ok = c_core.unwrap_or_else(|| Self::resolve_bin("aether-core").exists());
+        let xray_ok = c_xray.unwrap_or_else(|| Self::resolve_bin("aether-xray").exists());
         if c_elev.is_none() || c_pkexec.is_none() || c_core.is_none() || c_xray.is_none() {
             if let Ok(mut st) = self.inner.lock() {
                 st.cached_elevated = Some(elevated);
@@ -332,7 +370,7 @@ impl CoreManager {
             },
             desktop_env: detect_desktop_env(),
             system_proxy: system_proxy_support_info(),
-            version: app.package_info().version.to_string(),
+            version: app_version().to_string(),
             exit_ip,
             latency_ms,
             connected_at,
@@ -351,7 +389,56 @@ impl CoreManager {
         }
     }
 
-    pub async fn stop_async(&self, app: Option<&AppHandle>) {
+    pub async fn pull_subscription(&self) -> Result<VlistPayload, String> {
+        let st = load_store();
+        let sub = st
+            .subscription
+            .ok_or_else(|| "Abonelik kodu girilmedi".to_string())?;
+        let (running, tun_active) = self
+            .inner
+            .lock()
+            .map(|s| (s.child.is_some(), s.tun_active))
+            .unwrap_or((false, false));
+        let via_local_vpn = running && !tun_active;
+        let uplink = if via_local_vpn {
+            Some(UplinkProxy {
+                server: "127.0.0.1".into(),
+                server_port: LOCAL_PORT,
+            })
+        } else {
+            tokio::task::spawn_blocking(detect_uplink)
+                .await
+                .ok()
+                .flatten()
+        };
+        let (remote, sub_info, net_info) =
+            pull_remote_subscription(&sub.url, uplink.as_ref(), via_local_vpn, app_version())
+                .await?;
+
+        let mut fresh = load_store();
+        let locals: Vec<Profile> = fresh
+            .profiles
+            .into_iter()
+            .filter(|p| p.source == "local")
+            .collect();
+        let mut merged = remote;
+        merged.extend(locals);
+        fresh.profiles = merged;
+        fresh.remote_at = Some(Utc::now().to_rfc3339());
+        fresh.sub_info = sub_info;
+        if let Some(n) = net_info {
+            fresh.network = Some(n);
+        }
+        save_store(&fresh)?;
+        Ok(VlistPayload {
+            profiles: fresh.profiles,
+            remote_at: fresh.remote_at,
+            network: fresh.network,
+            sub_info: fresh.sub_info,
+        })
+    }
+
+    pub async fn stop_async(&self, emit_status: bool) {
         let (mut child, pkexec, mut xray, task) = {
             let Ok(mut st) = self.inner.lock() else {
                 return;
@@ -390,12 +477,12 @@ impl CoreManager {
             .await;
         }
         clear_system_proxy_async().await;
-        if let Some(h) = app {
-            let _ = h.emit("status", self.status_payload(h, None, None));
+        if emit_status {
+            self.emit(AppEvent::Status(self.status_payload(None, None)));
         }
     }
 
-    pub fn stop_sync(&self, app: Option<&AppHandle>) {
+    pub fn stop_sync(&self) {
         let (mut child, pkexec, mut xray, task) = {
             let Ok(mut st) = self.inner.lock() else {
                 return;
@@ -418,9 +505,8 @@ impl CoreManager {
         }
         if let Some(ref mut c) = child {
             if pkexec {
-                // Dropping stdin signals pkexec wrapper to SIGTERM sing-box
                 drop(c.stdin.take());
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(220));
             }
             let _ = c.kill();
             let _ = c.wait();
@@ -430,9 +516,6 @@ impl CoreManager {
             let _ = x.wait();
         }
         clear_system_proxy();
-        if let Some(h) = app {
-            let _ = h.emit("status", self.status_payload(h, None, None));
-        }
     }
 
     fn alloc_port() -> Option<u16> {
@@ -469,21 +552,20 @@ impl CoreManager {
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 return Ok(());
             }
-            sleep(Duration::from_millis(25)).await;
+            sleep(Duration::from_millis(20)).await;
         }
         Err("cekirdek portu acilmadi".into())
     }
 
     fn spawn_traffic_monitor(
         &self,
-        app: AppHandle,
         api_port: u16,
         api_secret: String,
         connected_at: u64,
         tun: bool,
     ) {
         let mgr = self.clone();
-        let handle = tauri::async_runtime::spawn(async move {
+        let handle = tokio::spawn(async move {
             let mut total_up: u64 = 0;
             let mut total_down: u64 = 0;
 
@@ -500,7 +582,6 @@ impl CoreManager {
                     if stream.write_all(req.as_bytes()).await.is_ok() {
                         let mut reader = BufReader::new(stream);
                         let mut line = String::new();
-                        // Skip HTTP response headers
                         loop {
                             line.clear();
                             match reader.read_line(&mut line).await {
@@ -520,19 +601,17 @@ impl CoreManager {
                                     }
                                     if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
                                         let up = v.get("up").and_then(|x| x.as_u64()).unwrap_or(0);
-                                        let down = v.get("down").and_then(|x| x.as_u64()).unwrap_or(0);
+                                        let down =
+                                            v.get("down").and_then(|x| x.as_u64()).unwrap_or(0);
                                         total_up += up;
                                         total_down += down;
-                                        let _ = app.emit(
-                                            "traffic",
-                                            TrafficPayload {
-                                                up_bps: up,
-                                                down_bps: down,
-                                                total_up,
-                                                total_down,
-                                                connected_at,
-                                            },
-                                        );
+                                        mgr.emit(AppEvent::Traffic(TrafficPayload {
+                                            up_bps: up,
+                                            down_bps: down,
+                                            total_up,
+                                            total_down,
+                                            connected_at,
+                                        }));
                                     }
                                 }
                             }
@@ -541,15 +620,13 @@ impl CoreManager {
                 }
             }
 
-            // Linux TUN sysfs fallback if clash_api is unavailable
             #[cfg(target_os = "linux")]
             if tun {
                 let mut prev_rx: Option<u64> = None;
                 let mut prev_tx: Option<u64> = None;
                 loop {
                     sleep(Duration::from_secs(1)).await;
-                    let still_running = mgr.inner.lock().map(|s| s.child.is_some()).unwrap_or(false);
-                    if !still_running {
+                    if !mgr.is_running() {
                         break;
                     }
                     let rx = fs::read_to_string("/sys/class/net/aether-tun/statistics/rx_bytes")
@@ -564,16 +641,13 @@ impl CoreManager {
                             let down = t.saturating_sub(pt);
                             total_up += up;
                             total_down += down;
-                            let _ = app.emit(
-                                "traffic",
-                                TrafficPayload {
-                                    up_bps: up,
-                                    down_bps: down,
-                                    total_up,
-                                    total_down,
-                                    connected_at,
-                                },
-                            );
+                            mgr.emit(AppEvent::Traffic(TrafficPayload {
+                                up_bps: up,
+                                down_bps: down,
+                                total_up,
+                                total_down,
+                                connected_at,
+                            }));
                         }
                         prev_rx = Some(r);
                         prev_tx = Some(t);
@@ -590,7 +664,6 @@ impl CoreManager {
 
     async fn start_single_profile(
         &self,
-        app: &AppHandle,
         profile: &Profile,
         seq: u64,
         is_tun: bool,
@@ -618,9 +691,7 @@ impl CoreManager {
 
         let via_xray = needs_xray(&profile.outbound);
         let bypass_target = if is_tun {
-            uplink
-                .map(|u| u.server.as_str())
-                .unwrap_or(server)
+            uplink.map(|u| u.server.as_str()).unwrap_or(server)
         } else {
             ""
         };
@@ -703,7 +774,7 @@ impl CoreManager {
         }
 
         if !Self::is_port_free(LOCAL_PORT) {
-            self.stop_async(None).await;
+            self.stop_async(false).await;
             return Err(format!(
                 "Yerel proxy portu ({LOCAL_PORT}) başka bir uygulama tarafından kullanılıyor."
             ));
@@ -749,10 +820,10 @@ impl CoreManager {
         )?;
 
         let proc = if is_tun && use_pkexec {
-            let _ = app.emit(
-                "status",
-                self.status_payload(app, None, Some("Yönetici şifresi bekleniyor…".into())),
-            );
+            self.emit(AppEvent::Status(self.status_payload(
+                None,
+                Some("Yönetici şifresi bekleniyor…".into()),
+            )));
             let mut p = Command::new("pkexec")
                 .args(["sh", "-c", &build_pkexec_wrapper(), "_"])
                 .arg(core_bin)
@@ -763,7 +834,6 @@ impl CoreManager {
                 .spawn()
                 .map_err(|e| format!("pkexec baslatilamadi: {e}"))?;
 
-            // Wait for PKEXEC_AUTH_MARKER on stderr
             let stderr = p.stderr.take().ok_or("pkexec stderr alinamadi")?;
             let auth_ok = tokio::task::spawn_blocking(move || {
                 use std::io::BufRead;
@@ -792,17 +862,17 @@ impl CoreManager {
                 let _ = stdin.write_all(b"START\n");
                 let _ = stdin.flush();
             }
-            let _ = app.emit(
-                "status",
-                self.status_payload(app, None, Some("TUN arayüzü başlatılıyor…".into())),
-            );
+            self.emit(AppEvent::Status(self.status_payload(
+                None,
+                Some("TUN arayüzü başlatılıyor…".into()),
+            )));
             p
         } else {
             if is_tun {
-                let _ = app.emit(
-                    "status",
-                    self.status_payload(app, None, Some("TUN arayüzü başlatılıyor…".into())),
-                );
+                self.emit(AppEvent::Status(self.status_payload(
+                    None,
+                    Some("TUN arayüzü başlatılıyor…".into()),
+                )));
             }
             let mut ccmd = Command::new(core_bin);
             apply_no_window(&mut ccmd);
@@ -827,7 +897,7 @@ impl CoreManager {
         let mut exit_res = Err("tunel zaman asimi".to_string());
         for i in 0..4 {
             if self.current_seq() != seq {
-                self.stop_async(None).await;
+                self.stop_async(false).await;
                 return Err("iptal edildi".into());
             }
             match probe_exit_ip(true).await {
@@ -837,7 +907,7 @@ impl CoreManager {
                 }
                 Err(e) => exit_res = Err(e),
             }
-            sleep(Duration::from_millis(350 + i * 250)).await;
+            sleep(Duration::from_millis(300 + i * 220)).await;
         }
         let mut final_res = exit_res?;
 
@@ -845,19 +915,19 @@ impl CoreManager {
             let mut direct_ok = None;
             for i in 0..3 {
                 if self.current_seq() != seq {
-                    self.stop_async(None).await;
+                    self.stop_async(false).await;
                     return Err("iptal edildi".into());
                 }
                 if let Ok(r) = probe_exit_ip(false).await {
                     direct_ok = Some(r);
                     break;
                 }
-                sleep(Duration::from_millis(450 + i * 350)).await;
+                sleep(Duration::from_millis(400 + i * 300)).await;
             }
             if let Some(d) = direct_ok {
                 final_res = d;
             } else {
-                self.stop_async(None).await;
+                self.stop_async(false).await;
                 return Err("TUN arayüzünden internet trafiği geçmedi.".into());
             }
             clear_system_proxy_async().await;
@@ -875,9 +945,9 @@ impl CoreManager {
             st.connected_at = now_ms;
             st.active_id = Some(profile.id.clone());
         }
-        self.spawn_traffic_monitor(app.clone(), api_port, api_secret, now_ms, is_tun);
-        let payload = self.status_payload(app, None, Some(String::new()));
-        let _ = app.emit("status", &payload);
+        self.spawn_traffic_monitor(api_port, api_secret, now_ms, is_tun);
+        let payload = self.status_payload(None, Some(String::new()));
+        self.emit(AppEvent::Status(payload.clone()));
         Ok(payload)
     }
 
@@ -885,13 +955,8 @@ impl CoreManager {
         self.inner.lock().map(|s| s.connect_seq).unwrap_or(0)
     }
 
-    pub async fn start_core(
-        &self,
-        app: &AppHandle,
-        id: &str,
-        transport: &str,
-    ) -> Result<StatusPayload, String> {
-        self.stop_async(None).await;
+    pub async fn start_core(&self, id: &str, transport: &str) -> Result<StatusPayload, String> {
+        self.stop_async(false).await;
         let seq = {
             let mut st = self.inner.lock().map_err(|_| "lock")?;
             st.connect_seq += 1;
@@ -899,8 +964,8 @@ impl CoreManager {
         };
 
         let store = load_store();
-        let bundled_core = Self::resolve_bin(app, "aether-core");
-        let xray_bin = Self::resolve_bin(app, "aether-xray");
+        let bundled_core = Self::resolve_bin("aether-core");
+        let xray_bin = Self::resolve_bin("aether-xray");
         if !bundled_core.exists() {
             return Err("Çekirdek bulunamadı — GitHub Release paketini kullanın.".into());
         }
@@ -918,7 +983,7 @@ impl CoreManager {
             #[cfg(target_os = "windows")]
             {
                 let _ = (c_pw, c_pk);
-                let elev = c_elev.unwrap_or_else(|| Self::is_elevated(app));
+                let elev = c_elev.unwrap_or_else(Self::is_elevated);
                 if !elev {
                     return Err("NEED_ADMIN:TUN modu yönetici yetkisi ister.".into());
                 }
@@ -926,7 +991,7 @@ impl CoreManager {
             #[cfg(target_os = "linux")]
             {
                 let _ = c_elev;
-                let pw = c_pw.unwrap_or_else(|| Self::find_passwordless_tun_core(app));
+                let pw = c_pw.unwrap_or_else(Self::find_passwordless_tun_core);
                 let pk = c_pk.unwrap_or_else(Self::has_pkexec);
                 if let Some(p) = pw {
                     core_bin = p;
@@ -961,18 +1026,13 @@ impl CoreManager {
                 return Err("iptal edildi".into());
             }
             if idx > 0 {
-                let _ = app.emit(
-                    "status",
-                    self.status_payload(
-                        app,
-                        None,
-                        Some(format!("Yedek hat deneniyor: {}", cand.name)),
-                    ),
-                );
+                self.emit(AppEvent::Status(self.status_payload(
+                    None,
+                    Some(format!("Yedek hat deneniyor: {}", cand.name)),
+                )));
             }
             match self
                 .start_single_profile(
-                    app,
                     cand,
                     seq,
                     is_tun,
@@ -985,7 +1045,7 @@ impl CoreManager {
             {
                 Ok(p) => return Ok(p),
                 Err(e) => {
-                    self.stop_async(None).await;
+                    self.stop_async(false).await;
                     if e.contains("iptal edildi") || e.contains("yetkilendirmesi") {
                         return Err(e);
                     }
@@ -996,18 +1056,17 @@ impl CoreManager {
         Err(last_err)
     }
 
-    pub fn install_linux_passwordless_tun(app: &AppHandle) -> Result<serde_json::Value, String> {
+    pub fn install_linux_passwordless_tun() -> Result<bool, String> {
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = app;
-            return Err("Yalnızca Linux için desteklenir.".into());
+            Err("Yalnızca Linux için desteklenir.".into())
         }
         #[cfg(target_os = "linux")]
         {
             if !Self::has_pkexec() {
                 return Err("pkexec bulunamadı.".into());
             }
-            let bin = Self::resolve_bin(app, "aether-core");
+            let bin = Self::resolve_bin("aether-core");
             if !bin.exists() {
                 return Err("Çekirdek bulunamadı.".into());
             }
@@ -1024,7 +1083,35 @@ impl CoreManager {
                 }
                 return Err("Yönetici yetkilendirmesi tamamlanamadı.".into());
             }
-            Ok(serde_json::json!({ "ok": true, "tunPasswordless": Self::is_elevated(app) }))
+            Ok(Self::is_elevated())
+        }
+    }
+
+    pub fn relaunch_admin(&self) -> bool {
+        #[cfg(target_os = "windows")]
+        {
+            let Ok(exe) = std::env::current_exe() else {
+                return false;
+            };
+            self.stop_sync();
+            let cmd = format!(
+                "Start-Process -FilePath '{}' -Verb RunAs",
+                exe.to_string_lossy().replace('\'', "''")
+            );
+            let mut ps = Command::new("powershell");
+            apply_no_window(&mut ps);
+            if ps
+                .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
+                .spawn()
+                .is_ok()
+            {
+                std::process::exit(0);
+            }
+            false
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            false
         }
     }
 }

@@ -311,7 +311,7 @@ function paintTrafficNumbers() {
 function setDrawerOpen(open, focusImport = false) {
   drawerOpen = Boolean(open);
   $("solsticeRoot").classList.toggle("drawer-open", drawerOpen);
-  $("drawerBackdrop").hidden = !drawerOpen;
+  $("drawerBackdrop").setAttribute("aria-hidden", String(!drawerOpen));
   if (drawerOpen && focusImport) setImportOpen(true);
 }
 
@@ -903,11 +903,12 @@ function startSilkEngine() {
     const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
     lastTs = now;
     const step60 = dt * 60;
-    const lerp = Math.min(1, 0.085 * step60);
+    const lerp = Math.min(1, 0.16 * step60);
+    const mouseLerp = Math.min(1, 0.28 * step60);
 
-    // Smooth mouse parallax in rAF (never fights CSS transitions or 1000Hz gaming mice)
-    mouseX += (targetMouseX - mouseX) * lerp;
-    mouseY += (targetMouseY - mouseY) * lerp;
+    // Smooth responsive mouse parallax in rAF
+    mouseX += (targetMouseX - mouseX) * mouseLerp;
+    mouseY += (targetMouseY - mouseY) * mouseLerp;
     if (pebbleWrap) {
       const wantX = (busy || drawerOpen) ? 0 : (mouseX - 0.5) * 9;
       const wantY = (busy || drawerOpen) ? 0 : (mouseY - 0.42) * 9;

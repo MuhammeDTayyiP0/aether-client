@@ -6,10 +6,9 @@ build/icon.ico
 *.log
 .DS_Store
 config.json
-rust/src-tauri/target/
-rust/src-tauri/gen/
-rust/src-tauri/resources/bin/linux/aether-*
-rust/src-tauri/resources/bin/win/aether-*
-rust/src-tauri/resources/bin/win/*.dll
+rust/target/
+rust/resources/bin/linux/aether-*
+rust/resources/bin/win/aether-*
+rust/resources/bin/win/*.dll
 rust/dist/
 rust/portable/

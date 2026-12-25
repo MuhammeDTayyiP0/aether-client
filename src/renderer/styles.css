@@ -144,7 +144,7 @@ button, input, textarea {
   height: 100%;
   overflow: hidden;
   background: var(--bg);
-  transition: background 480ms ease;
+  transition: background 180ms ease;
 }
 
 .silk-canvas {
@@ -175,7 +175,7 @@ button, input, textarea {
   justify-content: space-between;
   padding: 16px 24px 20px;
   gap: 10px;
-  transition: transform 360ms var(--ease-soft), opacity 320ms ease;
+  transition: transform 200ms var(--ease-soft), opacity 180ms ease;
 }
 
 .solstice-root.drawer-open .stage-layer {
@@ -783,7 +783,7 @@ button.meta-pill:hover { background: var(--well-hover); }
   pointer-events: none;
   will-change: transform;
   transform: translateZ(0);
-  transition: transform 420ms var(--ease-pop), background 320ms ease;
+  transition: transform 195ms var(--ease-soft), background 160ms ease;
 }
 
 .proto-btn {
@@ -853,7 +853,7 @@ button.meta-pill:hover { background: var(--well-hover); }
   background: var(--accent);
   will-change: transform;
   transform: translateZ(0);
-  transition: transform 340ms var(--ease-pop), background 280ms ease;
+  transition: transform 175ms var(--ease-soft), background 160ms ease;
 }
 
 .mode-switch[data-active="proxy"] .mode-slider { transform: translateX(100%); }
@@ -934,7 +934,17 @@ button.meta-pill:hover { background: var(--well-hover); }
   background: var(--backdrop);
   display: flex;
   justify-content: flex-end;
-  animation: fadeIn 220ms ease;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transition: opacity 180ms ease, visibility 0ms linear 180ms;
+}
+
+.solstice-root.drawer-open .drawer-backdrop {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transition: opacity 180ms ease, visibility 0ms linear 0ms;
 }
 
 .drawer-sheet {
@@ -949,8 +959,13 @@ button.meta-pill:hover { background: var(--well-hover); }
   flex-direction: column;
   gap: 14px;
   contain: layout paint style;
-  will-change: transform, opacity;
-  animation: sheetSlide 280ms var(--ease-soft);
+  will-change: transform;
+  transform: translate3d(100%, 0, 0);
+  transition: transform 200ms var(--ease-soft);
+}
+
+.solstice-root.drawer-open .drawer-sheet {
+  transform: translate3d(0, 0, 0);
 }
 
 .drawer-head {

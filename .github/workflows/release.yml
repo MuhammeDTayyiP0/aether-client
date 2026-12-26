@@ -241,15 +241,8 @@ jobs:
           Maintainer: Aether <noreply@aether.local>
           Description: Aether Pure Native Rust + OpenGL GPU VPN Client
           EOF
-          cat > "$DEBROOT/DEBIAN/postrm" <<'EOF'
-          #!/bin/sh
-          set -e
-          if [ "$1" = "purge" ] || [ "$1" = "remove" ]; then
-            rm -f /usr/local/lib/aether/aether-core /usr/local/lib/aether/resolved-polkit.ok /etc/sysctl.d/99-aether-vpn.conf /etc/polkit-1/rules.d/49-aether-resolved.rules
-            rmdir /usr/local/lib/aether 2>/dev/null || true
-          fi
-          EOF
-          chmod 755 "$DEBROOT/DEBIAN/postrm"
+          install -m 755 ../packaging/linux/rust-postinst.sh "$DEBROOT/DEBIAN/postinst"
+          install -m 755 ../packaging/linux/rust-postrm.sh "$DEBROOT/DEBIAN/postrm"
           dpkg-deb --build "$DEBROOT" "dist/aether-rs-${VER}-linux-amd64.deb"
 
           # 2. Build clean no-FUSE AppImage

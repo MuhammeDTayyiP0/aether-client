@@ -3,11 +3,13 @@ use rand::Rng;
 use sha2::{Digest, Sha256};
 use std::collections::VecDeque;
 use std::fs;
-use std::net::TcpListener;
+#[cfg(target_os = "linux")]
+use std::io::Read;
+use std::net::{IpAddr, TcpListener};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpStream;
 use tokio::task::JoinHandle;
@@ -25,7 +27,9 @@ use crate::models::{
 use crate::netprobe::{
     probe_exit_ip, probe_network, pull_remote_subscription, resolve_host_ipv4, warm_tls_cache,
 };
-use crate::store::{data_path, load_store, mask_subscription, save_store, save_store_bg, write_atomic};
+use crate::store::{
+    data_path, load_store, mask_subscription, update_store, update_store_bg, write_atomic,
+};
 use crate::sysproxy::{
     apply_system_proxy_async, clear_system_proxy, clear_system_proxy_async, detect_desktop_env,
     detect_uplink, system_proxy_support_info,
@@ -33,7 +37,7 @@ use crate::sysproxy::{
 
 #[cfg(target_os = "linux")]
 const LINUX_SYSTEM_CORE: &str = "/usr/local/lib/aether/aether-core";
-const MAX_LOGS: usize = 200;
+const MAX_LOGS: usize = 250;
 
 pub fn app_version() -> &'static str {
     option_env!("AETHER_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
@@ -61,6 +65,269 @@ fn apply_no_window(cmd: &mut Command) -> &mut Command {
     cmd
 }
 
+#[cfg(target_os = "linux")]
+fn apply_pdeathsig(cmd: &mut Command) {
+    use std::os::unix::process::CommandExt;
+    unsafe {
+        cmd.pre_exec(|| {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
+            Ok(())
+        });
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn apply_pdeathsig(_cmd: &mut Command) {}
+
+#[cfg(target_os = "windows")]
+mod win_job {
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::sync::OnceLock;
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectBasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: u32,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: u32,
+        affinity: usize,
+        priority_class: u32,
+        scheduling_class: u32,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    #[derive(Default)]
+    struct JobObjectExtendedLimitInformation {
+        basic_limit_information: JobObjectBasicLimitInformation,
+        io_info: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateJobObjectW(attrs: *const std::ffi::c_void, name: *const u16) -> isize;
+        fn SetInformationJobObject(
+            job: isize,
+            info_class: u32,
+            info: *const std::ffi::c_void,
+            info_len: u32,
+        ) -> i32;
+        fn AssignProcessToJobObject(job: isize, process: isize) -> i32;
+    }
+
+    static JOB_HANDLE: OnceLock<isize> = OnceLock::new();
+
+    fn get_job() -> isize {
+        *JOB_HANDLE.get_or_init(|| unsafe {
+            let h = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if h == 0 {
+                return 0;
+            }
+            const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: u32 = 9;
+            const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x2000;
+            let mut info = JobObjectExtendedLimitInformation::default();
+            info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let _ = SetInformationJobObject(
+                h,
+                JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS,
+                (&info as *const JobObjectExtendedLimitInformation).cast(),
+                std::mem::size_of::<JobObjectExtendedLimitInformation>() as u32,
+            );
+            h
+        })
+    }
+
+    pub fn attach(child: &Child) {
+        let job = get_job();
+        if job != 0 {
+            let proc_handle = child.as_raw_handle() as isize;
+            unsafe {
+                let _ = AssignProcessToJobObject(job, proc_handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "windows"))]
+mod win_job {
+    use std::process::Child;
+    pub fn attach(_child: &Child) {}
+}
+
+fn graceful_stop_child(child: &mut Child, via_pkexec: bool) {
+    if let Ok(Some(_)) = child.try_wait() {
+        return;
+    }
+
+    if via_pkexec {
+        // Closing stdin signals the root wrapper to send SIGTERM -> wait 2s -> SIGKILL -> restore rp_filter.
+        drop(child.stdin.take());
+        let deadline = Instant::now() + Duration::from_millis(2600);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        // Best-effort reap if still alive (avoid blocking UI forever on setuid child).
+        let _ = child.kill();
+        let _ = child.try_wait();
+        return;
+    }
+
+    #[cfg(unix)]
+    {
+        let pid = child.id() as libc::pid_t;
+        if pid > 0 {
+            unsafe {
+                libc::kill(pid, libc::SIGTERM);
+            }
+        }
+        let deadline = Instant::now() + Duration::from_millis(1800);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(25));
+        }
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let pid_str = child.id().to_string();
+        let mut soft = Command::new("taskkill");
+        apply_no_window(&mut soft);
+        let _ = soft
+            .args(["/pid", &pid_str, "/t"])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let deadline = Instant::now() + Duration::from_millis(1500);
+        while Instant::now() < deadline {
+            if let Ok(Some(_)) = child.try_wait() {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        let mut hard = Command::new("taskkill");
+        apply_no_window(&mut hard);
+        let _ = hard
+            .args(["/f", "/t", "/pid", &pid_str])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+
+    #[cfg(not(any(unix, target_os = "windows")))]
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+    }
+}
+
+fn write_pid_file(name: &str, pid: u32) {
+    let _ = write_atomic(&data_path(name), &pid.to_string());
+}
+
+fn clear_pid_file(name: &str) {
+    let _ = fs::remove_file(data_path(name));
+}
+
+fn cleanup_stale_pid(pid_file: &str, expected_substr: &str) {
+    let path = data_path(pid_file);
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return;
+    };
+    let _ = fs::remove_file(&path);
+    let Ok(pid) = raw.trim().parse::<u32>() else {
+        return;
+    };
+    if pid <= 1 {
+        return;
+    }
+
+    #[cfg(target_os = "linux")]
+    {
+        let cmdline = fs::read(format!("/proc/{pid}/cmdline"))
+            .map(|b| String::from_utf8_lossy(&b).to_string())
+            .unwrap_or_default();
+        if cmdline.contains(expected_substr) {
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGTERM);
+            }
+            let deadline = Instant::now() + Duration::from_millis(800);
+            while Instant::now() < deadline {
+                if !Path::new(&format!("/proc/{pid}")).exists() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(30));
+            }
+            unsafe {
+                libc::kill(pid as libc::pid_t, libc::SIGKILL);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut check = Command::new("tasklist");
+        apply_no_window(&mut check);
+        if let Ok(out) = check
+            .args(["/FI", &format!("PID eq {pid}"), "/NH"])
+            .output()
+        {
+            let text = String::from_utf8_lossy(&out.stdout).to_ascii_lowercase();
+            if text.contains(&expected_substr.to_ascii_lowercase()) {
+                let mut kill_cmd = Command::new("taskkill");
+                apply_no_window(&mut kill_cmd);
+                let _ = kill_cmd
+                    .args(["/f", "/t", "/pid", &pid.to_string()])
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (pid, expected_substr);
+    }
+}
+
+fn ips_match_for_tun(proxy_ip: &str, direct_ip: &str) -> bool {
+    if proxy_ip == direct_ip {
+        return true;
+    }
+    // Allow same /24 subnet (some multi-homed VPN/CDN exits rotate within the same /24)
+    match (proxy_ip.parse::<IpAddr>(), direct_ip.parse::<IpAddr>()) {
+        (Ok(IpAddr::V4(a)), Ok(IpAddr::V4(b))) => a.octets()[..3] == b.octets()[..3],
+        _ => false,
+    }
+}
+
 pub struct CoreState {
     pub child: Option<Child>,
     pub child_via_pkexec: bool,
@@ -72,6 +339,7 @@ pub struct CoreState {
     pub tun_active: bool,
     pub connect_seq: u64,
     pub traffic_task: Option<JoinHandle<()>>,
+    pub watchdog_task: Option<JoinHandle<()>>,
     pub logs: VecDeque<String>,
     pub cached_elevated: Option<bool>,
     pub cached_has_pkexec: Option<bool>,
@@ -94,6 +362,7 @@ impl Default for CoreState {
             tun_active: false,
             connect_seq: 0,
             traffic_task: None,
+            watchdog_task: None,
             logs: VecDeque::with_capacity(MAX_LOGS),
             cached_elevated: None,
             cached_has_pkexec: None,
@@ -108,13 +377,20 @@ impl Default for CoreState {
 #[derive(Clone)]
 pub struct CoreManager {
     pub inner: Arc<Mutex<CoreState>>,
+    op_lock: Arc<tokio::sync::Mutex<()>>,
 }
 
 impl CoreManager {
     pub fn new() -> Self {
         Self {
             inner: Arc::new(Mutex::new(CoreState::default())),
+            op_lock: Arc::new(tokio::sync::Mutex::new(())),
         }
+    }
+
+    pub fn cleanup_stale_orphans(&self) {
+        cleanup_stale_pid("core.pid", "aether-core");
+        cleanup_stale_pid("xray.pid", "aether-xray");
     }
 
     pub fn set_sink(&self, sink: EventSink) {
@@ -141,6 +417,10 @@ impl CoreManager {
         self.inner.lock().ok().and_then(|s| s.active_id.clone())
     }
 
+    pub fn current_seq(&self) -> u64 {
+        self.inner.lock().map(|s| s.connect_seq).unwrap_or(0)
+    }
+
     pub fn push_log(&self, tag: &str, msg: &str) {
         let cleaned = msg.split_whitespace().collect::<Vec<_>>().join(" ");
         if cleaned.is_empty() {
@@ -155,11 +435,47 @@ impl CoreManager {
         }
     }
 
+    fn last_tag_log(&self, tag: &str) -> Option<String> {
+        let needle = format!("[{tag}] ");
+        self.inner.lock().ok().and_then(|st| {
+            st.logs
+                .iter()
+                .rev()
+                .find_map(|line| {
+                    let pos = line.find(&needle)?;
+                    let msg = line[pos + needle.len()..].trim();
+                    if msg.is_empty() || msg.starts_with("baslatiliyor:") {
+                        None
+                    } else {
+                        Some(msg.chars().take(160).collect())
+                    }
+                })
+        })
+    }
+
     pub fn dump_logs(&self) -> String {
         self.inner
             .lock()
             .map(|st| st.logs.iter().cloned().collect::<Vec<_>>().join("\n"))
             .unwrap_or_default()
+    }
+
+    fn spawn_stderr_drain(&self, tag: &'static str, stderr: std::process::ChildStderr) {
+        let mgr = self.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("aether-log-{tag}"))
+            .spawn(move || {
+                use std::io::BufRead;
+                let mut reader = std::io::BufReader::new(stderr);
+                let mut line = String::new();
+                while let Ok(n) = reader.read_line(&mut line) {
+                    if n == 0 {
+                        break;
+                    }
+                    mgr.push_log(tag, &line);
+                    line.clear();
+                }
+            });
     }
 
     pub fn resolve_bin(base: &str) -> PathBuf {
@@ -178,13 +494,28 @@ impl CoreManager {
 
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
-                // Portable / AppImage / NSIS side-by-side layout
                 for rel in [
                     dir.join("resources").join("bin").join(os_dir).join(&name),
                     dir.join("resources").join("bin").join(&name),
-                    dir.join("..").join("lib").join("aether-rs").join("resources").join("bin").join(os_dir).join(&name),
-                    dir.join("..").join("share").join("aether-rs").join("resources").join("bin").join(os_dir).join(&name),
-                    dir.join("..").join("resources").join("bin").join(os_dir).join(&name),
+                    dir.join("..")
+                        .join("lib")
+                        .join("aether-rs")
+                        .join("resources")
+                        .join("bin")
+                        .join(os_dir)
+                        .join(&name),
+                    dir.join("..")
+                        .join("share")
+                        .join("aether-rs")
+                        .join("resources")
+                        .join("bin")
+                        .join(os_dir)
+                        .join(&name),
+                    dir.join("..")
+                        .join("resources")
+                        .join("bin")
+                        .join(os_dir)
+                        .join(&name),
                 ] {
                     if rel.exists() {
                         return rel;
@@ -209,7 +540,6 @@ impl CoreManager {
         if dev.exists() {
             return dev;
         }
-        // Fallback to parent Electron repo resources during local development
         let parent_repo = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("..")
             .join("resources")
@@ -227,9 +557,65 @@ impl CoreManager {
     }
 
     #[cfg(target_os = "linux")]
+    fn find_getcap_bin() -> Option<PathBuf> {
+        if let Ok(p) = which::which("getcap") {
+            return Some(p);
+        }
+        for cand in ["/usr/sbin/getcap", "/sbin/getcap", "/usr/bin/getcap"] {
+            let p = PathBuf::from(cand);
+            if p.exists() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[cfg(target_os = "linux")]
     fn sha256_file(path: &Path) -> Option<String> {
-        let bytes = fs::read(path).ok()?;
-        Some(hex::encode(Sha256::digest(&bytes)))
+        let f = fs::File::open(path).ok()?;
+        let mut reader = std::io::BufReader::new(f);
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = reader.read(&mut buf).ok()?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        Some(hex::encode(hasher.finalize()))
+    }
+
+    /// On Linux AppImage (FUSE mount under `/tmp/.mount_...`), root (UID 0) cannot read
+    /// user-owned FUSE files due to kernel FUSE security rules (`EACCES`). Stage the binary
+    /// into a normal filesystem path under our data dir before handing it to `pkexec`.
+    #[cfg(target_os = "linux")]
+    fn stage_for_pkexec(bin: &Path) -> Result<PathBuf, String> {
+        let s = bin.to_string_lossy();
+        let needs_stage = s.starts_with("/tmp/.mount_") || std::env::var_os("APPIMAGE").is_some();
+        if !needs_stage {
+            return Ok(bin.to_path_buf());
+        }
+        let staged = data_path("bin/aether-core");
+        let need_copy = if staged.exists() {
+            Self::sha256_file(&staged) != Self::sha256_file(bin)
+        } else {
+            true
+        };
+        if need_copy {
+            if let Some(parent) = staged.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("bin dizini olusturulamadi: {e}"))?;
+            }
+            let tmp = staged.with_extension("tmp");
+            fs::copy(bin, &tmp).map_err(|e| format!("aether-core kopyalanamadi: {e}"))?;
+            {
+                use std::os::unix::fs::PermissionsExt;
+                fs::set_permissions(&tmp, fs::Permissions::from_mode(0o755))
+                    .map_err(|e| format!("izin ayarlanamadi: {e}"))?;
+            }
+            fs::rename(&tmp, &staged).map_err(|e| format!("aether-core tasinamadi: {e}"))?;
+        }
+        Ok(staged)
     }
 
     pub fn find_passwordless_tun_core() -> Option<PathBuf> {
@@ -239,6 +625,7 @@ impl CoreManager {
         }
         #[cfg(target_os = "linux")]
         {
+            let getcap = Self::find_getcap_bin()?;
             let bundled = Self::resolve_bin("aether-core");
             let bundled_hash = Self::sha256_file(&bundled);
             for cand in [PathBuf::from(LINUX_SYSTEM_CORE), bundled] {
@@ -250,9 +637,9 @@ impl CoreManager {
                         continue;
                     }
                 }
-                if let Ok(out) = Command::new("getcap").arg(&cand).output() {
+                if let Ok(out) = Command::new(&getcap).arg(&cand).output() {
                     let s = String::from_utf8_lossy(&out.stdout);
-                    if s.contains("cap_net_admin") && s.contains("ep") {
+                    if s.contains("cap_net_admin") && (s.contains("=ep") || s.contains("+ep")) {
                         return Some(cand);
                     }
                 }
@@ -310,10 +697,28 @@ impl CoreManager {
         self.emit(AppEvent::Status(self.status_payload(None, None)));
     }
 
+    /// Non-blocking snapshot for the very first UI frame before `warm_caches` finishes.
+    pub fn status_payload_fast(
+        &self,
+        last_error: Option<String>,
+        connecting_note: Option<String>,
+    ) -> StatusPayload {
+        self.build_status_payload(last_error, connecting_note, false)
+    }
+
     pub fn status_payload(
         &self,
         last_error: Option<String>,
         connecting_note: Option<String>,
+    ) -> StatusPayload {
+        self.build_status_payload(last_error, connecting_note, true)
+    }
+
+    fn build_status_payload(
+        &self,
+        last_error: Option<String>,
+        connecting_note: Option<String>,
+        probe_if_missing: bool,
     ) -> StatusPayload {
         let store = load_store();
         let (
@@ -346,18 +751,28 @@ impl CoreManager {
             })
             .unwrap_or((false, None, String::new(), 0, 0, false, None, None, None, None));
 
-        let elevated = c_elev.unwrap_or_else(Self::is_elevated);
-        let has_pkexec = c_pkexec.unwrap_or_else(Self::has_pkexec);
-        let core_ok = c_core.unwrap_or_else(|| Self::resolve_bin("aether-core").exists());
-        let xray_ok = c_xray.unwrap_or_else(|| Self::resolve_bin("aether-xray").exists());
-        if c_elev.is_none() || c_pkexec.is_none() || c_core.is_none() || c_xray.is_none() {
-            if let Ok(mut st) = self.inner.lock() {
-                st.cached_elevated = Some(elevated);
-                st.cached_has_pkexec = Some(has_pkexec);
-                st.cached_core_ok = Some(core_ok);
-                st.cached_xray_ok = Some(xray_ok);
+        let (elevated, has_pkexec, core_ok, xray_ok) = if probe_if_missing {
+            let elev = c_elev.unwrap_or_else(Self::is_elevated);
+            let pk = c_pkexec.unwrap_or_else(Self::has_pkexec);
+            let core = c_core.unwrap_or_else(|| Self::resolve_bin("aether-core").exists());
+            let xray = c_xray.unwrap_or_else(|| Self::resolve_bin("aether-xray").exists());
+            if c_elev.is_none() || c_pkexec.is_none() || c_core.is_none() || c_xray.is_none() {
+                if let Ok(mut st) = self.inner.lock() {
+                    st.cached_elevated = Some(elev);
+                    st.cached_has_pkexec = Some(pk);
+                    st.cached_core_ok = Some(core);
+                    st.cached_xray_ok = Some(xray);
+                }
             }
-        }
+            (elev, pk, core, xray)
+        } else {
+            (
+                c_elev.unwrap_or(false),
+                c_pkexec.unwrap_or(false),
+                c_core.unwrap_or(true),
+                c_xray.unwrap_or(true),
+            )
+        };
 
         StatusPayload {
             running,
@@ -402,8 +817,10 @@ impl CoreManager {
             .lock()
             .map(|s| (s.child.is_some(), s.tun_active))
             .unwrap_or((false, false));
-        let via_local_vpn = running && !tun_active;
-        let uplink = if via_local_vpn {
+        let via_local_proxy = running && !tun_active;
+        // Skip overwriting local network MITM state whenever ANY VPN mode (Proxy OR TUN) is active!
+        let skip_network_record = running;
+        let uplink = if via_local_proxy {
             Some(UplinkProxy {
                 server: "127.0.0.1".into(),
                 server_port: LOCAL_PORT,
@@ -414,25 +831,31 @@ impl CoreManager {
                 .ok()
                 .flatten()
         };
-        let (remote, sub_info, net_info) =
-            pull_remote_subscription(&sub.url, uplink.as_ref(), via_local_vpn, app_version())
-                .await?;
+        let (remote, sub_info, net_info) = pull_remote_subscription(
+            &sub.url,
+            uplink.as_ref(),
+            running,
+            skip_network_record,
+            app_version(),
+        )
+        .await?;
 
-        let mut fresh = load_store();
-        let locals: Vec<Profile> = fresh
-            .profiles
-            .into_iter()
-            .filter(|p| p.source == "local")
-            .collect();
-        let mut merged = remote;
-        merged.extend(locals);
-        fresh.profiles = merged;
-        fresh.remote_at = Some(Utc::now().to_rfc3339());
-        fresh.sub_info = sub_info;
-        if let Some(n) = net_info {
-            fresh.network = Some(n);
-        }
-        save_store(&fresh)?;
+        // Atomic read-modify-write so concurrent theme/proto/TUN edits are never clobbered.
+        let fresh = update_store(|fresh| {
+            let locals: Vec<Profile> = fresh
+                .profiles
+                .drain(..)
+                .filter(|p| p.source == "local")
+                .collect();
+            let mut merged = remote;
+            merged.extend(locals);
+            fresh.profiles = merged;
+            fresh.remote_at = Some(Utc::now().to_rfc3339());
+            fresh.sub_info = sub_info;
+            if let Some(n) = net_info {
+                fresh.network = Some(n);
+            }
+        })?;
         Ok(VlistPayload {
             profiles: fresh.profiles,
             remote_at: fresh.remote_at,
@@ -441,12 +864,14 @@ impl CoreManager {
         })
     }
 
-    pub async fn stop_async(&self, emit_status: bool) {
-        let (mut child, pkexec, mut xray, task) = {
+    async fn stop_children_unlocked(&self, bump_seq: bool, emit_status: bool, error_msg: Option<String>) {
+        let (mut child, pkexec, mut xray, traffic_task, watchdog_task) = {
             let Ok(mut st) = self.inner.lock() else {
                 return;
             };
-            st.connect_seq += 1;
+            if bump_seq {
+                st.connect_seq += 1;
+            }
             st.active_id = None;
             st.exit_ip.clear();
             st.latency_ms = 0;
@@ -457,36 +882,45 @@ impl CoreManager {
                 std::mem::replace(&mut st.child_via_pkexec, false),
                 st.xray_child.take(),
                 st.traffic_task.take(),
+                st.watchdog_task.take(),
             )
         };
-        if let Some(t) = task {
+        if let Some(t) = traffic_task {
             t.abort();
+        }
+        if let Some(w) = watchdog_task {
+            w.abort();
         }
         if child.is_some() || xray.is_some() {
             let _ = tokio::task::spawn_blocking(move || {
                 if let Some(ref mut c) = child {
-                    if pkexec {
-                        drop(c.stdin.take());
-                        std::thread::sleep(Duration::from_millis(180));
-                    }
-                    let _ = c.kill();
-                    let _ = c.wait();
+                    graceful_stop_child(c, pkexec);
                 }
                 if let Some(ref mut x) = xray {
-                    let _ = x.kill();
-                    let _ = x.wait();
+                    graceful_stop_child(x, false);
                 }
             })
             .await;
         }
+        clear_pid_file("core.pid");
+        clear_pid_file("xray.pid");
         clear_system_proxy_async().await;
         if emit_status {
-            self.emit(AppEvent::Status(self.status_payload(None, None)));
+            self.emit(AppEvent::Status(self.status_payload(error_msg, Some(String::new()))));
         }
     }
 
+    pub async fn stop_async(&self, emit_status: bool) {
+        // Bump sequence immediately so any in-flight start_core aborts before acquiring op_lock.
+        if let Ok(mut st) = self.inner.lock() {
+            st.connect_seq += 1;
+        }
+        let _op = self.op_lock.lock().await;
+        self.stop_children_unlocked(false, emit_status, None).await;
+    }
+
     pub fn stop_sync(&self) {
-        let (mut child, pkexec, mut xray, task) = {
+        let (mut child, pkexec, mut xray, traffic_task, watchdog_task) = {
             let Ok(mut st) = self.inner.lock() else {
                 return;
             };
@@ -501,31 +935,37 @@ impl CoreManager {
                 std::mem::replace(&mut st.child_via_pkexec, false),
                 st.xray_child.take(),
                 st.traffic_task.take(),
+                st.watchdog_task.take(),
             )
         };
-        if let Some(t) = task {
+        if let Some(t) = traffic_task {
             t.abort();
         }
+        if let Some(w) = watchdog_task {
+            w.abort();
+        }
         if let Some(ref mut c) = child {
-            if pkexec {
-                drop(c.stdin.take());
-                std::thread::sleep(Duration::from_millis(220));
-            }
-            let _ = c.kill();
-            let _ = c.wait();
+            graceful_stop_child(c, pkexec);
         }
         if let Some(ref mut x) = xray {
-            let _ = x.kill();
-            let _ = x.wait();
+            graceful_stop_child(x, false);
         }
+        clear_pid_file("core.pid");
+        clear_pid_file("xray.pid");
         clear_system_proxy();
     }
 
-    fn alloc_port() -> Option<u16> {
-        TcpListener::bind(("127.0.0.1", 0))
-            .ok()
-            .and_then(|l| l.local_addr().ok())
-            .map(|a| a.port())
+    fn alloc_port_excluding(exclude: u16) -> Option<u16> {
+        for _ in 0..8 {
+            let p = TcpListener::bind(("127.0.0.1", 0))
+                .ok()
+                .and_then(|l| l.local_addr().ok())
+                .map(|a| a.port())?;
+            if p != exclude && p != LOCAL_PORT {
+                return Some(p);
+            }
+        }
+        None
     }
 
     fn is_port_free(port: u16) -> bool {
@@ -549,15 +989,101 @@ impl CoreManager {
         true
     }
 
-    async fn wait_port(port: u16, timeout_ms: u64) -> Result<(), String> {
+    fn check_child_exited(&self, check_xray: bool) -> Option<String> {
+        let mut st = self.inner.lock().ok()?;
+        if check_xray {
+            if let Some(ref mut x) = st.xray_child {
+                if let Ok(Some(code)) = x.try_wait() {
+                    return Some(format!("Xray erken sonlandı ({code})"));
+                }
+            }
+        } else if let Some(ref mut c) = st.child {
+            if let Ok(Some(code)) = c.try_wait() {
+                return Some(format!("Çekirdek erken sonlandı ({code})"));
+            }
+        }
+        None
+    }
+
+    async fn wait_port_or_exit(
+        &self,
+        port: u16,
+        timeout_ms: u64,
+        seq: u64,
+        check_xray: bool,
+    ) -> Result<(), String> {
         let deadline = tokio::time::Instant::now() + Duration::from_millis(timeout_ms);
         while tokio::time::Instant::now() < deadline {
+            if self.current_seq() != seq {
+                return Err("iptal edildi".into());
+            }
             if TcpStream::connect(("127.0.0.1", port)).await.is_ok() {
                 return Ok(());
             }
-            sleep(Duration::from_millis(20)).await;
+            if let Some(dead) = self.check_child_exited(check_xray) {
+                let tag = if check_xray { "xray" } else { "core" };
+                if let Some(detail) = self.last_tag_log(tag) {
+                    return Err(format!("{dead}: {detail}"));
+                }
+                return Err(dead);
+            }
+            sleep(Duration::from_millis(25)).await;
         }
-        Err("cekirdek portu acilmadi".into())
+        Err("Çekirdek portu açılmadı".into())
+    }
+
+    fn spawn_watchdog(&self, seq: u64) {
+        let mgr = self.clone();
+        let handle = tokio::spawn(async move {
+            loop {
+                sleep(Duration::from_secs(1)).await;
+                if mgr.current_seq() != seq {
+                    break;
+                }
+                let crashed_tag: Option<(&'static str, String)> = {
+                    let Ok(mut st) = mgr.inner.lock() else {
+                        break;
+                    };
+                    if st.connect_seq != seq || st.child.is_none() {
+                        break;
+                    }
+                    let mut dead = None;
+                    if let Some(ref mut c) = st.child {
+                        if let Ok(Some(status)) = c.try_wait() {
+                            dead = Some(("core", format!("VPN çekirdeği beklenmedik şekilde kapandı ({status})")));
+                        }
+                    }
+                    if dead.is_none() {
+                        if let Some(ref mut x) = st.xray_child {
+                            if let Ok(Some(status)) = x.try_wait() {
+                                dead = Some(("xray", format!("Xray çekirdeği beklenmedik şekilde kapandı ({status})")));
+                            }
+                        }
+                    }
+                    dead
+                };
+
+                if let Some((tag, base_msg)) = crashed_tag {
+                    let detail = mgr.last_tag_log(tag);
+                    let full_msg = match detail {
+                        Some(d) => format!("{base_msg}: {d}"),
+                        None => base_msg,
+                    };
+                    mgr.push_log("watchdog", &full_msg);
+                    let _op = mgr.op_lock.lock().await;
+                    if mgr.current_seq() == seq {
+                        mgr.stop_children_unlocked(true, true, Some(full_msg)).await;
+                    }
+                    break;
+                }
+            }
+        });
+
+        if let Ok(mut st) = self.inner.lock() {
+            if let Some(old) = st.watchdog_task.replace(handle) {
+                old.abort();
+            }
+        }
     }
 
     fn spawn_traffic_monitor(
@@ -566,6 +1092,7 @@ impl CoreManager {
         api_secret: String,
         connected_at: u64,
         tun: bool,
+        seq: u64,
     ) {
         let mgr = self.clone();
         let handle = tokio::spawn(async move {
@@ -573,51 +1100,67 @@ impl CoreManager {
             let mut total_down: u64 = 0;
 
             if api_port > 0 {
-                if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", api_port)).await {
-                    let auth = if api_secret.is_empty() {
-                        String::new()
-                    } else {
-                        format!("Authorization: Bearer {api_secret}\r\n")
-                    };
-                    let req = format!(
-                        "GET /traffic HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n{auth}Connection: keep-alive\r\n\r\n"
-                    );
-                    if stream.write_all(req.as_bytes()).await.is_ok() {
-                        let mut reader = BufReader::new(stream);
-                        let mut line = String::new();
-                        loop {
-                            line.clear();
-                            match reader.read_line(&mut line).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) if line == "\r\n" || line == "\n" => break,
-                                Ok(_) => {}
-                            }
-                        }
-                        loop {
-                            line.clear();
-                            match reader.read_line(&mut line).await {
-                                Ok(0) | Err(_) => break,
-                                Ok(_) => {
-                                    let t = line.trim();
-                                    if !t.starts_with('{') {
-                                        continue;
+                let mut attempts = 0u8;
+                while mgr.current_seq() == seq && mgr.is_running() && attempts < 6 {
+                    match TcpStream::connect(("127.0.0.1", api_port)).await {
+                        Ok(mut stream) => {
+                            attempts = 0;
+                            let auth = if api_secret.is_empty() {
+                                String::new()
+                            } else {
+                                format!("Authorization: Bearer {api_secret}\r\n")
+                            };
+                            let req = format!(
+                                "GET /traffic HTTP/1.1\r\nHost: 127.0.0.1:{api_port}\r\n{auth}Connection: keep-alive\r\n\r\n"
+                            );
+                            if stream.write_all(req.as_bytes()).await.is_ok() {
+                                let mut reader = BufReader::new(stream);
+                                let mut line = String::new();
+                                loop {
+                                    line.clear();
+                                    match reader.read_line(&mut line).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) if line == "\r\n" || line == "\n" => break,
+                                        Ok(_) => {}
                                     }
-                                    if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
-                                        let up = v.get("up").and_then(|x| x.as_u64()).unwrap_or(0);
-                                        let down =
-                                            v.get("down").and_then(|x| x.as_u64()).unwrap_or(0);
-                                        total_up += up;
-                                        total_down += down;
-                                        mgr.emit(AppEvent::Traffic(TrafficPayload {
-                                            up_bps: up,
-                                            down_bps: down,
-                                            total_up,
-                                            total_down,
-                                            connected_at,
-                                        }));
+                                }
+                                loop {
+                                    if mgr.current_seq() != seq {
+                                        return;
+                                    }
+                                    line.clear();
+                                    match reader.read_line(&mut line).await {
+                                        Ok(0) | Err(_) => break,
+                                        Ok(_) => {
+                                            let t = line.trim();
+                                            if !t.starts_with('{') {
+                                                continue;
+                                            }
+                                            if let Ok(v) = serde_json::from_str::<serde_json::Value>(t) {
+                                                let up =
+                                                    v.get("up").and_then(|x| x.as_u64()).unwrap_or(0);
+                                                let down =
+                                                    v.get("down").and_then(|x| x.as_u64()).unwrap_or(0);
+                                                total_up += up;
+                                                total_down += down;
+                                                mgr.emit(AppEvent::Traffic(TrafficPayload {
+                                                    up_bps: up,
+                                                    down_bps: down,
+                                                    total_up,
+                                                    total_down,
+                                                    connected_at,
+                                                }));
+                                            }
+                                        }
                                     }
                                 }
                             }
+                            attempts += 1;
+                            sleep(Duration::from_millis(400)).await;
+                        }
+                        Err(_) => {
+                            attempts += 1;
+                            sleep(Duration::from_millis(250 * u64::from(attempts))).await;
                         }
                     }
                 }
@@ -629,9 +1172,11 @@ impl CoreManager {
                 let mut prev_tx: Option<u64> = None;
                 loop {
                     sleep(Duration::from_secs(1)).await;
-                    if !mgr.is_running() {
+                    if mgr.current_seq() != seq || !mgr.is_running() {
                         break;
                     }
+                    // On Linux TUN devices: rx_bytes = packets received by OS from tunnel (download),
+                    // tx_bytes = packets transmitted by OS into tunnel (upload).
                     let rx = fs::read_to_string("/sys/class/net/aether-tun/statistics/rx_bytes")
                         .ok()
                         .and_then(|s| s.trim().parse::<u64>().ok());
@@ -640,8 +1185,8 @@ impl CoreManager {
                         .and_then(|s| s.trim().parse::<u64>().ok());
                     if let (Some(r), Some(t)) = (rx, tx) {
                         if let (Some(pr), Some(pt)) = (prev_rx, prev_tx) {
-                            let up = r.saturating_sub(pr);
-                            let down = t.saturating_sub(pt);
+                            let down = r.saturating_sub(pr);
+                            let up = t.saturating_sub(pt);
                             total_up += up;
                             total_down += down;
                             mgr.emit(AppEvent::Traffic(TrafficPayload {
@@ -661,7 +1206,9 @@ impl CoreManager {
         });
 
         if let Ok(mut st) = self.inner.lock() {
-            st.traffic_task = Some(handle);
+            if let Some(old) = st.traffic_task.replace(handle) {
+                old.abort();
+            }
         }
     }
 
@@ -685,7 +1232,9 @@ impl CoreManager {
             .outbound
             .get("server_port")
             .and_then(|v| v.as_u64())
-            .unwrap_or(443) as u16;
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(443);
         let sni = profile
             .outbound
             .pointer("/tls/server_name")
@@ -715,9 +1264,10 @@ impl CoreManager {
             }
         );
         if let Some(ref info) = network {
-            let mut st = load_store();
-            st.network = Some(info.clone());
-            save_store_bg(st);
+            let cloned = info.clone();
+            let _ = update_store_bg(|st| {
+                st.network = Some(cloned);
+            });
         }
 
         if self.current_seq() != seq {
@@ -739,7 +1289,7 @@ impl CoreManager {
             && via_xray
             && !bypass_ips.is_empty()
             && !server.is_empty()
-            && server.parse::<std::net::IpAddr>().is_err()
+            && server.parse::<IpAddr>().is_err()
         {
             dial_address = bypass_ips[0].clone();
         }
@@ -752,7 +1302,7 @@ impl CoreManager {
                         .into(),
                 );
             }
-            xray_port = Self::alloc_port().ok_or("Xray portu ayrilamadi")?;
+            xray_port = Self::alloc_port_excluding(0).ok_or("Xray portu ayrilamadi")?;
             let pins = xray_pins(&profile.outbound, network.as_ref());
             let xcfg = build_xray_config(&profile.outbound, &pins, uplink, xray_port, &dial_address);
             let xcfg_path = data_path("xray-active.json");
@@ -762,28 +1312,39 @@ impl CoreManager {
             )?;
             let mut xcmd = Command::new(xray_bin);
             apply_no_window(&mut xcmd);
-            let xproc = xcmd
+            apply_pdeathsig(&mut xcmd);
+            let mut xproc = xcmd
                 .args(["run", "-c"])
                 .arg(&xcfg_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
                 .map_err(|e| format!("xray baslatilamadi: {e}"))?;
-            if let Ok(mut st) = self.inner.lock() {
-                st.xray_child = Some(xproc);
+            win_job::attach(&xproc);
+            if let Some(xerr) = xproc.stderr.take() {
+                self.spawn_stderr_drain("xray", xerr);
             }
-            Self::wait_port(xray_port, 6000).await?;
+            if self.current_seq() != seq {
+                graceful_stop_child(&mut xproc, false);
+                return Err("iptal edildi".into());
+            }
+            write_pid_file("xray.pid", xproc.id());
+            if let Ok(mut st) = self.inner.lock() {
+                if let Some(mut old) = st.xray_child.replace(xproc) {
+                    graceful_stop_child(&mut old, false);
+                }
+            }
+            self.wait_port_or_exit(xray_port, 6000, seq, true).await?;
         }
 
         if !Self::is_port_free(LOCAL_PORT) {
-            self.stop_async(false).await;
             return Err(format!(
                 "Yerel proxy portu ({LOCAL_PORT}) başka bir uygulama tarafından kullanılıyor."
             ));
         }
 
-        let api_port = Self::alloc_port().unwrap_or(0);
+        let api_port = Self::alloc_port_excluding(xray_port).unwrap_or(0);
         let api_secret: String = if api_port > 0 {
             let bytes: [u8; 12] = rand::thread_rng().gen();
             hex::encode(bytes)
@@ -822,14 +1383,19 @@ impl CoreManager {
             &serde_json::to_string_pretty(&cfg).map_err(|e| e.to_string())?,
         )?;
 
-        let proc = if is_tun && use_pkexec {
+        let mut proc = if is_tun && use_pkexec {
+            #[cfg(target_os = "linux")]
+            let effective_core = Self::stage_for_pkexec(core_bin)?;
+            #[cfg(not(target_os = "linux"))]
+            let effective_core = core_bin.to_path_buf();
+
             self.emit(AppEvent::Status(self.status_payload(
                 None,
                 Some("Yönetici şifresi bekleniyor…".into()),
             )));
             let mut p = Command::new("pkexec")
                 .args(["sh", "-c", &build_pkexec_wrapper(), "_"])
-                .arg(core_bin)
+                .arg(&effective_core)
                 .arg(&cfg_path)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::null())
@@ -838,26 +1404,41 @@ impl CoreManager {
                 .map_err(|e| format!("pkexec baslatilamadi: {e}"))?;
 
             let stderr = p.stderr.take().ok_or("pkexec stderr alinamadi")?;
-            let auth_ok = tokio::task::spawn_blocking(move || {
-                use std::io::BufRead;
-                let mut reader = std::io::BufReader::new(stderr);
-                let mut line = String::new();
-                while let Ok(n) = reader.read_line(&mut line) {
-                    if n == 0 {
-                        return false;
+            let (auth_tx, auth_rx) = tokio::sync::oneshot::channel::<bool>();
+            let mgr_log = self.clone();
+            // CRITICAL: Keep draining stderr until EOF AFTER seeing PKEXEC_AUTH_MARKER so
+            // sing-box never hits a broken pipe (SIGPIPE) when logging warnings/errors!
+            let _ = std::thread::Builder::new()
+                .name("aether-pkexec-log".into())
+                .spawn(move || {
+                    use std::io::BufRead;
+                    let mut reader = std::io::BufReader::new(stderr);
+                    let mut line = String::new();
+                    let mut tx = Some(auth_tx);
+                    while let Ok(n) = reader.read_line(&mut line) {
+                        if n == 0 {
+                            break;
+                        }
+                        if line.contains(PKEXEC_AUTH_MARKER) {
+                            if let Some(sender) = tx.take() {
+                                let _ = sender.send(true);
+                            }
+                        } else {
+                            mgr_log.push_log("core", &line);
+                        }
+                        line.clear();
                     }
-                    if line.contains(PKEXEC_AUTH_MARKER) {
-                        return true;
+                    if let Some(sender) = tx.take() {
+                        let _ = sender.send(false);
                     }
-                    line.clear();
-                }
-                false
-            })
-            .await
-            .unwrap_or(false);
+                });
 
-            if !auth_ok {
-                let _ = p.kill();
+            let auth_ok = auth_rx.await.unwrap_or(false);
+            if !auth_ok || self.current_seq() != seq {
+                graceful_stop_child(&mut p, true);
+                if self.current_seq() != seq {
+                    return Err("iptal edildi".into());
+                }
                 return Err("Yönetici yetkilendirmesi iptal edildi.".into());
             }
             if let Some(ref mut stdin) = p.stdin {
@@ -879,28 +1460,45 @@ impl CoreManager {
             }
             let mut ccmd = Command::new(core_bin);
             apply_no_window(&mut ccmd);
-            ccmd.args(["run", "-c"])
+            apply_pdeathsig(&mut ccmd);
+            let mut p = ccmd
+                .args(["run", "-c"])
                 .arg(&cfg_path)
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
-                .stderr(Stdio::null())
+                .stderr(Stdio::piped())
                 .spawn()
-                .map_err(|e| format!("cekirdek baslatilamadi: {e}"))?
+                .map_err(|e| format!("cekirdek baslatilamadi: {e}"))?;
+            win_job::attach(&p);
+            if let Some(cerr) = p.stderr.take() {
+                self.spawn_stderr_drain("core", cerr);
+            }
+            p
         };
 
+        if self.current_seq() != seq {
+            graceful_stop_child(&mut proc, is_tun && use_pkexec);
+            return Err("iptal edildi".into());
+        }
+
+        if !(is_tun && use_pkexec) {
+            write_pid_file("core.pid", proc.id());
+        }
         if let Ok(mut st) = self.inner.lock() {
-            st.child = Some(proc);
+            if let Some(mut old) = st.child.replace(proc) {
+                let old_pk = st.child_via_pkexec;
+                graceful_stop_child(&mut old, old_pk);
+            }
             st.child_via_pkexec = is_tun && use_pkexec;
             st.active_id = Some(profile.id.clone());
             st.tun_active = is_tun;
         }
 
-        Self::wait_port(LOCAL_PORT, 9000).await?;
+        self.wait_port_or_exit(LOCAL_PORT, 9000, seq, false).await?;
 
-        let mut exit_res = Err("tunel zaman asimi".to_string());
+        let mut exit_res = Err("Tünel zaman aşımı".to_string());
         for i in 0..4 {
             if self.current_seq() != seq {
-                self.stop_async(false).await;
                 return Err("iptal edildi".into());
             }
             match probe_exit_ip(true).await {
@@ -912,30 +1510,51 @@ impl CoreManager {
             }
             sleep(Duration::from_millis(300 + i * 220)).await;
         }
-        let mut final_res = exit_res?;
+        let proxy_res = exit_res?;
+        let mut final_res = proxy_res.clone();
 
         if is_tun {
             let mut direct_ok = None;
+            let mut mismatch_ip = None;
             for i in 0..3 {
                 if self.current_seq() != seq {
-                    self.stop_async(false).await;
                     return Err("iptal edildi".into());
                 }
                 if let Ok(r) = probe_exit_ip(false).await {
-                    direct_ok = Some(r);
-                    break;
+                    if ips_match_for_tun(&proxy_res.0, &r.0) {
+                        direct_ok = Some(r);
+                        break;
+                    } else {
+                        mismatch_ip = Some(r.0);
+                    }
                 }
                 sleep(Duration::from_millis(400 + i * 300)).await;
             }
             if let Some(d) = direct_ok {
                 final_res = d;
+            } else if let Some(isp_ip) = mismatch_ip {
+                self.push_log(
+                    "core",
+                    &format!("TUN dogrulama uyusmazligi: proxy={}, direct={}", proxy_res.0, isp_ip),
+                );
+                return Err(format!(
+                    "TUN yönlendirmesi doğrulanamadı (doğrudan çıkış {isp_ip}, VPN çıkışı {}).",
+                    proxy_res.0
+                ));
             } else {
-                self.stop_async(false).await;
                 return Err("TUN arayüzünden internet trafiği geçmedi.".into());
             }
             clear_system_proxy_async().await;
         } else {
             apply_system_proxy_async().await;
+            if self.current_seq() != seq {
+                clear_system_proxy_async().await;
+                return Err("iptal edildi".into());
+            }
+        }
+
+        if self.current_seq() != seq {
+            return Err("iptal edildi".into());
         }
 
         let now_ms = SystemTime::now()
@@ -948,23 +1567,28 @@ impl CoreManager {
             st.connected_at = now_ms;
             st.active_id = Some(profile.id.clone());
         }
-        self.spawn_traffic_monitor(api_port, api_secret, now_ms, is_tun);
+        self.spawn_traffic_monitor(api_port, api_secret, now_ms, is_tun, seq);
+        self.spawn_watchdog(seq);
         let payload = self.status_payload(None, Some(String::new()));
         self.emit(AppEvent::Status(payload.clone()));
         Ok(payload)
     }
 
-    fn current_seq(&self) -> u64 {
-        self.inner.lock().map(|s| s.connect_seq).unwrap_or(0)
-    }
-
     pub async fn start_core(&self, id: &str, transport: &str) -> Result<StatusPayload, String> {
-        self.stop_async(false).await;
+        // Reserve a fresh sequence number FIRST so any concurrent start_core aborts immediately.
         let seq = {
             let mut st = self.inner.lock().map_err(|_| "lock")?;
             st.connect_seq += 1;
             st.connect_seq
         };
+        let _op = self.op_lock.lock().await;
+        if self.current_seq() != seq {
+            return Err("iptal edildi".into());
+        }
+        self.stop_children_unlocked(false, false, None).await;
+        if self.current_seq() != seq {
+            return Err("iptal edildi".into());
+        }
 
         let store = load_store();
         let bundled_core = Self::resolve_bin("aether-core");
@@ -996,16 +1620,21 @@ impl CoreManager {
             #[cfg(target_os = "linux")]
             {
                 let _ = c_elev;
-                let pw = c_pw.unwrap_or_else(Self::find_passwordless_tun_core);
-                let pk = c_pk.unwrap_or_else(Self::has_pkexec);
-                if let Some(p) = pw {
-                    core_bin = p;
-                } else if pk {
-                    use_pkexec = true;
+                if unsafe { libc::geteuid() } == 0 {
+                    // Already running as root: run bundled core directly without pkexec.
+                    use_pkexec = false;
                 } else {
-                    return Err(
-                        "NEED_ADMIN:TUN modu yönetici yetkisi ister (pkexec bulunamadı).".into(),
-                    );
+                    let pw = c_pw.unwrap_or_else(Self::find_passwordless_tun_core);
+                    let pk = c_pk.unwrap_or_else(Self::has_pkexec);
+                    if let Some(p) = pw {
+                        core_bin = p;
+                    } else if pk {
+                        use_pkexec = true;
+                    } else {
+                        return Err(
+                            "NEED_ADMIN:TUN modu yönetici yetkisi ister (pkexec bulunamadı).".into(),
+                        );
+                    }
                 }
             }
         }
@@ -1050,7 +1679,10 @@ impl CoreManager {
             {
                 Ok(p) => return Ok(p),
                 Err(e) => {
-                    self.stop_async(false).await;
+                    // Only tear down if no newer connection sequence took over.
+                    if self.current_seq() == seq {
+                        self.stop_children_unlocked(false, false, None).await;
+                    }
                     if e.contains("iptal edildi") || e.contains("yetkilendirmesi") {
                         return Err(e);
                     }
@@ -1075,10 +1707,12 @@ impl CoreManager {
             if !bin.exists() {
                 return Err("Çekirdek bulunamadı.".into());
             }
+            // Stage out of AppImage FUSE mount so root (pkexec) can read and install it.
+            let staged = Self::stage_for_pkexec(&bin)?;
             let script = build_tun_install_script(LINUX_SYSTEM_CORE);
             let out = Command::new("pkexec")
                 .args(["sh", "-c", &script, "_"])
-                .arg(&bin)
+                .arg(&staged)
                 .output()
                 .map_err(|e| e.to_string())?;
             if !out.status.success() {
@@ -1105,11 +1739,15 @@ impl CoreManager {
             );
             let mut ps = Command::new("powershell");
             apply_no_window(&mut ps);
-            if ps
+            // Wait for PowerShell UAC launch result so clicking "No" in UAC does NOT close the app.
+            let ok = ps
                 .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &cmd])
-                .spawn()
-                .is_ok()
-            {
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
                 std::process::exit(0);
             }
             false

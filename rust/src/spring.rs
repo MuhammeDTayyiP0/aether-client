@@ -27,8 +27,16 @@ impl Spring {
 
     /// Sub-stepped semi-implicit Euler integration — unconditionally stable at any refresh rate.
     pub fn step(&mut self, dt: f32) -> bool {
+        if !dt.is_finite() || !self.target.is_finite() {
+            return false;
+        }
+        if !self.value.is_finite() || !self.velocity.is_finite() {
+            self.value = self.target;
+            self.velocity = 0.0;
+            return false;
+        }
         let clamped_dt = dt.clamp(0.0005, 0.05);
-        let substeps = 2;
+        let substeps = ((self.stiffness.max(1.0).sqrt() * clamped_dt / 0.25).ceil() as u32).clamp(2, 8);
         let h = clamped_dt / substeps as f32;
         for _ in 0..substeps {
             let force = (self.target - self.value) * self.stiffness;
@@ -91,10 +99,39 @@ pub fn with_alpha(c: Color32, alpha: u8) -> Color32 {
 }
 
 #[inline]
+pub fn blend_tint(base: Color32, tint: Color32, t: f32) -> Color32 {
+    let t = t.clamp(0.0, 1.0);
+    let inv = 1.0 - t;
+    Color32::from_rgba_unmultiplied(
+        (base.r() as f32 * inv + tint.r() as f32 * t).round() as u8,
+        (base.g() as f32 * inv + tint.g() as f32 * t).round() as u8,
+        (base.b() as f32 * inv + tint.b() as f32 * t).round() as u8,
+        base.a(),
+    )
+}
+
+#[inline]
 pub const fn hex_rgb(hex: u32) -> [f32; 3] {
     [
         ((hex >> 16) & 0xff) as f32 / 255.0,
         ((hex >> 8) & 0xff) as f32 / 255.0,
         (hex & 0xff) as f32 / 255.0,
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn spring_ignores_nan_and_converges() {
+        let mut s = Spring::new(0.0, 480.0, 30.0);
+        s.set_target(1.0);
+        assert!(!s.step(f32::NAN));
+        assert!(s.value.is_finite());
+        for _ in 0..300 {
+            s.step(1.0 / 60.0);
+        }
+        assert!((s.value - 1.0).abs() < 0.01);
+    }
 }

@@ -34,7 +34,26 @@ fn percent_decode(s: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8(out).unwrap_or_else(|_| s.to_string())
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn parse_raw_query(raw_query: Option<&str>) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let Some(q) = raw_query else {
+        return map;
+    };
+    for pair in q.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = percent_decode(k);
+        let val = percent_decode(v);
+        if !key.is_empty() {
+            map.insert(key, val);
+        }
+    }
+    map
 }
 
 pub fn decode_base64_flexible(raw: &str) -> Result<String, String> {
@@ -120,16 +139,19 @@ fn tls_block(sni: &str, net_type: &str, alpn_raw: Option<&str>, fp: Option<&str>
     }))
 }
 
-fn reality_tls_block(sni: &str, fp: Option<&str>, pbk: &str, sid: &str) -> Value {
+fn reality_tls_block(sni: &str, fp: Option<&str>, pbk: &str, sid: &str, spx: Option<&str>) -> Value {
+    let mut reality = Map::new();
+    reality.insert("enabled".into(), json!(true));
+    reality.insert("public_key".into(), json!(pbk));
+    reality.insert("short_id".into(), json!(sid));
+    if let Some(s) = spx.map(|v| v.trim()).filter(|v| !v.is_empty()) {
+        reality.insert("spider_x".into(), json!(s));
+    }
     json!({
         "enabled": true,
         "server_name": sni,
         "utls": { "enabled": true, "fingerprint": fp.filter(|s| !s.is_empty()).unwrap_or("chrome") },
-        "reality": {
-            "enabled": true,
-            "public_key": pbk,
-            "short_id": sid
-        }
+        "reality": Value::Object(reality)
     })
 }
 
@@ -238,8 +260,10 @@ pub fn parse_link(link: &str) -> Result<(String, Value), String> {
         }
         let port = d
             .get("port")
-            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
-            .unwrap_or(443) as u16;
+            .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.trim().parse().ok())))
+            .and_then(|p| u16::try_from(p).ok())
+            .filter(|&p| p > 0)
+            .unwrap_or(443);
         let aid = d
             .get("aid")
             .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())))
@@ -292,18 +316,23 @@ pub fn parse_link(link: &str) -> Result<(String, Value), String> {
     if low.starts_with("vless://") || low.starts_with("trojan://") {
         let u = Url::parse(trimmed).map_err(|e| format!("link gecersiz: {e}"))?;
         let proto = u.scheme().to_ascii_lowercase();
-        let cred = percent_decode(u.username());
+        let cred = match u.password() {
+            Some(pw) if proto == "trojan" => {
+                format!("{}:{}", percent_decode(u.username()), percent_decode(pw))
+            }
+            _ => percent_decode(u.username()),
+        };
         let server = u
             .host_str()
             .unwrap_or("")
             .trim_start_matches('[')
             .trim_end_matches(']')
             .to_string();
-        let port = u.port().unwrap_or(443);
+        let port = u.port().filter(|&p| p > 0).unwrap_or(443);
         if server.is_empty() || cred.is_empty() {
             return Err("sunucu veya kimlik eksik".into());
         }
-        let q: HashMap<String, String> = u.query_pairs().into_owned().collect();
+        let q = parse_raw_query(u.query());
         let net_type = q
             .get("type")
             .map(|s| s.to_ascii_lowercase())
@@ -354,9 +383,10 @@ pub fn parse_link(link: &str) -> Result<(String, Value), String> {
                 return Err("Reality linkinde pbk eksik".into());
             }
             let sid = q.get("sid").map(|s| s.trim()).unwrap_or("");
+            let spx = q.get("spx").map(|s| s.as_str());
             ob.insert(
                 "tls".into(),
-                reality_tls_block(&sni, q.get("fp").map(|s| s.as_str()), pbk, sid),
+                reality_tls_block(&sni, q.get("fp").map(|s| s.as_str()), pbk, sid, spx),
             );
         } else if let Some(tls) = tls_block(
             &sni,
@@ -507,10 +537,10 @@ pub fn normalize_subscription(input: &str, default_server: &str) -> Result<Strin
         }
         return Ok(u.to_string());
     }
-    let token = t
-        .trim_start_matches('/')
+    let stripped = t.trim_start_matches('/');
+    let token = stripped
         .strip_prefix("sub/")
-        .unwrap_or(t)
+        .unwrap_or(stripped)
         .trim();
     let ok = token.len() >= 8
         && token.len() <= 64
@@ -575,14 +605,14 @@ pub fn parse_sub_userinfo(header: &str) -> Option<SubInfo> {
 }
 
 pub fn parse_subscription(text: &str) -> Result<Vec<Profile>, String> {
-    let mut t = text.trim().to_string();
+    let mut t = text.trim_start_matches('\u{FEFF}').trim().to_string();
     if t.is_empty() {
         return Err("abonelik bos".into());
     }
     if !t.starts_with('{') && !t.starts_with('[') && !t.contains("://") {
         if let Ok(dec) = decode_base64_flexible(&t) {
             if dec.contains("://") {
-                t = dec.trim().to_string();
+                t = dec.trim_start_matches('\u{FEFF}').trim().to_string();
             }
         }
     }
@@ -1062,12 +1092,15 @@ pub fn build_xray_config(
         let fp = tls.and_then(|x| x.pointer("/utls/fingerprint")).and_then(|v| v.as_str()).unwrap_or("chrome");
         let pbk = tls.and_then(|x| x.pointer("/reality/public_key")).and_then(|v| v.as_str()).unwrap_or("");
         let sid = tls.and_then(|x| x.pointer("/reality/short_id")).and_then(|v| v.as_str()).unwrap_or("");
-        stream.insert("realitySettings".into(), json!({
-            "serverName": sni,
-            "fingerprint": fp,
-            "publicKey": pbk,
-            "shortId": sid
-        }));
+        let mut rs = Map::new();
+        rs.insert("serverName".into(), json!(sni));
+        rs.insert("fingerprint".into(), json!(fp));
+        rs.insert("publicKey".into(), json!(pbk));
+        rs.insert("shortId".into(), json!(sid));
+        if let Some(spx) = tls.and_then(|x| x.pointer("/reality/spider_x")).and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            rs.insert("spiderX".into(), json!(spx));
+        }
+        stream.insert("realitySettings".into(), Value::Object(rs));
     } else if let Some(tls_v) = tls {
         let sni = tls_v.get("server_name").and_then(|v| v.as_str()).unwrap_or(orig_server);
         let fp = tls_v.pointer("/utls/fingerprint").and_then(|v| v.as_str()).unwrap_or("chrome");
@@ -1298,6 +1331,29 @@ mod tests {
             migrate_subscription_url("https://vpn.geldesat.com/sub/abcdefgh", "12bmuminleri.geldesat.com", &["vpn.geldesat.com"]),
             "https://12bmuminleri.geldesat.com/sub/abcdefgh"
         );
+        assert_eq!(
+            normalize_subscription("/valid_token_1234", D).unwrap(),
+            format!("https://{D}/sub/valid_token_1234")
+        );
+    }
+
+    #[test]
+    fn parses_plus_in_query_colon_in_trojan_bom_and_reality_spx() {
+        let vless = format!("vless://{UUID}@{D}:443?encryption=mlkem+key+1&security=reality&pbk=PBK+1&sid=01ab&spx=%2Ftest&type=tcp#Real");
+        let (_, ob) = parse_link(&vless).unwrap();
+        assert_eq!(ob.get("encryption").and_then(|v| v.as_str()), Some("mlkem+key+1"));
+        assert_eq!(ob.pointer("/tls/reality/public_key").and_then(|v| v.as_str()), Some("PBK+1"));
+        assert_eq!(ob.pointer("/tls/reality/spider_x").and_then(|v| v.as_str()), Some("/test"));
+        let xcfg = build_xray_config(&ob, &[], None, 17891, "");
+        assert_eq!(xcfg.pointer("/outbounds/0/streamSettings/realitySettings/spiderX").and_then(|v| v.as_str()), Some("/test"));
+
+        let trojan = format!("trojan://user:secret_pass@{D}:443?security=tls&sni={D}#Tr");
+        let (_, tob) = parse_link(&trojan).unwrap();
+        assert_eq!(tob.get("password").and_then(|v| v.as_str()), Some("user:secret_pass"));
+
+        let with_bom = format!("\u{FEFF}{trojan}");
+        let profs = parse_subscription(&with_bom).unwrap();
+        assert_eq!(profs.len(), 1);
     }
 
     #[test]

@@ -228,6 +228,7 @@ jobs:
           Icon=aether-rs
           Type=Application
           Categories=Network;
+          StartupWMClass=Aether
           EOF
           cat > "$DEBROOT/DEBIAN/control" <<EOF
           Package: aether-rs
@@ -235,9 +236,20 @@ jobs:
           Section: net
           Priority: optional
           Architecture: amd64
+          Depends: libgl1 | libgl1-mesa-glx, libegl1, libx11-6, libxkbcommon0
+          Recommends: libcap2-bin, pkexec | policykit-1
           Maintainer: Aether <noreply@aether.local>
           Description: Aether Pure Native Rust + OpenGL GPU VPN Client
           EOF
+          cat > "$DEBROOT/DEBIAN/postrm" <<'EOF'
+          #!/bin/sh
+          set -e
+          if [ "$1" = "purge" ] || [ "$1" = "remove" ]; then
+            rm -f /usr/local/lib/aether/aether-core /etc/sysctl.d/99-aether-vpn.conf
+            rmdir /usr/local/lib/aether 2>/dev/null || true
+          fi
+          EOF
+          chmod 755 "$DEBROOT/DEBIAN/postrm"
           dpkg-deb --build "$DEBROOT" "dist/aether-rs-${VER}-linux-amd64.deb"
 
           # 2. Build clean no-FUSE AppImage
@@ -260,6 +272,7 @@ jobs:
           Icon=aether-rs
           Type=Application
           Categories=Network;
+          StartupWMClass=Aether
           EOF
           cp icons/128x128.png "$APPDIR/aether-rs.png"
           cp icons/128x128.png "$APPDIR/.DirIcon"
@@ -280,6 +293,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: "./rust -> target"
+      - name: Run Rust unit tests (Windows)
+        working-directory: rust
+        run: cargo test --verbose
       - name: Fetch Windows sing-box, Xray & Wintun (Rust)
         shell: bash
         run: |
@@ -330,6 +346,10 @@ jobs:
           !insertmacro MUI_LANGUAGE "Turkish"
           !insertmacro MUI_LANGUAGE "English"
           Section "Install"
+            nsExec::ExecToLog 'taskkill /f /im Aether.exe'
+            nsExec::ExecToLog 'taskkill /f /im aether-core.exe'
+            nsExec::ExecToLog 'taskkill /f /im aether-xray.exe'
+            Sleep 400
             SetOutPath "\$INSTDIR"
             File "..\\portable\\Aether.exe"
             File "..\\portable\\icon.ico"
@@ -339,8 +359,20 @@ jobs:
             CreateShortcut "\$SMPROGRAMS\\Aether\\Aether.lnk" "\$INSTDIR\\Aether.exe" "" "\$INSTDIR\\icon.ico"
             CreateShortcut "\$DESKTOP\\Aether.lnk" "\$INSTDIR\\Aether.exe" "" "\$INSTDIR\\icon.ico"
             WriteUninstaller "\$INSTDIR\\Uninstall.exe"
+            WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Aether" "DisplayName" "Aether (Rust GPU)"
+            WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Aether" "DisplayVersion" "${VER}"
+            WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Aether" "Publisher" "Aether"
+            WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Aether" "DisplayIcon" "\$INSTDIR\\icon.ico"
+            WriteRegStr HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Aether" "UninstallString" '"\$INSTDIR\\Uninstall.exe"'
+            WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Aether" "NoModify" 1
+            WriteRegDWORD HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Aether" "NoRepair" 1
           SectionEnd
           Section "Uninstall"
+            nsExec::ExecToLog 'taskkill /f /im Aether.exe'
+            nsExec::ExecToLog 'taskkill /f /im aether-core.exe'
+            nsExec::ExecToLog 'taskkill /f /im aether-xray.exe'
+            Sleep 400
+            DeleteRegKey HKCU "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\Aether"
             Delete "\$DESKTOP\\Aether.lnk"
             RMDir /r "\$SMPROGRAMS\\Aether"
             RMDir /r "\$INSTDIR"

@@ -1,7 +1,10 @@
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Mutex, OnceLock, RwLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::links::migrate_subscription_url;
@@ -11,6 +14,16 @@ static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
 static STORE_CACHE: OnceLock<RwLock<Store>> = OnceLock::new();
 static DISK_WRITE_LOCK: Mutex<()> = Mutex::new(());
 static BG_WRITER_TX: OnceLock<Sender<()>> = OnceLock::new();
+static TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[cfg(unix)]
+fn tighten_dir_perms(dir: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn tighten_dir_perms(_dir: &Path) {}
 
 pub fn data_dir() -> PathBuf {
     DATA_DIR_CACHE
@@ -36,11 +49,55 @@ pub fn data_path(name: &str) -> PathBuf {
 pub fn write_atomic(file: &Path, content: &str) -> Result<(), String> {
     if let Some(parent) = file.parent() {
         fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        tighten_dir_perms(parent);
     }
-    let tmp = file.with_extension(format!("{}.tmp", std::process::id()));
-    fs::write(&tmp, content).map_err(|e| e.to_string())?;
-    fs::rename(&tmp, file).map_err(|e| e.to_string())?;
-    Ok(())
+    let seq = TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let file_name = file
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("aether");
+    let tmp = file.with_file_name(format!(".{file_name}.{}.{seq}.tmp", std::process::id()));
+
+    let write_res = (|| -> Result<(), String> {
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true).truncate(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut f = opts.open(&tmp).map_err(|e| e.to_string())?;
+        f.write_all(content.as_bytes()).map_err(|e| e.to_string())?;
+        f.sync_all().map_err(|e| e.to_string())?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(e);
+    }
+
+    let mut last_err = String::new();
+    for attempt in 0..4 {
+        match fs::rename(&tmp, file) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = fs::set_permissions(file, fs::Permissions::from_mode(0o600));
+                }
+                return Ok(());
+            }
+            Err(e) => {
+                last_err = e.to_string();
+                if attempt < 3 {
+                    std::thread::sleep(Duration::from_millis(25 * (attempt as u64 + 1)));
+                }
+            }
+        }
+    }
+    let _ = fs::remove_file(&tmp);
+    Err(last_err)
 }
 
 pub fn migrate_store(mut store: Store) -> Store {
@@ -83,7 +140,20 @@ fn load_store_from_disk() -> Store {
         Ok(s) => s,
         Err(_) => return Store::default(),
     };
-    let parsed: Store = serde_json::from_str(&raw).unwrap_or_default();
+    let parsed: Store = match serde_json::from_str(&raw) {
+        Ok(s) => s,
+        Err(_) => {
+            if !raw.trim().is_empty() {
+                let ts = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_secs())
+                    .unwrap_or(0);
+                let backup = data_path(&format!("profiles.json.corrupt.{ts}"));
+                let _ = fs::copy(&path, &backup);
+            }
+            Store::default()
+        }
+    };
     migrate_store(parsed)
 }
 
@@ -95,26 +165,18 @@ pub fn load_store() -> Store {
     store_lock()
         .read()
         .map(|g| g.clone())
-        .unwrap_or_else(|_| load_store_from_disk())
+        .unwrap_or_else(|e| e.into_inner().clone())
 }
 
 fn flush_store_to_disk(store: &Store) -> Result<(), String> {
-    let _guard = DISK_WRITE_LOCK.lock().map_err(|_| "disk lock".to_string())?;
+    let _guard = DISK_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
     let text = serde_json::to_string_pretty(store).map_err(|e| e.to_string())?;
     write_atomic(&data_path("profiles.json"), &text)
 }
 
-pub fn save_store(store: &Store) -> Result<(), String> {
-    if let Ok(mut w) = store_lock().write() {
-        *w = store.clone();
-    }
-    flush_store_to_disk(store)
-}
-
-pub fn save_store_bg(store: Store) {
-    if let Ok(mut w) = store_lock().write() {
-        *w = store;
-    }
+fn enqueue_bg_flush() {
     let tx = BG_WRITER_TX.get_or_init(|| {
         let (tx, rx) = mpsc::channel::<()>();
         let _ = std::thread::Builder::new()
@@ -132,18 +194,87 @@ pub fn save_store_bg(store: Store) {
     let _ = tx.send(());
 }
 
+#[allow(dead_code)]
+pub fn save_store(store: &Store) -> Result<(), String> {
+    {
+        let mut w = store_lock().write().unwrap_or_else(|e| e.into_inner());
+        *w = store.clone();
+    }
+    flush_store_to_disk(store)
+}
+
+#[allow(dead_code)]
+pub fn save_store_bg(store: Store) {
+    {
+        let mut w = store_lock().write().unwrap_or_else(|e| e.into_inner());
+        *w = store;
+    }
+    enqueue_bg_flush();
+}
+
+/// Atomic read-modify-write under the store lock, flushing synchronously to disk.
+pub fn update_store<F>(f: F) -> Result<Store, String>
+where
+    F: FnOnce(&mut Store),
+{
+    let snapshot = {
+        let mut w = store_lock().write().unwrap_or_else(|e| e.into_inner());
+        f(&mut w);
+        w.clone()
+    };
+    flush_store_to_disk(&snapshot)?;
+    Ok(snapshot)
+}
+
+/// Atomic read-modify-write under the store lock, coalesced async flush to disk.
+pub fn update_store_bg<F>(f: F) -> Store
+where
+    F: FnOnce(&mut Store),
+{
+    let snapshot = {
+        let mut w = store_lock().write().unwrap_or_else(|e| e.into_inner());
+        f(&mut w);
+        w.clone()
+    };
+    enqueue_bg_flush();
+    snapshot
+}
+
 pub fn mask_subscription(raw_url: &str) -> String {
     match Url::parse(raw_url) {
         Ok(u) => {
             let host = u.host_str().unwrap_or("");
-            let segs: Vec<&str> = u.path().split('/').collect();
+            let trimmed_path = u.path().trim_end_matches('/');
+            let segs: Vec<&str> = trimmed_path.split('/').collect();
             if let Some((token, prefix)) = segs.split_last() {
-                let short: String = token.chars().take(4).collect();
-                format!("{}{}/{}…", host, prefix.join("/"), short)
+                if !token.is_empty() {
+                    let short: String = token.chars().take(4).collect();
+                    return format!("{}{}/{}…", host, prefix.join("/"), short);
+                }
+            }
+            if !host.is_empty() {
+                format!("{host}/…")
             } else {
                 raw_url.chars().take(28).collect()
             }
         }
         Err(_) => raw_url.chars().take(28).collect(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn masks_subscription_even_with_trailing_slash() {
+        assert_eq!(
+            mask_subscription("https://example.com/sub/SECRET_TOKEN_9999/"),
+            "example.com/sub/SECR…"
+        );
+        assert_eq!(
+            mask_subscription("https://example.com/sub/ABCD1234"),
+            "example.com/sub/ABCD…"
+        );
     }
 }

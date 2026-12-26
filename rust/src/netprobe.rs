@@ -8,7 +8,7 @@ use std::collections::HashMap;
 use std::net::IpAddr;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::time::timeout;
 use tokio_rustls::TlsConnector;
@@ -148,12 +148,10 @@ fn crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
 fn cached_root_store() -> Arc<RootCertStore> {
     ROOT_STORE
         .get_or_init(|| {
+            // IMPORTANT: Use Mozilla WebPKI roots ONLY (exclude OS native certs) so corporate/MEB
+            // root CAs installed in the system trust store are reliably detected as SSL MITM.
             let mut store = RootCertStore::empty();
             store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-            let native = rustls_native_certs::load_native_certs();
-            for cert in native.certs {
-                let _ = store.add(cert);
-            }
             Arc::new(store)
         })
         .clone()
@@ -188,27 +186,37 @@ async fn connect_raw_or_proxy(
         .map_err(|_| "kurum proxy'si zaman asimi".to_string())?
         .map_err(|e| format!("kurum proxy hatasi: {e}"))?;
 
+        let authority = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
         let req = format!(
-            "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: keep-alive\r\n\r\n"
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nConnection: keep-alive\r\n\r\n"
         );
         s.write_all(req.as_bytes())
             .await
             .map_err(|e| format!("CONNECT yazilamadi: {e}"))?;
-        let mut buf = Vec::with_capacity(512);
-        let mut b = [0u8; 1];
-        loop {
-            let n = timeout(Duration::from_secs(6), s.read(&mut b))
-                .await
-                .map_err(|_| "kurum proxy yanit zaman asimi".to_string())?
-                .map_err(|e| format!("CONNECT okunamadi: {e}"))?;
-            if n == 0 {
-                return Err("kurum proxy baglantiyi kapatti".into());
+        let buf = timeout(Duration::from_secs(6), async {
+            let mut buf = Vec::with_capacity(512);
+            let mut b = [0u8; 1];
+            loop {
+                let n = s
+                    .read(&mut b)
+                    .await
+                    .map_err(|e| format!("CONNECT okunamadi: {e}"))?;
+                if n == 0 {
+                    return Err("kurum proxy baglantiyi kapatti".to_string());
+                }
+                buf.push(b[0]);
+                if buf.ends_with(b"\r\n\r\n") || buf.len() > 4096 {
+                    break;
+                }
             }
-            buf.push(b[0]);
-            if buf.ends_with(b"\r\n\r\n") || buf.len() > 4096 {
-                break;
-            }
-        }
+            Ok::<Vec<u8>, String>(buf)
+        })
+        .await
+        .map_err(|_| "kurum proxy yanit zaman asimi".to_string())??;
         let header = String::from_utf8_lossy(&buf);
         let first = header.lines().next().unwrap_or("");
         if !first.contains(" 200") {
@@ -254,6 +262,30 @@ async fn open_probing_tls(
         .map_err(|e| format!("TLS hatasi: {e}"))?;
     let cap = captured.lock().ok().and_then(|g| g.clone());
     Ok((tls, cap))
+}
+
+async fn open_verified_tls(
+    host: &str,
+    servername: &str,
+    port: u16,
+    uplink: Option<&UplinkProxy>,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>, String> {
+    let tcp = connect_raw_or_proxy(host, port, uplink).await?;
+    let provider = crypto_provider();
+    let mut cfg = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|e| format!("tls versions: {e}"))?
+        .with_root_certificates(cached_root_store())
+        .with_no_client_auth();
+    cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+
+    let sni = ServerName::try_from(servername.to_string())
+        .map_err(|_| format!("gecersiz SNI: {servername}"))?;
+    let connector = TlsConnector::from(Arc::new(cfg));
+    timeout(Duration::from_secs(7), connector.connect(sni, tcp))
+        .await
+        .map_err(|_| "TLS zaman asimi".to_string())?
+        .map_err(|e| format!("TLS hatasi: {e}"))
 }
 
 fn chain_to_network_info(host: &str, cap: CapturedChain) -> NetworkInfo {
@@ -302,24 +334,104 @@ pub async fn probe_network(
 
 fn decode_chunked(body: &[u8]) -> Vec<u8> {
     let mut out = Vec::new();
-    let mut i = 0;
+    let mut i = 0usize;
     while i < body.len() {
         let Some(pos) = body[i..].windows(2).position(|w| w == b"\r\n") else {
             break;
         };
-        let size_str = String::from_utf8_lossy(&body[i..i + pos]);
+        let Some(line_end) = i.checked_add(pos) else {
+            break;
+        };
+        let size_str = String::from_utf8_lossy(&body[i..line_end]);
         let size_hex = size_str.split(';').next().unwrap_or("").trim();
         let Ok(len) = usize::from_str_radix(size_hex, 16) else {
             break;
         };
-        i += pos + 2;
-        if len == 0 || i + len > body.len() {
+        let Some(data_start) = line_end.checked_add(2) else {
+            break;
+        };
+        if len == 0 {
             break;
         }
-        out.extend_from_slice(&body[i..i + len]);
-        i += len + 2;
+        let Some(data_end) = data_start.checked_add(len) else {
+            break;
+        };
+        if data_end > body.len() {
+            break;
+        }
+        out.extend_from_slice(&body[data_start..data_end]);
+        i = match data_end.checked_add(2) {
+            Some(next) => next,
+            None => break,
+        };
     }
     out
+}
+
+async fn read_http_response<R: AsyncRead + Unpin>(
+    stream: &mut R,
+    max_bytes: usize,
+    max_wait: Duration,
+) -> Result<Vec<u8>, String> {
+    timeout(max_wait, async {
+        let mut raw = Vec::with_capacity(4096);
+        let mut chunk = [0u8; 8192];
+        let mut header_end: Option<usize> = None;
+        let mut content_len: Option<usize> = None;
+        let mut is_chunked = false;
+
+        loop {
+            let n = stream
+                .read(&mut chunk)
+                .await
+                .map_err(|e| format!("yanit okunamadi: {e}"))?;
+            if n == 0 {
+                break;
+            }
+            if raw.len().saturating_add(n) > max_bytes {
+                return Err("yanit cok buyuk".into());
+            }
+            raw.extend_from_slice(&chunk[..n]);
+
+            if header_end.is_none() {
+                if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let end = sep + 4;
+                    header_end = Some(end);
+                    let head_str = String::from_utf8_lossy(&raw[..sep]);
+                    for line in head_str.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            let kl = k.trim().to_ascii_lowercase();
+                            if kl == "content-length" {
+                                content_len = v.trim().parse::<usize>().ok();
+                            } else if kl == "transfer-encoding"
+                                && v.to_ascii_lowercase().contains("chunked")
+                            {
+                                is_chunked = true;
+                            }
+                        }
+                    }
+                }
+            }
+
+            if let Some(end) = header_end {
+                let body_so_far = &raw[end..];
+                if let Some(cl) = content_len {
+                    if body_so_far.len() >= cl {
+                        raw.truncate(end + cl);
+                        break;
+                    }
+                } else if is_chunked
+                    && (body_so_far == b"0\r\n\r\n"
+                        || body_so_far.ends_with(b"\r\n0\r\n\r\n"))
+                {
+                    break;
+                }
+            }
+        }
+        Ok::<Vec<u8>, String>(raw)
+    })
+    .await
+    .map_err(|_| "zaman asimi".to_string())?
 }
 
 pub struct HttpFetchResult {
@@ -332,6 +444,7 @@ pub async fn fetch_https(
     url_str: &str,
     uplink: Option<&UplinkProxy>,
     via_local_vpn: bool,
+    skip_network_record: bool,
     version: &str,
 ) -> Result<HttpFetchResult, String> {
     let mut current = url_str.to_string();
@@ -354,7 +467,12 @@ pub async fn fetch_https(
             None => host.clone(),
         };
 
-        let (mut tls, cap) = open_probing_tls(&host, &host, port, uplink).await?;
+        let (mut tls, cap) = if via_local_vpn {
+            // Inside the VPN tunnel there is no local SSL MITM — enforce full WebPKI verification.
+            (open_verified_tls(&host, &host, port, uplink).await?, None)
+        } else {
+            open_probing_tls(&host, &host, port, uplink).await?
+        };
         let req = format!(
             "GET {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: AetherClient/{version}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n"
         );
@@ -362,14 +480,7 @@ pub async fn fetch_https(
             .await
             .map_err(|e| format!("istek yazilamadi: {e}"))?;
 
-        let mut raw = Vec::new();
-        timeout(Duration::from_secs(12), tls.read_to_end(&mut raw))
-            .await
-            .map_err(|_| "zaman asimi".to_string())?
-            .map_err(|e| format!("yanit okunamadi: {e}"))?;
-        if raw.len() > 2_500_000 {
-            return Err("yanit cok buyuk".into());
-        }
+        let raw = read_http_response(&mut tls, 2_500_000, Duration::from_secs(12)).await?;
 
         let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             return Err("gecersiz HTTP yaniti".into());
@@ -415,7 +526,7 @@ pub async fn fetch_https(
                 msg
             });
         }
-        let network = if !via_local_vpn {
+        let network = if !skip_network_record {
             cap.map(|c| chain_to_network_info(&host, c))
         } else {
             None
@@ -479,7 +590,10 @@ pub fn extract_sub_info(headers: &HashMap<String, String>, body: &str) -> Option
                 .and_then(|v| v.as_str())
                 .filter(|s| !s.is_empty())
                 .and_then(|d| {
-                    chrono::DateTime::parse_from_rfc3339(&format!("{d}T23:59:59+03:00"))
+                    chrono::DateTime::parse_from_rfc3339(d)
+                        .or_else(|_| {
+                            chrono::DateTime::parse_from_rfc3339(&format!("{d}T23:59:59+03:00"))
+                        })
                         .ok()
                         .map(|dt| dt.timestamp().max(0) as u64)
                 })
@@ -499,12 +613,13 @@ pub async fn pull_remote_subscription(
     sub_url: &str,
     uplink: Option<&UplinkProxy>,
     via_local_vpn: bool,
+    skip_network_record: bool,
     version: &str,
 ) -> Result<(Vec<Profile>, Option<SubInfo>, Option<NetworkInfo>), String> {
     let candidates = subscription_candidates(sub_url)?;
     let mut last_err = "abonelik alinamadi".to_string();
     for cand in candidates {
-        match fetch_https(&cand, uplink, via_local_vpn, version).await {
+        match fetch_https(&cand, uplink, via_local_vpn, skip_network_record, version).await {
             Ok(res) => {
                 let profiles = parse_subscription(&res.body)?;
                 let sub_info = extract_sub_info(&res.headers, &res.body);
@@ -548,17 +663,40 @@ async fn probe_http_ip(url_str: &str, via_proxy: bool) -> Result<(String, u64), 
         .write_all(req.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    let mut raw = Vec::new();
-    timeout(Duration::from_secs(4), stream.read_to_end(&mut raw))
+    let raw = read_http_response(&mut stream, 65_536, Duration::from_secs(4))
         .await
-        .map_err(|_| "tunel zaman asimi".to_string())?
-        .map_err(|e| e.to_string())?;
-    let text = String::from_utf8_lossy(&raw);
-    let body = text
-        .split_once("\r\n\r\n")
-        .map(|(_, b)| b)
-        .unwrap_or(&text);
-    let ip = parse_ip(body);
+        .map_err(|_| "tunel zaman asimi".to_string())?;
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("gecersiz yanit".into());
+    };
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if status_code != 200 {
+        return Err(format!("HTTP {status_code}"));
+    }
+    let is_chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':')
+            .map(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+            .unwrap_or(false)
+    });
+    let body_raw = &raw[sep + 4..];
+    let body_bytes = if is_chunked {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+    let body_text = String::from_utf8_lossy(&body_bytes);
+    let ip = parse_ip(&body_text);
     if ip.is_empty() {
         return Err("ip alinamadi".into());
     }
@@ -640,4 +778,20 @@ pub async fn resolve_host_ipv4(host: &str) -> Vec<String> {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decode_chunked_handles_normal_and_overflow_inputs_without_panic() {
+        assert_eq!(
+            decode_chunked(b"5\r\nhello\r\n6\r\n world\r\n0\r\n\r\n"),
+            b"hello world"
+        );
+        // Malicious/corrupt huge chunk length must never overflow or panic!
+        assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n").is_empty());
+        assert!(decode_chunked(b"7fffffffffffffff\r\nabc").is_empty());
+    }
 }

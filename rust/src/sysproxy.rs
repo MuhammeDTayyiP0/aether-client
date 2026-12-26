@@ -1,21 +1,26 @@
+use serde::{Deserialize, Serialize};
 use std::fs;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::OnceLock;
+use std::time::{Duration, Instant};
 
 use crate::models::{BrowserLaunchResult, SystemProxyInfo, UplinkProxy, LOCAL_PORT};
 use crate::store::{data_path, write_atomic};
 
 static DESKTOP_ENV_CACHE: OnceLock<String> = OnceLock::new();
 #[cfg(target_os = "linux")]
-static LINUX_PROXY_TOOLS: OnceLock<(bool, bool, bool)> = OnceLock::new();
+static LINUX_PROXY_TOOLS: OnceLock<(bool, bool, bool, bool, bool, bool)> = OnceLock::new();
 
 #[cfg(target_os = "linux")]
-fn linux_proxy_tools() -> (bool, bool, bool) {
+fn linux_proxy_tools() -> (bool, bool, bool, bool, bool, bool) {
     *LINUX_PROXY_TOOLS.get_or_init(|| {
         (
             which::which("gsettings").is_ok(),
             which::which("kwriteconfig6").is_ok(),
             which::which("kwriteconfig5").is_ok(),
+            which::which("kreadconfig6").is_ok(),
+            which::which("kreadconfig5").is_ok(),
+            which::which("dbus-send").is_ok(),
         )
     })
 }
@@ -23,33 +28,206 @@ fn linux_proxy_tools() -> (bool, bool, bool) {
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+#[cfg(target_os = "windows")]
+const WIN_PROXY_KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+
+#[cfg(target_os = "windows")]
+const WIN_PROXY_OVERRIDE: &str = "localhost;127.*;10.*;172.16.*;172.17.*;172.18.*;172.19.*;172.20.*;172.21.*;172.22.*;172.23.*;172.24.*;172.25.*;172.26.*;172.27.*;172.28.*;172.29.*;172.30.*;172.31.*;192.168.*;<local>";
+
+#[cfg(target_os = "windows")]
+#[link(name = "wininet")]
+extern "system" {
+    fn InternetSetOptionW(
+        h_internet: *mut std::ffi::c_void,
+        dw_option: u32,
+        lp_buffer: *mut std::ffi::c_void,
+        dw_buffer_length: u32,
+    ) -> i32;
+}
+
+#[cfg(target_os = "windows")]
+fn notify_wininet_proxy_changed() {
+    const INTERNET_OPTION_REFRESH: u32 = 37;
+    const INTERNET_OPTION_SETTINGS_CHANGED: u32 = 39;
+    unsafe {
+        let _ = InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_SETTINGS_CHANGED,
+            std::ptr::null_mut(),
+            0,
+        );
+        let _ = InternetSetOptionW(
+            std::ptr::null_mut(),
+            INTERNET_OPTION_REFRESH,
+            std::ptr::null_mut(),
+            0,
+        );
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct GnomeProxySnap {
+    mode: String,
+    http_host: String,
+    http_port: String,
+    https_host: String,
+    https_port: String,
+    ignore_hosts: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct KdeProxySnap {
+    proxy_type: String,
+    http_proxy: String,
+    https_proxy: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct WinProxySnap {
+    enable: u32,
+    server: String,
+    override_list: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ProxySnapshot {
+    armed: bool,
+    #[serde(default)]
+    gnome: Option<GnomeProxySnap>,
+    #[serde(default)]
+    kde6: Option<KdeProxySnap>,
+    #[serde(default)]
+    kde5: Option<KdeProxySnap>,
+    #[serde(default)]
+    win: Option<WinProxySnap>,
+}
+
 fn try_cmd(bin: &str, args: &[&str]) -> Option<String> {
     let mut cmd = Command::new(bin);
-    cmd.args(args);
+    cmd.args(args).stdout(Stdio::piped()).stderr(Stdio::null());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
-    let out = cmd.output().ok()?;
+    let mut child = cmd.spawn().ok()?;
+    let deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if !status.success() {
+                    return None;
+                }
+                let mut buf = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = std::io::Read::read_to_end(&mut out, &mut buf);
+                }
+                return Some(String::from_utf8_lossy(&buf).trim().to_string());
+            }
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+}
+
+async fn try_cmd_async<const N: usize>(bin: &str, args: [&str; N]) -> Option<String> {
+    let mut cmd = tokio::process::Command::new(bin);
+    cmd.args(args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    #[cfg(target_os = "windows")]
+    {
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = tokio::time::timeout(Duration::from_secs(4), cmd.output())
+        .await
+        .ok()?
+        .ok()?;
     if !out.status.success() {
         return None;
     }
     Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
 }
 
-async fn try_cmd_async<const N: usize>(bin: &str, args: [&str; N]) -> Option<String> {
-    let mut cmd = tokio::process::Command::new(bin);
-    cmd.args(args);
-    #[cfg(target_os = "windows")]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
+#[cfg(target_os = "linux")]
+fn strip_gsettings_quotes(s: &str) -> String {
+    s.trim().trim_matches('\'').trim_matches('"').to_string()
+}
+
+#[cfg(target_os = "linux")]
+async fn notify_kde_proxy_changed_async(has_dbus: bool) {
+    if !has_dbus {
+        return;
     }
-    let out = cmd.output().await.ok()?;
-    if !out.status.success() {
-        return None;
+    let _ = try_cmd_async(
+        "dbus-send",
+        [
+            "--type=signal",
+            "/KIO/Scheduler",
+            "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+            "string:",
+        ],
+    )
+    .await;
+}
+
+#[cfg(target_os = "linux")]
+fn notify_kde_proxy_changed_sync(has_dbus: bool) {
+    if !has_dbus {
+        return;
     }
-    Some(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    let _ = try_cmd(
+        "dbus-send",
+        &[
+            "--type=signal",
+            "/KIO/Scheduler",
+            "org.kde.KIO.Scheduler.reparseSlaveConfiguration",
+            "string:",
+        ],
+    );
+}
+
+#[cfg(target_os = "windows")]
+fn parse_reg_query_value(output: &str, name: &str) -> Option<String> {
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if !trimmed.to_ascii_lowercase().starts_with(&name.to_ascii_lowercase()) {
+            continue;
+        }
+        let mut parts = trimmed.splitn(3, |c: char| c.is_whitespace());
+        let _key = parts.next()?;
+        let rest = parts.next()?;
+        let rem = parts.next().unwrap_or("");
+        // Format: <Name>    REG_SZ    <Value>
+        let combined = format!("{rest} {rem}");
+        if let Some((_, val)) = combined.trim().split_once(char::is_whitespace) {
+            return Some(val.trim().to_string());
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "windows")]
+fn parse_reg_dword(output: &str, name: &str) -> Option<u32> {
+    let raw = parse_reg_query_value(output, name)?;
+    let s = raw.trim();
+    if let Some(hex) = s.strip_prefix("0x").or_else(|| s.strip_prefix("0X")) {
+        u32::from_str_radix(hex, 16).ok()
+    } else {
+        s.parse::<u32>().ok()
+    }
 }
 
 pub fn detect_desktop_env() -> String {
@@ -145,6 +323,24 @@ fn parse_proxy_host_port(raw: &str) -> Option<UplinkProxy> {
     if s.is_empty() {
         return None;
     }
+    // Handle Windows per-protocol string like "http=10.0.0.1:8080;https=10.0.0.1:8443"
+    if s.contains('=') {
+        let mut chosen = None;
+        for part in s.split(';') {
+            if let Some((proto, addr)) = part.split_once('=') {
+                let pl = proto.trim().to_ascii_lowercase();
+                if pl == "https" {
+                    chosen = Some(addr.trim().to_string());
+                    break;
+                } else if pl == "http" && chosen.is_none() {
+                    chosen = Some(addr.trim().to_string());
+                }
+            }
+        }
+        if let Some(c) = chosen {
+            s = c;
+        }
+    }
     if let Some(pos) = s.find("://") {
         s = s[pos + 3..].to_string();
     }
@@ -156,8 +352,8 @@ fn parse_proxy_host_port(raw: &str) -> Option<UplinkProxy> {
     }
     let (host, port_str) = s.rsplit_once(':')?;
     let host = host.trim_matches(|c| c == '[' || c == ']');
-    let port: u16 = port_str.parse().ok()?;
-    if host.is_empty() || host == "127.0.0.1" || host == "localhost" {
+    let port: u16 = port_str.trim().parse().ok()?;
+    if port == 0 || host.is_empty() || host == "127.0.0.1" || host == "localhost" || host == "::1" {
         return None;
     }
     Some(UplinkProxy {
@@ -176,15 +372,63 @@ pub fn detect_uplink() -> Option<UplinkProxy> {
     }
     #[cfg(target_os = "linux")]
     {
-        if let Some(mode) = try_cmd("gsettings", &["get", "org.gnome.system.proxy", "mode"]) {
-            if mode.contains("manual") {
-                let host = try_cmd("gsettings", &["get", "org.gnome.system.proxy.https", "host"])
-                    .unwrap_or_default()
-                    .replace(['\'', '"', ' '], "");
-                let port = try_cmd("gsettings", &["get", "org.gnome.system.proxy.https", "port"])
-                    .unwrap_or_else(|| "8080".into());
-                if let Some(p) = parse_proxy_host_port(&format!("{host}:{port}")) {
-                    return Some(p);
+        let (has_gs, _, _, has_kr6, has_kr5, _) = linux_proxy_tools();
+        if has_gs {
+            if let Some(mode) = try_cmd("gsettings", &["get", "org.gnome.system.proxy", "mode"]) {
+                if mode.contains("manual") {
+                    for schema in ["org.gnome.system.proxy.https", "org.gnome.system.proxy.http"] {
+                        let host = try_cmd("gsettings", &["get", schema, "host"])
+                            .unwrap_or_default()
+                            .replace(['\'', '"', ' '], "");
+                        let port = try_cmd("gsettings", &["get", schema, "port"])
+                            .unwrap_or_else(|| "8080".into());
+                        if let Some(p) = parse_proxy_host_port(&format!("{host}:{port}")) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+        let kread = if has_kr6 {
+            Some("kreadconfig6")
+        } else if has_kr5 {
+            Some("kreadconfig5")
+        } else {
+            None
+        };
+        if let Some(bin) = kread {
+            if try_cmd(
+                bin,
+                &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"],
+            )
+            .as_deref()
+                == Some("1")
+            {
+                for key in ["httpsProxy", "httpProxy"] {
+                    if let Some(val) = try_cmd(
+                        bin,
+                        &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key],
+                    ) {
+                        if let Some(p) = parse_proxy_host_port(&val) {
+                            return Some(p);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        if let Some(out) = try_cmd("reg", &["query", WIN_PROXY_KEY, "/v", "ProxyEnable"]) {
+            if parse_reg_dword(&out, "ProxyEnable") == Some(1) {
+                if let Some(srv_out) =
+                    try_cmd("reg", &["query", WIN_PROXY_KEY, "/v", "ProxyServer"])
+                {
+                    if let Some(val) = parse_reg_query_value(&srv_out, "ProxyServer") {
+                        if let Some(p) = parse_proxy_host_port(&val) {
+                            return Some(p);
+                        }
+                    }
                 }
             }
         }
@@ -192,41 +436,202 @@ pub fn detect_uplink() -> Option<UplinkProxy> {
     None
 }
 
+async fn capture_proxy_snapshot_async() -> ProxySnapshot {
+    let mut snap = ProxySnapshot {
+        armed: true,
+        ..Default::default()
+    };
+    #[cfg(target_os = "linux")]
+    {
+        let (has_gs, has_k6, has_k5, has_kr6, has_kr5, _) = linux_proxy_tools();
+        if has_gs {
+            let (mode, hh, hp, sh, sp, ign) = tokio::join!(
+                try_cmd_async("gsettings", ["get", "org.gnome.system.proxy", "mode"]),
+                try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.http", "host"]),
+                try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.http", "port"]),
+                try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.https", "host"]),
+                try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.https", "port"]),
+                try_cmd_async("gsettings", ["get", "org.gnome.system.proxy", "ignore-hosts"]),
+            );
+            if let Some(m) = mode {
+                snap.gnome = Some(GnomeProxySnap {
+                    mode: strip_gsettings_quotes(&m),
+                    http_host: strip_gsettings_quotes(&hh.unwrap_or_default()),
+                    http_port: hp.unwrap_or_else(|| "0".into()),
+                    https_host: strip_gsettings_quotes(&sh.unwrap_or_default()),
+                    https_port: sp.unwrap_or_else(|| "0".into()),
+                    ignore_hosts: ign.unwrap_or_default(),
+                });
+            }
+        }
+        if has_k6 && has_kr6 {
+            let (pt, hp, sp) = tokio::join!(
+                try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]),
+                try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy"]),
+                try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy"]),
+            );
+            snap.kde6 = Some(KdeProxySnap {
+                proxy_type: pt.unwrap_or_else(|| "0".into()),
+                http_proxy: hp.unwrap_or_default(),
+                https_proxy: sp.unwrap_or_default(),
+            });
+        }
+        if has_k5 && has_kr5 {
+            let (pt, hp, sp) = tokio::join!(
+                try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]),
+                try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy"]),
+                try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy"]),
+            );
+            snap.kde5 = Some(KdeProxySnap {
+                proxy_type: pt.unwrap_or_else(|| "0".into()),
+                http_proxy: hp.unwrap_or_default(),
+                https_proxy: sp.unwrap_or_default(),
+            });
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let (en_out, srv_out, ov_out) = tokio::join!(
+            try_cmd_async("reg", ["query", WIN_PROXY_KEY, "/v", "ProxyEnable"]),
+            try_cmd_async("reg", ["query", WIN_PROXY_KEY, "/v", "ProxyServer"]),
+            try_cmd_async("reg", ["query", WIN_PROXY_KEY, "/v", "ProxyOverride"]),
+        );
+        let enable = en_out
+            .as_deref()
+            .and_then(|o| parse_reg_dword(o, "ProxyEnable"))
+            .unwrap_or(0);
+        let server = srv_out
+            .as_deref()
+            .and_then(|o| parse_reg_query_value(o, "ProxyServer"))
+            .unwrap_or_default();
+        let override_list = ov_out
+            .as_deref()
+            .and_then(|o| parse_reg_query_value(o, "ProxyOverride"))
+            .unwrap_or_default();
+        snap.win = Some(WinProxySnap {
+            enable,
+            server,
+            override_list,
+        });
+    }
+    snap
+}
+
+fn load_proxy_snapshot(marker: &std::path::Path) -> Option<ProxySnapshot> {
+    let raw = fs::read_to_string(marker).ok()?;
+    serde_json::from_str::<ProxySnapshot>(&raw).ok()
+}
+
 pub fn clear_system_proxy() {
     let marker = data_path("proxy-prev.json");
     if !marker.exists() {
         return;
     }
+    let snap = load_proxy_snapshot(&marker);
+    let our_addr = format!("127.0.0.1:{LOCAL_PORT}");
     #[cfg(target_os = "linux")]
     {
-        let (has_gs, has_k6, has_k5) = linux_proxy_tools();
+        let (has_gs, has_k6, has_k5, _, _, has_dbus) = linux_proxy_tools();
         if has_gs {
-            let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
+            if let Some(g) = snap.as_ref().and_then(|s| s.gnome.as_ref()) {
+                let is_self = g.http_host == "127.0.0.1" && g.http_port == LOCAL_PORT.to_string();
+                if !is_self && !g.mode.is_empty() {
+                    if !g.http_host.is_empty() {
+                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.http", "host", &g.http_host]);
+                    }
+                    if !g.http_port.is_empty() {
+                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.http", "port", &g.http_port]);
+                    }
+                    if !g.https_host.is_empty() {
+                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.https", "host", &g.https_host]);
+                    }
+                    if !g.https_port.is_empty() {
+                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.https", "port", &g.https_port]);
+                    }
+                    if !g.ignore_hosts.is_empty() {
+                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "ignore-hosts", &g.ignore_hosts]);
+                    }
+                    let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", &g.mode]);
+                } else {
+                    let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
+                }
+            } else {
+                let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "mode", "none"]);
+            }
         }
         if has_k6 {
-            let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+            if let Some(k) = snap.as_ref().and_then(|s| s.kde6.as_ref()) {
+                let is_self = k.http_proxy.contains(&our_addr);
+                if !is_self && !k.proxy_type.is_empty() {
+                    let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]);
+                    let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]);
+                    let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", &k.proxy_type]);
+                } else {
+                    let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+                }
+            } else {
+                let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+            }
         }
         if has_k5 {
-            let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+            if let Some(k) = snap.as_ref().and_then(|s| s.kde5.as_ref()) {
+                let is_self = k.http_proxy.contains(&our_addr);
+                if !is_self && !k.proxy_type.is_empty() {
+                    let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]);
+                    let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]);
+                    let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", &k.proxy_type]);
+                } else {
+                    let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+                }
+            } else {
+                let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
+            }
+        }
+        if has_k6 || has_k5 {
+            notify_kde_proxy_changed_sync(has_dbus);
         }
     }
     #[cfg(target_os = "windows")]
     {
-        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-        let _ = try_cmd("reg", &["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]);
+        if let Some(w) = snap.as_ref().and_then(|s| s.win.as_ref()) {
+            let is_self = w.server.eq_ignore_ascii_case(&our_addr);
+            if !is_self {
+                let _ = try_cmd("reg", &["add", WIN_PROXY_KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &w.server, "/f"]);
+                let _ = try_cmd("reg", &["add", WIN_PROXY_KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", &w.override_list, "/f"]);
+                let en = w.enable.to_string();
+                let _ = try_cmd("reg", &["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", &en, "/f"]);
+            } else {
+                let _ = try_cmd("reg", &["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]);
+            }
+        } else {
+            let _ = try_cmd("reg", &["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]);
+        }
+        notify_wininet_proxy_changed();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (snap, our_addr);
     }
     let _ = fs::remove_file(&marker);
 }
 
 pub async fn apply_system_proxy_async() {
     let marker = data_path("proxy-prev.json");
-    let _ = write_atomic(&marker, "{\"armed\":true}");
+    // Only capture snapshot if we haven't already armed proxy (preserve original corporate/MEB proxy!)
+    if !marker.exists() {
+        let snap = capture_proxy_snapshot_async().await;
+        if let Ok(json) = serde_json::to_string(&snap) {
+            let _ = write_atomic(&marker, &json);
+        } else {
+            let _ = write_atomic(&marker, "{\"armed\":true}");
+        }
+    }
     let addr = format!("127.0.0.1:{LOCAL_PORT}");
     let port_s = LOCAL_PORT.to_string();
     let http_url = format!("http://{addr}");
     #[cfg(target_os = "linux")]
     {
-        let (has_gs, has_k6, has_k5) = linux_proxy_tools();
+        let (has_gs, has_k6, has_k5, _, _, has_dbus) = linux_proxy_tools();
         let gs_task = async {
             if has_gs {
                 let _ = tokio::join!(
@@ -234,6 +639,15 @@ pub async fn apply_system_proxy_async() {
                     try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "port", &port_s]),
                     try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"]),
                     try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &port_s]),
+                    try_cmd_async(
+                        "gsettings",
+                        [
+                            "set",
+                            "org.gnome.system.proxy",
+                            "ignore-hosts",
+                            "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']",
+                        ],
+                    ),
                 );
                 let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "manual"]).await;
             }
@@ -257,15 +671,19 @@ pub async fn apply_system_proxy_async() {
             }
         };
         tokio::join!(gs_task, k6_task, k5_task);
+        if has_k6 || has_k5 {
+            notify_kde_proxy_changed_async(has_dbus).await;
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
+        // Write ProxyServer and ProxyOverride FIRST, then enable ProxyEnable, then notify WinINet.
         let _ = tokio::join!(
-            try_cmd_async("reg", ["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"]),
-            try_cmd_async("reg", ["add", KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &addr, "/f"]),
-            try_cmd_async("reg", ["add", KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", "localhost;127.*;10.*;172.16.*;192.168.*;<local>", "/f"]),
+            try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &addr, "/f"]),
+            try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", WIN_PROXY_OVERRIDE, "/f"]),
         );
+        let _ = try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"]).await;
+        notify_wininet_proxy_changed();
         let _ = (port_s, http_url);
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
@@ -279,46 +697,132 @@ pub async fn clear_system_proxy_async() {
     if !marker.exists() {
         return;
     }
+    let snap = load_proxy_snapshot(&marker);
+    let our_addr = format!("127.0.0.1:{LOCAL_PORT}");
     #[cfg(target_os = "linux")]
     {
-        let (has_gs, has_k6, has_k5) = linux_proxy_tools();
-        let _ = tokio::join!(
-            async {
-                if has_gs {
-                    let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]).await;
+        let (has_gs, has_k6, has_k5, _, _, has_dbus) = linux_proxy_tools();
+        let gs_fut = async {
+            if !has_gs {
+                return;
+            }
+            if let Some(g) = snap.as_ref().and_then(|s| s.gnome.as_ref()) {
+                let is_self = g.http_host == "127.0.0.1" && g.http_port == LOCAL_PORT.to_string();
+                if !is_self && !g.mode.is_empty() {
+                    if !g.http_host.is_empty() {
+                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "host", &g.http_host]).await;
+                    }
+                    if !g.http_port.is_empty() {
+                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "port", &g.http_port]).await;
+                    }
+                    if !g.https_host.is_empty() {
+                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "host", &g.https_host]).await;
+                    }
+                    if !g.https_port.is_empty() {
+                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &g.https_port]).await;
+                    }
+                    if !g.ignore_hosts.is_empty() {
+                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", &g.ignore_hosts]).await;
+                    }
+                    let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", &g.mode]).await;
+                    return;
                 }
-            },
-            async {
-                if has_k6 {
-                    let _ = try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]).await;
+            }
+            let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]).await;
+        };
+        let k6_fut = async {
+            if !has_k6 {
+                return;
+            }
+            if let Some(k) = snap.as_ref().and_then(|s| s.kde6.as_ref()) {
+                let is_self = k.http_proxy.contains(&our_addr);
+                if !is_self && !k.proxy_type.is_empty() {
+                    let _ = tokio::join!(
+                        try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]),
+                        try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]),
+                    );
+                    let _ = try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", &k.proxy_type]).await;
+                    return;
                 }
-            },
-            async {
-                if has_k5 {
-                    let _ = try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]).await;
+            }
+            let _ = try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]).await;
+        };
+        let k5_fut = async {
+            if !has_k5 {
+                return;
+            }
+            if let Some(k) = snap.as_ref().and_then(|s| s.kde5.as_ref()) {
+                let is_self = k.http_proxy.contains(&our_addr);
+                if !is_self && !k.proxy_type.is_empty() {
+                    let _ = tokio::join!(
+                        try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]),
+                        try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]),
+                    );
+                    let _ = try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", &k.proxy_type]).await;
+                    return;
                 }
-            },
-        );
+            }
+            let _ = try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]).await;
+        };
+        tokio::join!(gs_fut, k6_fut, k5_fut);
+        if has_k6 || has_k5 {
+            notify_kde_proxy_changed_async(has_dbus).await;
+        }
     }
     #[cfg(target_os = "windows")]
     {
-        const KEY: &str = r"HKCU\Software\Microsoft\Windows\CurrentVersion\Internet Settings";
-        let _ = try_cmd_async("reg", ["add", KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]).await;
+        if let Some(w) = snap.as_ref().and_then(|s| s.win.as_ref()) {
+            let is_self = w.server.eq_ignore_ascii_case(&our_addr);
+            if !is_self {
+                let _ = tokio::join!(
+                    try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyServer", "/t", "REG_SZ", "/d", &w.server, "/f"]),
+                    try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyOverride", "/t", "REG_SZ", "/d", &w.override_list, "/f"]),
+                );
+                let en = w.enable.to_string();
+                let _ = try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", &en, "/f"]).await;
+            } else {
+                let _ = try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]).await;
+            }
+        } else {
+            let _ = try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "0", "/f"]).await;
+        }
+        notify_wininet_proxy_changed();
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows")))]
+    {
+        let _ = (snap, our_addr);
     }
     let _ = fs::remove_file(&marker);
 }
 
 pub fn launch_isolated_browser() -> BrowserLaunchResult {
+    let profile_dir = data_path("browser-profile");
+    let proxy_arg = format!("--proxy-server=http://127.0.0.1:{LOCAL_PORT}");
+    let resolver_arg = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string();
+    let profile_arg = format!("--user-data-dir={}", profile_dir.display());
+    let common_args = [
+        proxy_arg,
+        resolver_arg,
+        profile_arg,
+        "--no-first-run".into(),
+        "--no-default-browser-check".into(),
+        "https://www.google.com".into(),
+    ];
+
     let candidates: Vec<String> = {
         #[cfg(target_os = "windows")]
         {
             let pf = std::env::var("PROGRAMFILES").unwrap_or_else(|_| r"C:\Program Files".into());
-            let pf86 = std::env::var("PROGRAMFILES(X86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
+            let pf86 =
+                std::env::var("PROGRAMFILES(X86)").unwrap_or_else(|_| r"C:\Program Files (x86)".into());
             let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
             vec![
                 format!(r"{pf}\Google\Chrome\Application\chrome.exe"),
                 format!(r"{pf86}\Google\Chrome\Application\chrome.exe"),
                 format!(r"{local}\Google\Chrome\Application\chrome.exe"),
+                format!(r"{pf}\BraveSoftware\Brave-Browser\Application\brave.exe"),
+                format!(r"{local}\BraveSoftware\Brave-Browser\Application\brave.exe"),
+                format!(r"{local}\Vivaldi\Application\vivaldi.exe"),
                 format!(r"{pf86}\Microsoft\Edge\Application\msedge.exe"),
                 format!(r"{pf}\Microsoft\Edge\Application\msedge.exe"),
             ]
@@ -342,35 +846,78 @@ pub fn launch_isolated_browser() -> BrowserLaunchResult {
         }
     };
 
-    let exe = candidates
+    if let Some(exe) = candidates
         .into_iter()
-        .find(|p| std::path::Path::new(p).exists());
-    let Some(exe) = exe else {
-        return BrowserLaunchResult {
-            ok: false,
-            browser: None,
-            error: Some("Chrome/Edge bulunamadı".into()),
-        };
-    };
+        .find(|p| std::path::Path::new(p).exists())
+    {
+        let mut cmd = Command::new(&exe);
+        cmd.args(&common_args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        match cmd.spawn() {
+            Ok(mut child) => {
+                // Reap child in background so Linux does not accumulate zombie processes.
+                let _ = std::thread::Builder::new()
+                    .name("aether-browser-reap".into())
+                    .spawn(move || {
+                        let _ = child.wait();
+                    });
+                let name = std::path::Path::new(&exe)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().to_string())
+                    .unwrap_or(exe);
+                return BrowserLaunchResult {
+                    ok: true,
+                    browser: Some(name),
+                    error: None,
+                };
+            }
+            Err(e) => {
+                return BrowserLaunchResult {
+                    ok: false,
+                    browser: None,
+                    error: Some(format!("Tarayıcı başlatılamadı: {e}")),
+                };
+            }
+        }
+    }
 
-    let profile_dir = data_path("browser-profile");
-    let _ = Command::new(&exe)
-        .args([
-            format!("--proxy-server=http://127.0.0.1:{LOCAL_PORT}"),
-            format!("--user-data-dir={}", profile_dir.display()),
-            "--no-first-run".into(),
-            "--no-default-browser-check".into(),
-            "https://www.google.com".into(),
-        ])
-        .spawn();
+    #[cfg(target_os = "linux")]
+    if which::which("flatpak").is_ok() {
+        for app_id in [
+            "com.google.Chrome",
+            "com.brave.Browser",
+            "org.chromium.Chromium",
+            "com.microsoft.Edge",
+        ] {
+            if try_cmd("flatpak", &["info", app_id]).is_some() {
+                let mut cmd = Command::new("flatpak");
+                cmd.arg("run")
+                    .arg(app_id)
+                    .args(&common_args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Ok(mut child) = cmd.spawn() {
+                    let _ = std::thread::Builder::new()
+                        .name("aether-browser-reap".into())
+                        .spawn(move || {
+                            let _ = child.wait();
+                        });
+                    return BrowserLaunchResult {
+                        ok: true,
+                        browser: Some(app_id.to_string()),
+                        error: None,
+                    };
+                }
+            }
+        }
+    }
 
-    let name = std::path::Path::new(&exe)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or(exe);
     BrowserLaunchResult {
-        ok: true,
-        browser: Some(name),
-        error: None,
+        ok: false,
+        browser: None,
+        error: Some("Chrome/Brave/Edge bulunamadı".into()),
     }
 }

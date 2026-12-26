@@ -1,16 +1,42 @@
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
+
 use crate::core::{AppEvent, EventSink};
 
 pub const ICON_32_PNG: &[u8] = include_bytes!("../icons/32x32.png");
 pub const ICON_128_PNG: &[u8] = include_bytes!("../icons/128x128.png");
 
 pub struct TrayGuard {
+    available: Arc<AtomicBool>,
+    locale: Arc<RwLock<String>>,
     #[cfg(target_os = "windows")]
     _tray: Option<tray_icon::TrayIcon>,
+}
+
+impl TrayGuard {
+    pub fn is_available(&self) -> bool {
+        self.available.load(Ordering::Relaxed)
+    }
+
+    pub fn set_locale(&self, loc: &str) {
+        if let Ok(mut g) = self.locale.write() {
+            *g = if loc == "en" { "en".into() } else { "tr".into() };
+        }
+    }
+}
+
+fn tray_labels(locale: &str) -> (&'static str, &'static str, &'static str) {
+    if locale == "en" {
+        ("Show", "Disconnect", "Quit")
+    } else {
+        ("Göster", "Bağlantıyı Kes", "Çıkış")
+    }
 }
 
 #[cfg(target_os = "linux")]
 struct LinuxTray {
     sink: EventSink,
+    locale: Arc<RwLock<String>>,
     icon_argb: Vec<u8>,
     icon_w: i32,
     icon_h: i32,
@@ -44,22 +70,28 @@ impl ksni::Tray for LinuxTray {
 
     fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
         use ksni::menu::StandardItem;
+        let loc = self
+            .locale
+            .read()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| "tr".into());
+        let (lbl_show, lbl_disc, lbl_quit) = tray_labels(&loc);
         vec![
             StandardItem {
-                label: "Göster".into(),
+                label: lbl_show.into(),
                 activate: Box::new(|this: &mut Self| (this.sink)(AppEvent::ShowWindow)),
                 ..Default::default()
             }
             .into(),
             StandardItem {
-                label: "Bağlantıyı Kes".into(),
+                label: lbl_disc.into(),
                 activate: Box::new(|this: &mut Self| (this.sink)(AppEvent::DisconnectFromTray)),
                 ..Default::default()
             }
             .into(),
             ksni::MenuItem::Separator,
             StandardItem {
-                label: "Çıkış".into(),
+                label: lbl_quit.into(),
                 activate: Box::new(|this: &mut Self| (this.sink)(AppEvent::QuitApp)),
                 ..Default::default()
             }
@@ -68,7 +100,42 @@ impl ksni::Tray for LinuxTray {
     }
 }
 
-pub fn spawn_tray(rt: &tokio::runtime::Handle, sink: EventSink) -> TrayGuard {
+#[cfg(target_os = "linux")]
+async fn has_status_notifier_watcher() -> bool {
+    let mut cmd = tokio::process::Command::new("dbus-send");
+    cmd.args([
+        "--session",
+        "--dest=org.freedesktop.DBus",
+        "--type=method_call",
+        "--print-reply",
+        "/org/freedesktop/DBus",
+        "org.freedesktop.DBus.NameHasOwner",
+        "string:org.kde.StatusNotifierWatcher",
+    ])
+    .kill_on_drop(true);
+    let Ok(Ok(out)) =
+        tokio::time::timeout(std::time::Duration::from_secs(2), cmd.output()).await
+    else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    String::from_utf8_lossy(&out.stdout).contains("boolean true")
+}
+
+pub fn spawn_tray(
+    rt: &tokio::runtime::Handle,
+    sink: EventSink,
+    initial_locale: &str,
+) -> TrayGuard {
+    let available = Arc::new(AtomicBool::new(false));
+    let locale = Arc::new(RwLock::new(if initial_locale == "en" {
+        "en".into()
+    } else {
+        "tr".into()
+    }));
+
     #[cfg(target_os = "linux")]
     {
         let (icon_w, icon_h, icon_argb) = match image::load_from_memory(ICON_32_PNG) {
@@ -88,16 +155,29 @@ pub fn spawn_tray(rt: &tokio::runtime::Handle, sink: EventSink) -> TrayGuard {
         };
         let tray = LinuxTray {
             sink,
+            locale: locale.clone(),
             icon_argb,
             icon_w,
             icon_h,
         };
+        let avail_c = available.clone();
         rt.spawn(async move {
             use ksni::TrayMethods;
-            let _handle = tray.spawn().await;
-            std::future::pending::<()>().await;
+            match tray.spawn().await {
+                Ok(_handle) => {
+                    // Only report tray as available if desktop has a StatusNotifierWatcher
+                    // (e.g. KDE Plasma, Waybar, GNOME+AppIndicator); otherwise hiding the window
+                    // would strand the user without a way to bring it back.
+                    let has_watcher = has_status_notifier_watcher().await;
+                    avail_c.store(has_watcher, Ordering::Relaxed);
+                    std::future::pending::<()>().await;
+                }
+                Err(_) => {
+                    avail_c.store(false, Ordering::Relaxed);
+                }
+            }
         });
-        TrayGuard {}
+        TrayGuard { available, locale }
     }
 
     #[cfg(target_os = "windows")]
@@ -106,10 +186,11 @@ pub fn spawn_tray(rt: &tokio::runtime::Handle, sink: EventSink) -> TrayGuard {
         use tray_icon::menu::{Menu, MenuEvent, MenuItem};
         use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
+        let (lbl_show, lbl_disc, lbl_quit) = tray_labels(initial_locale);
         let menu = Menu::new();
-        let show_i = MenuItem::with_id("show", "Göster", true, None);
-        let disc_i = MenuItem::with_id("disconnect", "Bağlantıyı Kes", true, None);
-        let quit_i = MenuItem::with_id("quit", "Çıkış", true, None);
+        let show_i = MenuItem::with_id("show", lbl_show, true, None);
+        let disc_i = MenuItem::with_id("disconnect", lbl_disc, true, None);
+        let quit_i = MenuItem::with_id("quit", lbl_quit, true, None);
         let _ = menu.append(&show_i);
         let _ = menu.append(&disc_i);
         let _ = menu.append(&quit_i);
@@ -127,6 +208,7 @@ pub fn spawn_tray(rt: &tokio::runtime::Handle, sink: EventSink) -> TrayGuard {
             builder = builder.with_icon(ic);
         }
         let tray = builder.build().ok();
+        available.store(tray.is_some(), Ordering::Relaxed);
 
         let sink_menu = sink.clone();
         MenuEvent::set_event_handler(Some(move |ev: MenuEvent| match ev.id.0.as_str() {
@@ -148,12 +230,16 @@ pub fn spawn_tray(rt: &tokio::runtime::Handle, sink: EventSink) -> TrayGuard {
             }
         }));
 
-        TrayGuard { _tray: tray }
+        TrayGuard {
+            available,
+            locale,
+            _tray: tray,
+        }
     }
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
         let _ = (rt, sink);
-        TrayGuard {}
+        TrayGuard { available, locale }
     }
 }

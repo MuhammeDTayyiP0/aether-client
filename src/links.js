@@ -676,15 +676,17 @@ function buildPkexecWrapper() {
 }
 
 // Linux AppImage/tar.gz icin tek seferlik sifresiz TUN kurulum betigi (pkexec ile 1 kez calisir).
-// Cekirdegi root sahipligindeki sabit bir yola kurar, yalnizca cap_net_admin + cap_net_bind_service verir
-// ve siki rp_filter=1 olan dagitimlarda TUN yonlendirmesi icin gevsek moda (2) alir.
+// Cekirdegi root sahipligindeki sabit bir yola kurar, yalnizca cap_net_admin + cap_net_bind_service verir,
+// siki rp_filter=1 olan dagitimlarda TUN yonlendirmesi icin gevsek moda (2) alir ve systemd-resolved icin
+// tek seferlik polkit kurali (49-aether-resolved.rules) yukler.
 function buildTunInstallScript(destPath = "/usr/local/lib/aether/aether-core") {
   const dir = path.posix.dirname(destPath);
   return [
     "set -eu",
     'SETCAP=$(command -v setcap 2>/dev/null || true)',
-    '[ -z "$SETCAP" ] && [ -x /usr/sbin/setcap ] && SETCAP=/usr/sbin/setcap',
-    '[ -z "$SETCAP" ] && [ -x /sbin/setcap ] && SETCAP=/sbin/setcap',
+    'for p in /usr/sbin/setcap /sbin/setcap /usr/bin/setcap; do',
+    '  [ -z "$SETCAP" ] && [ -x "$p" ] && SETCAP="$p"',
+    "done",
     'if [ -z "$SETCAP" ]; then echo "SETCAP_MISSING" >&2; exit 41; fi',
     `install -d -m 0755 -o root -g root "${dir}"`,
     `install -m 0755 -o root -g root "$1" "${destPath}.new"`,
@@ -694,8 +696,38 @@ function buildTunInstallScript(destPath = "/usr/local/lib/aether/aether-core") {
     '  printf "# Aether VPN TUN policy routing (RFC 3704 loose rp_filter)\\nnet.ipv4.conf.all.rp_filter = 2\\nnet.ipv4.conf.default.rp_filter = 2\\n" > /etc/sysctl.d/99-aether-vpn.conf',
     "  chmod 0644 /etc/sysctl.d/99-aether-vpn.conf",
     "fi",
-    '[ -w /proc/sys/net/ipv4/conf/all/rp_filter ] && { printf "2" > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true; }',
-    '[ -w /proc/sys/net/ipv4/conf/default/rp_filter ] && { printf "2" > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true; }',
+    "for f in /proc/sys/net/ipv4/conf/*/rp_filter; do",
+    '  printf "2" > "$f" 2>/dev/null || true',
+    "done",
+    "if [ -d /etc/polkit-1/rules.d ]; then",
+    '  CALLER_USER=""',
+    '  if [ -n "${PKEXEC_UID:-}" ]; then',
+    '    CALLER_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || true)"',
+    '  elif [ -n "${SUDO_USER:-}" ]; then',
+    '    CALLER_USER="$SUDO_USER"',
+    "  fi",
+    '  USER_COND=""',
+    '  if [ -n "$CALLER_USER" ]; then',
+    `    SAFE_USER="$(printf '%s' "$CALLER_USER" | tr -cd 'a-zA-Z0-9._-')"`,
+    '    [ -n "$SAFE_USER" ] && USER_COND="subject.user == \\"$SAFE_USER\\" || "',
+    "  fi",
+    "  cat > /etc/polkit-1/rules.d/49-aether-resolved.rules <<POLKIT_EOF",
+    "// Aether VPN: allow passwordless per-link DNS configuration via systemd-resolved",
+    "polkit.addRule(function(action, subject) {",
+    '    if ((action.id == "org.freedesktop.resolve1.set-dns-servers" ||',
+    '         action.id == "org.freedesktop.resolve1.set-domains" ||',
+    '         action.id == "org.freedesktop.resolve1.set-default-route" ||',
+    '         action.id == "org.freedesktop.resolve1.revert") &&',
+    "        subject.local && subject.active &&",
+    '        (${USER_COND}subject.isInGroup("wheel") || subject.isInGroup("sudo"))) {',
+    "        return polkit.Result.YES;",
+    "    }",
+    "});",
+    "POLKIT_EOF",
+    "  chmod 0644 /etc/polkit-1/rules.d/49-aether-resolved.rules",
+    `  printf 'ok\\n' > "${dir}/resolved-polkit.ok"`,
+    `  chmod 0644 "${dir}/resolved-polkit.ok"`,
+    "fi",
   ].join("\n");
 }
 

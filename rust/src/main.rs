@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod core;
+mod drawer_panels;
 mod i18n;
 mod links;
 mod models;
@@ -8,6 +9,7 @@ mod netprobe;
 mod shader;
 mod spring;
 mod store;
+mod style;
 mod sysproxy;
 mod tray;
 mod ui;

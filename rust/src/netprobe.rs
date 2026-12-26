@@ -15,10 +15,10 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 use x509_parser::prelude::FromDer;
 
-use crate::links::{parse_ip, parse_sub_userinfo, parse_subscription};
+use crate::links::{is_reality, parse_ip, parse_sub_userinfo, parse_subscription};
 use crate::models::{
-    NetworkInfo, Profile, SubInfo, UplinkProxy, DEFAULT_SERVER, LEGACY_SERVERS, LOCAL_PORT,
-    SUB_MIRRORS,
+    DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, SubInfo, UplinkProxy,
+    DEFAULT_SERVER, LEGACY_SERVERS, LOCAL_PORT, SUB_MIRRORS,
 };
 
 #[derive(Debug, Clone)]
@@ -780,6 +780,524 @@ pub async fn resolve_host_ipv4(host: &str) -> Vec<String> {
     out
 }
 
+async fn connect_tcp_with_timeout(
+    host: &str,
+    port: u16,
+    uplink: Option<&UplinkProxy>,
+    limit: Duration,
+) -> Result<TcpStream, String> {
+    if let Some(up) = uplink {
+        let mut s = timeout(limit, TcpStream::connect((up.server.as_str(), up.server_port)))
+            .await
+            .map_err(|_| "zaman asimi".to_string())?
+            .map_err(|e| format!("proxy hatasi: {e}"))?;
+        let authority = if host.contains(':') && !host.starts_with('[') {
+            format!("[{host}]:{port}")
+        } else {
+            format!("{host}:{port}")
+        };
+        let req = format!(
+            "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nConnection: keep-alive\r\n\r\n"
+        );
+        timeout(limit, s.write_all(req.as_bytes()))
+            .await
+            .map_err(|_| "zaman asimi".to_string())?
+            .map_err(|e| format!("CONNECT hatasi: {e}"))?;
+        let buf = timeout(limit, async {
+            let mut buf = Vec::with_capacity(512);
+            let mut b = [0u8; 1];
+            loop {
+                let n = s.read(&mut b).await.map_err(|e| format!("CONNECT okuma: {e}"))?;
+                if n == 0 {
+                    return Err("proxy kapandi".to_string());
+                }
+                buf.push(b[0]);
+                if buf.ends_with(b"\r\n\r\n") || buf.len() > 4096 {
+                    break;
+                }
+            }
+            Ok::<Vec<u8>, String>(buf)
+        })
+        .await
+        .map_err(|_| "zaman asimi".to_string())??;
+        let header = String::from_utf8_lossy(&buf);
+        let first = header.lines().next().unwrap_or("");
+        if !first.contains(" 200") {
+            return Err(format!("proxy reddetti ({first})"));
+        }
+        Ok(s)
+    } else {
+        timeout(limit, TcpStream::connect((host, port)))
+            .await
+            .map_err(|_| "zaman asimi".to_string())?
+            .map_err(|e| e.to_string())
+    }
+}
+
+pub async fn ping_profile(profile: &Profile, uplink: Option<&UplinkProxy>) -> NodePingResult {
+    let server = profile
+        .outbound
+        .get("server")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(profile.domain.as_str())
+        .trim()
+        .to_string();
+    let port = profile
+        .outbound
+        .get("server_port")
+        .and_then(|v| v.as_u64())
+        .and_then(|p| u16::try_from(p).ok())
+        .filter(|&p| p > 0)
+        .unwrap_or(443);
+
+    if server.is_empty() {
+        return NodePingResult {
+            profile_id: profile.id.clone(),
+            latency_ms: None,
+            error: Some("sunucu eksik".into()),
+        };
+    }
+
+    let tls_enabled = profile
+        .outbound
+        .pointer("/tls/enabled")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let reality = is_reality(&profile.outbound);
+    let is_udp_proto = matches!(
+        profile.meta.proto.as_str(),
+        "hysteria2" | "tuic" | "wireguard"
+    );
+    let do_tls = tls_enabled && !reality && !is_udp_proto;
+    let sni = profile
+        .outbound
+        .pointer("/tls/server_name")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(&server)
+        .to_string();
+
+    let limit = Duration::from_millis(3500);
+    let started = Instant::now();
+    let res = timeout(limit, async {
+        let tcp = connect_tcp_with_timeout(&server, port, uplink, limit).await?;
+        if do_tls {
+            let provider = crypto_provider();
+            let inner = cached_webpki_verifier()?;
+            let captured = Arc::new(Mutex::new(None));
+            let verifier = Arc::new(ProbingCertVerifier { inner, captured });
+            let mut cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("tls: {e}"))?
+                .dangerous()
+                .with_custom_certificate_verifier(verifier)
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            if let Ok(server_name) = ServerName::try_from(sni.clone()) {
+                let connector = TlsConnector::from(Arc::new(cfg));
+                let _tls = connector
+                    .connect(server_name, tcp)
+                    .await
+                    .map_err(|e| format!("TLS: {e}"))?;
+            }
+        }
+        Ok::<(), String>(())
+    })
+    .await;
+
+    match res {
+        Ok(Ok(())) => NodePingResult {
+            profile_id: profile.id.clone(),
+            latency_ms: Some((started.elapsed().as_millis() as u64).max(1)),
+            error: None,
+        },
+        Ok(Err(e)) => NodePingResult {
+            profile_id: profile.id.clone(),
+            latency_ms: None,
+            error: Some(e),
+        },
+        Err(_) => NodePingResult {
+            profile_id: profile.id.clone(),
+            latency_ms: None,
+            error: Some("zaman asimi".into()),
+        },
+    }
+}
+
+pub async fn ping_all_profiles(
+    profiles: &[Profile],
+    uplink: Option<UplinkProxy>,
+) -> Vec<NodePingResult> {
+    let sem = Arc::new(tokio::sync::Semaphore::new(8));
+    let mut handles = Vec::with_capacity(profiles.len());
+    for p in profiles {
+        let prof = p.clone();
+        let up = uplink.clone();
+        let sem_c = sem.clone();
+        handles.push(tokio::spawn(async move {
+            let _permit = sem_c.acquire().await;
+            ping_profile(&prof, up.as_ref()).await
+        }));
+    }
+    let mut out = Vec::with_capacity(handles.len());
+    for h in handles {
+        if let Ok(res) = h.await {
+            out.push(res);
+        }
+    }
+    out
+}
+
+async fn fetch_json_endpoint(
+    url_str: &str,
+    proxy_port: u16,
+    limit: Duration,
+) -> Result<serde_json::Value, String> {
+    let u = Url::parse(url_str).map_err(|e| e.to_string())?;
+    let is_https = u.scheme() == "https";
+    let host = u
+        .host_str()
+        .ok_or_else(|| "host eksik".to_string())?
+        .to_string();
+    let port = u.port().unwrap_or(if is_https { 443 } else { 80 });
+    let path_q = match u.query() {
+        Some(q) => format!("{}?{q}", u.path()),
+        None => u.path().to_string(),
+    };
+    let via_proxy = proxy_port > 0;
+
+    let raw = timeout(limit, async {
+        if is_https {
+            let uplink = via_proxy.then(|| UplinkProxy {
+                server: "127.0.0.1".into(),
+                server_port: proxy_port,
+            });
+            let tcp = connect_tcp_with_timeout(&host, port, uplink.as_ref(), limit).await?;
+            let provider = crypto_provider();
+            let mut cfg = ClientConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .map_err(|e| format!("tls: {e}"))?
+                .with_root_certificates(cached_root_store())
+                .with_no_client_auth();
+            cfg.alpn_protocols = vec![b"http/1.1".to_vec()];
+            let sni = ServerName::try_from(host.clone()).map_err(|_| "gecersiz SNI".to_string())?;
+            let mut tls = TlsConnector::from(Arc::new(cfg))
+                .connect(sni, tcp)
+                .await
+                .map_err(|e| format!("TLS: {e}"))?;
+            let req = format!(
+                "GET {path_q} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Aether\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            );
+            tls.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+            read_http_response(&mut tls, 131_072, limit).await
+        } else {
+            let mut stream = if via_proxy {
+                TcpStream::connect(("127.0.0.1", proxy_port))
+                    .await
+                    .map_err(|e| e.to_string())?
+            } else {
+                TcpStream::connect((host.as_str(), port))
+                    .await
+                    .map_err(|e| e.to_string())?
+            };
+            let target = if via_proxy {
+                url_str.to_string()
+            } else {
+                path_q
+            };
+            let req = format!(
+                "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Aether\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+            read_http_response(&mut stream, 131_072, limit).await
+        }
+    })
+    .await
+    .map_err(|_| "zaman asimi".to_string())??;
+
+    let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return Err("gecersiz HTTP yaniti".into());
+    };
+    let head = String::from_utf8_lossy(&raw[..sep]);
+    let status_code: u16 = head
+        .lines()
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse().ok())
+        .unwrap_or(0);
+    if status_code != 200 {
+        return Err(format!("HTTP {status_code}"));
+    }
+    let is_chunked = head.lines().skip(1).any(|line| {
+        line.split_once(':')
+            .map(|(k, v)| {
+                k.trim().eq_ignore_ascii_case("transfer-encoding")
+                    && v.to_ascii_lowercase().contains("chunked")
+            })
+            .unwrap_or(false)
+    });
+    let body_raw = &raw[sep + 4..];
+    let body_bytes = if is_chunked {
+        decode_chunked(body_raw)
+    } else {
+        body_raw.to_vec()
+    };
+    serde_json::from_slice::<serde_json::Value>(&body_bytes).map_err(|e| format!("json: {e}"))
+}
+
+fn parse_ipwhois_json(v: &serde_json::Value, fallback_ip: &str) -> Option<ExitGeoInfo> {
+    if v.get("success").and_then(|x| x.as_bool()) == Some(false) {
+        return None;
+    }
+    let ip = v
+        .get("ip")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_ip)
+        .to_string();
+    let country = v
+        .get("country")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let country_code = v
+        .get("country_code")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let city = v
+        .get("city")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let isp = v
+        .pointer("/connection/isp")
+        .or_else(|| v.pointer("/connection/org"))
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if ip.is_empty() && country.is_empty() {
+        return None;
+    }
+    Some(ExitGeoInfo {
+        ip,
+        country,
+        country_code,
+        city,
+        isp,
+    })
+}
+
+fn parse_ipapi_json(v: &serde_json::Value, fallback_ip: &str) -> Option<ExitGeoInfo> {
+    if let Some(status) = v.get("status").and_then(|x| x.as_str()) {
+        if !status.eq_ignore_ascii_case("success") {
+            return None;
+        }
+    }
+    let ip = v
+        .get("query")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(fallback_ip)
+        .to_string();
+    let country = v
+        .get("country")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let country_code = v
+        .get("countryCode")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_ascii_uppercase();
+    let city = v
+        .get("city")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let isp = v
+        .get("isp")
+        .and_then(|x| x.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if ip.is_empty() && country.is_empty() {
+        return None;
+    }
+    Some(ExitGeoInfo {
+        ip,
+        country,
+        country_code,
+        city,
+        isp,
+    })
+}
+
+pub async fn probe_exit_geo(proxy_port: u16, fallback_ip: &str) -> Option<ExitGeoInfo> {
+    let limit = Duration::from_secs(4);
+    if let Ok(v) = fetch_json_endpoint("https://ipwho.is/", proxy_port, limit).await {
+        if let Some(info) = parse_ipwhois_json(&v, fallback_ip) {
+            return Some(info);
+        }
+    }
+    if let Ok(v) = fetch_json_endpoint(
+        "http://ip-api.com/json/?fields=status,query,country,countryCode,city,isp",
+        proxy_port,
+        limit,
+    )
+    .await
+    {
+        if let Some(info) = parse_ipapi_json(&v, fallback_ip) {
+            return Some(info);
+        }
+    }
+    None
+}
+
+fn read_system_dns_hint() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(raw) = std::fs::read_to_string("/etc/resolv.conf") {
+            for line in raw.lines() {
+                let t = line.trim();
+                if let Some(rest) = t.strip_prefix("nameserver") {
+                    let ns = rest.trim();
+                    if !ns.is_empty() {
+                        return ns.to_string();
+                    }
+                }
+            }
+        }
+    }
+    "System DNS".into()
+}
+
+pub async fn run_diagnostics_probe(
+    running: bool,
+    proxy_port: u16,
+    exit_ip: &str,
+    ipv6_enabled: bool,
+) -> DiagnosticReport {
+    let effective_proxy_port = if running { proxy_port } else { 0 };
+
+    let (ip_probe, cf_dns, gg_dns, ipv6_probe) = tokio::join!(
+        probe_exit_ip(running),
+        timeout(
+            Duration::from_millis(3500),
+            tokio::net::lookup_host(("cloudflare.com", 443)),
+        ),
+        timeout(
+            Duration::from_millis(3500),
+            tokio::net::lookup_host(("google.com", 443)),
+        ),
+        async {
+            if running && !ipv6_enabled {
+                timeout(
+                    Duration::from_millis(1800),
+                    TcpStream::connect("[2606:4700:4700::1111]:443"),
+                )
+                .await
+                .map(|r| r.is_ok())
+                .unwrap_or(false)
+            } else {
+                false
+            }
+        }
+    );
+
+    let (tunnel_ok, live_ip, latency_ms) = match ip_probe {
+        Ok((ip, ms)) => (true, ip, ms),
+        Err(_) => (false, exit_ip.to_string(), 0),
+    };
+
+    let exit_geo = probe_exit_geo(effective_proxy_port, &live_ip).await;
+    let dns_ok = cf_dns.map(|r| r.is_ok()).unwrap_or(false)
+        || gg_dns.map(|r| r.is_ok()).unwrap_or(false);
+    let dns_resolver = if running {
+        if dns_ok {
+            "VPN Tunnel DNS (DoH)".to_string()
+        } else {
+            "VPN DNS (Yanıt yok)".to_string()
+        }
+    } else {
+        read_system_dns_hint()
+    };
+    let ipv6_leak = ipv6_probe;
+
+    let geo_label = exit_geo
+        .as_ref()
+        .map(|g| {
+            let loc = if !g.city.is_empty() && !g.country_code.is_empty() {
+                format!("{}, {}", g.country_code, g.city)
+            } else if !g.country.is_empty() {
+                g.country.clone()
+            } else {
+                String::new()
+            };
+            if loc.is_empty() {
+                g.ip.clone()
+            } else {
+                format!("{} ({loc})", g.ip)
+            }
+        })
+        .unwrap_or_else(|| {
+            if live_ip.is_empty() {
+                "-".into()
+            } else {
+                live_ip.clone()
+            }
+        });
+
+    let mut parts = Vec::new();
+    if running {
+        parts.push(if tunnel_ok {
+            format!("Tünel OK · {geo_label} · {latency_ms}ms")
+        } else {
+            "Tünel yanıt vermedi".to_string()
+        });
+    } else {
+        parts.push(if tunnel_ok {
+            format!("Doğrudan · {geo_label} · {latency_ms}ms")
+        } else {
+            "İnternet erişimi yok".to_string()
+        });
+    }
+    parts.push(if dns_ok {
+        format!("DNS OK ({dns_resolver})")
+    } else {
+        "DNS başarısız".to_string()
+    });
+    if running && !ipv6_enabled {
+        parts.push(if ipv6_leak {
+            "IPv6 sızıntısı tespit edildi!".to_string()
+        } else {
+            "IPv6 korumalı".to_string()
+        });
+    }
+
+    DiagnosticReport {
+        tunnel_ok,
+        exit_geo,
+        latency_ms,
+        dns_resolver,
+        dns_ok,
+        ipv6_leak,
+        summary: parts.join(" · "),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -793,5 +1311,35 @@ mod tests {
         // Malicious/corrupt huge chunk length must never overflow or panic!
         assert!(decode_chunked(b"ffffffffffffffff\r\nabc\r\n").is_empty());
         assert!(decode_chunked(b"7fffffffffffffff\r\nabc").is_empty());
+    }
+
+    #[test]
+    fn parses_geoip_json_responses_cleanly() {
+        let ipwhois = serde_json::json!({
+            "success": true,
+            "ip": "203.0.113.42",
+            "country": "Germany",
+            "country_code": "de",
+            "city": "Frankfurt",
+            "connection": { "isp": "Hetzner Online GmbH" }
+        });
+        let g = parse_ipwhois_json(&ipwhois, "").unwrap();
+        assert_eq!(g.ip, "203.0.113.42");
+        assert_eq!(g.country_code, "DE");
+        assert_eq!(g.city, "Frankfurt");
+        assert_eq!(g.isp, "Hetzner Online GmbH");
+
+        let ipapi = serde_json::json!({
+            "status": "success",
+            "query": "198.51.100.9",
+            "country": "Netherlands",
+            "countryCode": "NL",
+            "city": "Amsterdam",
+            "isp": "DigitalOcean"
+        });
+        let g2 = parse_ipapi_json(&ipapi, "").unwrap();
+        assert_eq!(g2.ip, "198.51.100.9");
+        assert_eq!(g2.country_code, "NL");
+        assert_eq!(g2.isp, "DigitalOcean");
     }
 }

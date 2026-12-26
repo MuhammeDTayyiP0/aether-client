@@ -829,7 +829,7 @@ function snapshotSystemProxy() {
     return;
   }
   if (process.platform !== "linux") return;
-  const prev = { platform: "linux", gnome: null, kde5: null, kde6: null, systemdEnv: null };
+  const prev = { platform: "linux", gnome: null, kde5: null, kde6: null };
   const mode = tryExec("gsettings", ["get", "org.gnome.system.proxy", "mode"]);
   if (mode !== null) {
     prev.gnome = {
@@ -858,23 +858,151 @@ function snapshotSystemProxy() {
       };
     }
   }
-  const sysEnv = tryExec("systemctl", ["--user", "show-environment"]);
-  if (sysEnv !== null) {
-    const keys = ["http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
-    const saved = {};
-    for (const line of sysEnv.split(/\r?\n/)) {
-      const eq = line.indexOf("=");
-      if (eq <= 0) continue;
-      const k = line.slice(0, eq);
-      if (keys.includes(k)) saved[k] = line.slice(eq + 1);
-    }
-    prev.systemdEnv = saved;
-  }
   writeAtomic(proxyPrevPath(), JSON.stringify(prev));
 }
 
 const LINUX_NO_PROXY = "localhost,127.0.0.1,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
-const LINUX_PROXY_ENV_KEYS = ["http_proxy", "https_proxy", "all_proxy", "no_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"];
+const LINUX_PROXY_VALUE_KEYS = ["http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY"];
+const LINUX_NO_PROXY_KEYS = ["no_proxy", "NO_PROXY"];
+
+function isOurProxyStr(val) {
+  const s = String(val || "").trim();
+  if (!s) return false;
+  return s.includes(`127.0.0.1:${LOCAL_PORT}`) || s.includes(`127.0.0.1 ${LOCAL_PORT}`);
+}
+
+function unquoteGsettings(v) {
+  return String(v || "").trim().replace(/^['"]|['"]$/g, "");
+}
+
+function isOurGnomeHostPort(host, port) {
+  return unquoteGsettings(host) === "127.0.0.1" && String(port || "").trim() === String(LOCAL_PORT);
+}
+
+function findPoisonedSystemdKeys(envOutput) {
+  const matched = [];
+  let anyProxyMatched = false;
+  const noProxyCandidates = [];
+  for (const line of String(envOutput || "").split(/\r?\n/)) {
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq);
+    const v = line.slice(eq + 1);
+    if (LINUX_PROXY_VALUE_KEYS.includes(k)) {
+      if (isOurProxyStr(v)) {
+        matched.push(k);
+        anyProxyMatched = true;
+      }
+    } else if (LINUX_NO_PROXY_KEYS.includes(k)) {
+      if (isOurProxyStr(v)) matched.push(k);
+      else noProxyCandidates.push(k);
+    }
+  }
+  if (anyProxyMatched) {
+    for (const nk of noProxyCandidates) {
+      if (!matched.includes(nk)) matched.push(nk);
+    }
+  }
+  return matched;
+}
+
+function cleanPoisonedSystemdEnvSync() {
+  const envOut = tryExec("systemctl", ["--user", "show-environment"]);
+  if (!envOut) return false;
+  const keys = findPoisonedSystemdKeys(envOut);
+  if (!keys.length) return false;
+  tryExec("systemctl", ["--user", "unset-environment", ...keys]);
+  return true;
+}
+
+async function cleanPoisonedSystemdEnvAsync() {
+  const envOut = await tryExecAsync("systemctl", ["--user", "show-environment"]);
+  if (!envOut) return false;
+  const keys = findPoisonedSystemdKeys(envOut);
+  if (!keys.length) return false;
+  await tryExecAsync("systemctl", ["--user", "unset-environment", ...keys]);
+  return true;
+}
+
+function cleanSelfGnomeProxySync(forceModeNone) {
+  let touched = false;
+  for (const k of ["http", "https", "ftp", "socks"]) {
+    const host = tryExec("gsettings", ["get", `org.gnome.system.proxy.${k}`, "host"]);
+    const port = tryExec("gsettings", ["get", `org.gnome.system.proxy.${k}`, "port"]);
+    if (isOurGnomeHostPort(host, port)) {
+      tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", ""]);
+      tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "port", "0"]);
+      touched = true;
+    }
+  }
+  if (touched || forceModeNone) {
+    tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]);
+    touched = true;
+  }
+  return touched;
+}
+
+async function cleanSelfGnomeProxyAsync(forceModeNone) {
+  let touched = false;
+  const checks = await Promise.all(["http", "https", "ftp", "socks"].map(async (k) => {
+    const [host, port] = await Promise.all([
+      tryExecAsync("gsettings", ["get", `org.gnome.system.proxy.${k}`, "host"]),
+      tryExecAsync("gsettings", ["get", `org.gnome.system.proxy.${k}`, "port"]),
+    ]);
+    return { k, host, port };
+  }));
+  const tasks = [];
+  for (const { k, host, port } of checks) {
+    if (isOurGnomeHostPort(host, port)) {
+      tasks.push(tryExecAsync("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", ""]));
+      tasks.push(tryExecAsync("gsettings", ["set", `org.gnome.system.proxy.${k}`, "port", "0"]));
+      touched = true;
+    }
+  }
+  if (tasks.length) await Promise.all(tasks);
+  if (touched || forceModeNone) {
+    await tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]);
+    touched = true;
+  }
+  return touched;
+}
+
+function cleanSelfKdeProxySync(ver, forceDisable) {
+  let touched = false;
+  const kr = (key) => tryExec(`kreadconfig${ver}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key]);
+  const kw = (key, value) => tryExec(`kwriteconfig${ver}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
+  for (const key of ["httpProxy", "httpsProxy", "ftpProxy", "socksProxy"]) {
+    const val = kr(key);
+    if (isOurProxyStr(val)) {
+      kw(key, "");
+      touched = true;
+    }
+  }
+  if (touched || forceDisable) {
+    if (kw("ProxyType", "0") !== null) touched = true;
+  }
+  return touched;
+}
+
+async function cleanSelfKdeProxyAsync(ver, forceDisable) {
+  let touched = false;
+  const kr = (key) => tryExecAsync(`kreadconfig${ver}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key]);
+  const kw = (key, value) => tryExecAsync(`kwriteconfig${ver}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
+  const keys = ["httpProxy", "httpsProxy", "ftpProxy", "socksProxy"];
+  const vals = await Promise.all(keys.map((key) => kr(key)));
+  const clearTasks = [];
+  for (let i = 0; i < keys.length; i++) {
+    if (isOurProxyStr(vals[i])) {
+      clearTasks.push(kw(keys[i], ""));
+      touched = true;
+    }
+  }
+  if (clearTasks.length) await Promise.all(clearTasks);
+  if (touched || forceDisable) {
+    if ((await kw("ProxyType", "0")) !== null) touched = true;
+  }
+  return touched;
+}
 
 function kdeWriteOrder() {
   return process.env.KDE_SESSION_VERSION === "5" ? ["5", "6"] : ["6", "5"];
@@ -884,42 +1012,6 @@ function reloadKdeProxy() {
   tryExec("dbus-send", ["--session", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
   const kded = process.env.KDE_SESSION_VERSION === "5" ? "org.kde.kded5.reloadConfiguration" : "org.kde.kded6.reloadConfiguration";
   tryExec("dbus-send", ["--session", "--type=signal", "/kded", kded]);
-}
-
-function setSystemdUserProxy(local) {
-  if (!local) {
-    return tryExec("systemctl", ["--user", "unset-environment", ...LINUX_PROXY_ENV_KEYS]) !== null;
-  }
-  const httpUrl = `http://${local}`;
-  const socksUrl = `socks5://${local}`;
-  const vars = [
-    `http_proxy=${httpUrl}`,
-    `https_proxy=${httpUrl}`,
-    `all_proxy=${socksUrl}`,
-    `no_proxy=${LINUX_NO_PROXY}`,
-    `HTTP_PROXY=${httpUrl}`,
-    `HTTPS_PROXY=${httpUrl}`,
-    `ALL_PROXY=${socksUrl}`,
-    `NO_PROXY=${LINUX_NO_PROXY}`,
-  ];
-  const ok = tryExec("systemctl", ["--user", "set-environment", ...vars]) !== null;
-  tryExec("dbus-update-activation-environment", ["--systemd", ...vars]);
-  return ok;
-}
-
-function restoreSystemdUserProxy(saved) {
-  if (!saved || typeof saved !== "object") {
-    tryExec("systemctl", ["--user", "unset-environment", ...LINUX_PROXY_ENV_KEYS]);
-    return;
-  }
-  const toSet = [];
-  const toUnset = [];
-  for (const k of LINUX_PROXY_ENV_KEYS) {
-    if (saved[k] !== undefined) toSet.push(`${k}=${saved[k]}`);
-    else toUnset.push(k);
-  }
-  if (toUnset.length) tryExec("systemctl", ["--user", "unset-environment", ...toUnset]);
-  if (toSet.length) tryExec("systemctl", ["--user", "set-environment", ...toSet]);
 }
 
 function applySystemProxy() {
@@ -979,13 +1071,8 @@ function applySystemProxy() {
     }
   }
   if (kdeVer) reloadKdeProxy();
-  // Wayland/Plasma oturumundan yeni acilan tarayici ve uygulamalar (Firefox dahil) icin systemd user env guncelle.
-  const sdSet = setSystemdUserProxy(local);
-  process.env.http_proxy = `http://${local}`;
-  process.env.https_proxy = `http://${local}`;
-  process.env.all_proxy = `socks5://${local}`;
   proxyArmed = true;
-  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, gnome=${gnomeSet}, kde=${kdeVer || "false"}, systemdEnv=${sdSet})`);
+  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, gnome=${gnomeSet}, kde=${kdeVer || "false"})`);
 }
 
 // TUN modunda mevcut kurum/okul sistem proxy'si aciksa tarayicilar 10.x.x.x:8080'e gidip TUN'u atlar.
@@ -1005,6 +1092,7 @@ function disableSystemProxyForTun() {
     return;
   }
   if (process.platform !== "linux") return;
+  cleanPoisonedSystemdEnvSync();
   const mode = tryExec("gsettings", ["get", "org.gnome.system.proxy", "mode"]);
   const kde5 = tryExec("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]);
   const kde6 = tryExec("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]);
@@ -1014,67 +1102,92 @@ function disableSystemProxyForTun() {
   if (kde5 === "1") tryExec("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
   if (kde6 === "1") tryExec("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
   if (kde5 === "1" || kde6 === "1") reloadKdeProxy();
-  setSystemdUserProxy("");
   proxyArmed = true;
   pushLog("proxy", "TUN modu icin mevcut Linux proxy gecici olarak kapatildi");
 }
 
 function clearSystemProxy() {
   const prev = readPrevProxy();
+  const hadMarker = Boolean(prev) || proxyArmed;
   proxyNote = "";
-  if (!prev && !proxyArmed) return;
   if (process.platform === "win32") {
-    const p = prev || {};
-    const wasEnabled = String(p.ProxyEnable || "0") === "1";
-    const wasAutoDetect = p.AutoDetect !== null && p.AutoDetect !== undefined ? String(p.AutoDetect) === "1" : true;
-    winRegSet("ProxyEnable", "REG_DWORD", wasEnabled ? 1 : 0);
-    winRegSet("AutoDetect", "REG_DWORD", wasAutoDetect ? 1 : 0);
-    winRegSet("ProxyServer", "REG_SZ", p.ProxyServer || null);
-    winRegSet("ProxyOverride", "REG_SZ", p.ProxyOverride || null);
-    winRegSet("AutoConfigURL", "REG_SZ", p.AutoConfigURL || null);
-    applyWinInetOptions({
-      enable: wasEnabled,
-      server: p.ProxyServer || "",
-      bypass: p.ProxyOverride || "",
-      autoDetect: wasAutoDetect,
-      pacUrl: p.AutoConfigURL || "",
-    });
+    if (prev) {
+      const isSelf = isOurProxyStr(prev.ProxyServer);
+      if (!isSelf) {
+        const wasEnabled = String(prev.ProxyEnable || "0") === "1";
+        const wasAutoDetect = prev.AutoDetect !== null && prev.AutoDetect !== undefined ? String(prev.AutoDetect) === "1" : true;
+        winRegSet("ProxyEnable", "REG_DWORD", wasEnabled ? 1 : 0);
+        winRegSet("AutoDetect", "REG_DWORD", wasAutoDetect ? 1 : 0);
+        winRegSet("ProxyServer", "REG_SZ", prev.ProxyServer || null);
+        winRegSet("ProxyOverride", "REG_SZ", prev.ProxyOverride || null);
+        winRegSet("AutoConfigURL", "REG_SZ", prev.AutoConfigURL || null);
+        applyWinInetOptions({
+          enable: wasEnabled,
+          server: prev.ProxyServer || "",
+          bypass: prev.ProxyOverride || "",
+          autoDetect: wasAutoDetect,
+          pacUrl: prev.AutoConfigURL || "",
+        });
+      } else {
+        winRegSet("ProxyEnable", "REG_DWORD", 0);
+        winRegSet("AutoDetect", "REG_DWORD", 1);
+        winRegSet("ProxyServer", "REG_SZ", null);
+        applyWinInetOptions({ enable: false, server: "", bypass: "", autoDetect: true, pacUrl: "" });
+      }
+    } else {
+      const curSrv = winRegGet("ProxyServer");
+      if (isOurProxyStr(curSrv) || proxyArmed) {
+        winRegSet("ProxyEnable", "REG_DWORD", 0);
+        winRegSet("AutoDetect", "REG_DWORD", 1);
+        if (isOurProxyStr(curSrv)) winRegSet("ProxyServer", "REG_SZ", null);
+        applyWinInetOptions({ enable: false, server: "", bypass: "", autoDetect: true, pacUrl: "" });
+      }
+    }
   } else if (process.platform === "linux") {
     const p = prev || {};
     if (p.gnome) {
-      const unq = (v) => String(v || "").replace(/^'|'$/g, "");
-      if (p.gnome.same) tryExec("gsettings", ["set", "org.gnome.system.proxy", "use-same-proxy", p.gnome.same]);
-      for (const k of ["http", "https", "ftp", "socks"]) {
-        const o = p.gnome[k] || {};
-        if (o.host !== null && o.host !== undefined) tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", unq(o.host)]);
-        if (o.port) tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "port", o.port]);
+      const isSelf = isOurGnomeHostPort(p.gnome.http && p.gnome.http.host, p.gnome.http && p.gnome.http.port)
+        || isOurGnomeHostPort(p.gnome.https && p.gnome.https.host, p.gnome.https && p.gnome.https.port);
+      if (!isSelf) {
+        if (p.gnome.same) tryExec("gsettings", ["set", "org.gnome.system.proxy", "use-same-proxy", p.gnome.same]);
+        for (const k of ["http", "https", "ftp", "socks"]) {
+          const o = p.gnome[k] || {};
+          if (o.host !== null && o.host !== undefined) tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", unquoteGsettings(o.host)]);
+          if (o.port) tryExec("gsettings", ["set", `org.gnome.system.proxy.${k}`, "port", o.port]);
+        }
+        if (p.gnome.ignore) tryExec("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", p.gnome.ignore]);
+        tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", unquoteGsettings(p.gnome.mode) || "none"]);
+      } else {
+        cleanSelfGnomeProxySync(true);
       }
-      if (p.gnome.ignore) tryExec("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", p.gnome.ignore]);
-      tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", unq(p.gnome.mode) || "none"]);
     } else {
-      tryExec("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]);
+      cleanSelfGnomeProxySync(hadMarker);
     }
     let kdeRestored = false;
     for (const v of kdeWriteOrder()) {
       const o = p[`kde${v}`];
       const kw = (key, value) => tryExec(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
       if (o) {
-        kw("httpProxy", o.httpProxy || "");
-        kw("httpsProxy", o.httpsProxy || "");
-        if (o.ftpProxy !== null && o.ftpProxy !== undefined) kw("ftpProxy", o.ftpProxy);
-        if (o.socksProxy !== null && o.socksProxy !== undefined) kw("socksProxy", o.socksProxy);
-        if (o.NoProxyFor !== null && o.NoProxyFor !== undefined) kw("NoProxyFor", o.NoProxyFor);
-        if (o.ReversedException !== null && o.ReversedException !== undefined) kw("ReversedException", o.ReversedException);
-        kw("ProxyType", o.ProxyType || "0");
+        const isSelf = isOurProxyStr(o.httpProxy) || isOurProxyStr(o.httpsProxy) || isOurProxyStr(o.socksProxy);
+        if (!isSelf) {
+          kw("httpProxy", o.httpProxy || "");
+          kw("httpsProxy", o.httpsProxy || "");
+          if (o.ftpProxy !== null && o.ftpProxy !== undefined) kw("ftpProxy", o.ftpProxy);
+          if (o.socksProxy !== null && o.socksProxy !== undefined) kw("socksProxy", o.socksProxy);
+          if (o.NoProxyFor !== null && o.NoProxyFor !== undefined) kw("NoProxyFor", o.NoProxyFor);
+          if (o.ReversedException !== null && o.ReversedException !== undefined) kw("ReversedException", o.ReversedException);
+          kw("ProxyType", o.ProxyType || "0");
+          kdeRestored = true;
+          break;
+        } else if (cleanSelfKdeProxySync(v, true)) {
+          kdeRestored = true;
+        }
+      } else if (cleanSelfKdeProxySync(v, hadMarker)) {
         kdeRestored = true;
-        break;
-      } else if (kw("ProxyType", "0") !== null) {
-        kdeRestored = true;
-        break;
       }
     }
     if (kdeRestored) reloadKdeProxy();
-    restoreSystemdUserProxy(p.systemdEnv);
+    cleanPoisonedSystemdEnvSync();
     delete process.env.http_proxy;
     delete process.env.https_proxy;
     delete process.env.all_proxy;
@@ -1144,19 +1257,8 @@ async function applySystemProxyAsync() {
       tryExecAsync("qdbus6", ["org.kde.kded6", "/kded", "org.kde.kded6.loadModule", "proxyscout"]),
     ]);
   }
-  const envUrl = `http://${local}`;
-  const socksUrl = `socks5://${local}`;
-  const sdRes = await tryExecAsync("systemctl", [
-    "--user", "set-environment",
-    `http_proxy=${envUrl}`, `https_proxy=${envUrl}`, `all_proxy=${socksUrl}`,
-    `HTTP_PROXY=${envUrl}`, `HTTPS_PROXY=${envUrl}`, `ALL_PROXY=${socksUrl}`,
-    `no_proxy=${LINUX_NO_PROXY}`, `NO_PROXY=${LINUX_NO_PROXY}`,
-  ]);
-  process.env.http_proxy = envUrl;
-  process.env.https_proxy = envUrl;
-  process.env.all_proxy = socksUrl;
   proxyArmed = true;
-  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, gnome=${gnomeSet}, kde=${kdeVer || "false"}, systemdEnv=${sdRes !== null})`);
+  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, gnome=${gnomeSet}, kde=${kdeVer || "false"})`);
 }
 
 async function disableSystemProxyForTunAsync() {
@@ -1176,6 +1278,7 @@ async function disableSystemProxyForTunAsync() {
     return;
   }
   if (process.platform !== "linux") return;
+  await cleanPoisonedSystemdEnvAsync();
   const [mode, kde5, kde6] = await Promise.all([
     tryExecAsync("gsettings", ["get", "org.gnome.system.proxy", "mode"]),
     tryExecAsync("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]),
@@ -1191,84 +1294,102 @@ async function disableSystemProxyForTunAsync() {
   if (kde5 === "1" || kde6 === "1") {
     await tryExecAsync("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
   }
-  await tryExecAsync("systemctl", ["--user", "unset-environment", "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"]);
   proxyArmed = true;
   pushLog("proxy", "TUN modu icin mevcut Linux proxy gecici olarak kapatildi");
 }
 
 async function clearSystemProxyAsync() {
   const prev = readPrevProxy();
+  const hadMarker = Boolean(prev) || proxyArmed;
   proxyNote = "";
-  if (!prev && !proxyArmed) return;
   if (process.platform === "win32") {
-    const p = prev || {};
-    const wasEnabled = String(p.ProxyEnable || "0") === "1";
-    const wasAutoDetect = p.AutoDetect !== null && p.AutoDetect !== undefined ? String(p.AutoDetect) === "1" : true;
-    await Promise.all([
-      winRegSetAsync("ProxyEnable", "REG_DWORD", wasEnabled ? 1 : 0),
-      winRegSetAsync("AutoDetect", "REG_DWORD", wasAutoDetect ? 1 : 0),
-      winRegSetAsync("ProxyServer", "REG_SZ", p.ProxyServer || null),
-      winRegSetAsync("ProxyOverride", "REG_SZ", p.ProxyOverride || null),
-      winRegSetAsync("AutoConfigURL", "REG_SZ", p.AutoConfigURL || null),
-    ]);
-    await applyWinInetOptionsAsync({
-      enable: wasEnabled,
-      server: p.ProxyServer || "",
-      bypass: p.ProxyOverride || "",
-      autoDetect: wasAutoDetect,
-      pacUrl: p.AutoConfigURL || "",
-    });
+    if (prev) {
+      const isSelf = isOurProxyStr(prev.ProxyServer);
+      if (!isSelf) {
+        const wasEnabled = String(prev.ProxyEnable || "0") === "1";
+        const wasAutoDetect = prev.AutoDetect !== null && prev.AutoDetect !== undefined ? String(prev.AutoDetect) === "1" : true;
+        await Promise.all([
+          winRegSetAsync("ProxyEnable", "REG_DWORD", wasEnabled ? 1 : 0),
+          winRegSetAsync("AutoDetect", "REG_DWORD", wasAutoDetect ? 1 : 0),
+          winRegSetAsync("ProxyServer", "REG_SZ", prev.ProxyServer || null),
+          winRegSetAsync("ProxyOverride", "REG_SZ", prev.ProxyOverride || null),
+          winRegSetAsync("AutoConfigURL", "REG_SZ", prev.AutoConfigURL || null),
+        ]);
+        await applyWinInetOptionsAsync({
+          enable: wasEnabled,
+          server: prev.ProxyServer || "",
+          bypass: prev.ProxyOverride || "",
+          autoDetect: wasAutoDetect,
+          pacUrl: prev.AutoConfigURL || "",
+        });
+      } else {
+        await Promise.all([
+          winRegSetAsync("ProxyEnable", "REG_DWORD", 0),
+          winRegSetAsync("AutoDetect", "REG_DWORD", 1),
+          winRegSetAsync("ProxyServer", "REG_SZ", null),
+        ]);
+        await applyWinInetOptionsAsync({ enable: false, server: "", bypass: "", autoDetect: true, pacUrl: "" });
+      }
+    } else {
+      const curSrv = winRegGet("ProxyServer");
+      if (isOurProxyStr(curSrv) || proxyArmed) {
+        await Promise.all([
+          winRegSetAsync("ProxyEnable", "REG_DWORD", 0),
+          winRegSetAsync("AutoDetect", "REG_DWORD", 1),
+          ...(isOurProxyStr(curSrv) ? [winRegSetAsync("ProxyServer", "REG_SZ", null)] : []),
+        ]);
+        await applyWinInetOptionsAsync({ enable: false, server: "", bypass: "", autoDetect: true, pacUrl: "" });
+      }
+    }
   } else if (process.platform === "linux") {
     const p = prev || {};
-    const tasks = [];
     if (p.gnome) {
-      const unq = (v) => String(v || "").replace(/^'|'$/g, "");
-      if (p.gnome.same) tasks.push(tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "use-same-proxy", p.gnome.same]));
-      for (const k of ["http", "https", "ftp", "socks"]) {
-        const o = p.gnome[k] || {};
-        if (o.host !== null && o.host !== undefined) tasks.push(tryExecAsync("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", unq(o.host)]));
-        if (o.port) tasks.push(tryExecAsync("gsettings", ["set", `org.gnome.system.proxy.${k}`, "port", o.port]));
+      const isSelf = isOurGnomeHostPort(p.gnome.http && p.gnome.http.host, p.gnome.http && p.gnome.http.port)
+        || isOurGnomeHostPort(p.gnome.https && p.gnome.https.host, p.gnome.https && p.gnome.https.port);
+      if (!isSelf) {
+        const tasks = [];
+        if (p.gnome.same) tasks.push(tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "use-same-proxy", p.gnome.same]));
+        for (const k of ["http", "https", "ftp", "socks"]) {
+          const o = p.gnome[k] || {};
+          if (o.host !== null && o.host !== undefined) tasks.push(tryExecAsync("gsettings", ["set", `org.gnome.system.proxy.${k}`, "host", unquoteGsettings(o.host)]));
+          if (o.port) tasks.push(tryExecAsync("gsettings", ["set", `org.gnome.system.proxy.${k}`, "port", o.port]));
+        }
+        if (p.gnome.ignore) tasks.push(tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", p.gnome.ignore]));
+        await Promise.all(tasks);
+        await tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "mode", unquoteGsettings(p.gnome.mode) || "none"]);
+      } else {
+        await cleanSelfGnomeProxyAsync(true);
       }
-      if (p.gnome.ignore) tasks.push(tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", p.gnome.ignore]));
-      await Promise.all(tasks);
-      await tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "mode", unq(p.gnome.mode) || "none"]);
     } else {
-      await tryExecAsync("gsettings", ["set", "org.gnome.system.proxy", "mode", "none"]);
+      await cleanSelfGnomeProxyAsync(hadMarker);
     }
     let kdeRestored = false;
     for (const v of kdeWriteOrder()) {
       const o = p[`kde${v}`];
       const kw = (key, value) => tryExecAsync(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
       if (o) {
-        const kt = [kw("httpProxy", o.httpProxy || ""), kw("httpsProxy", o.httpsProxy || "")];
-        if (o.ftpProxy !== null && o.ftpProxy !== undefined) kt.push(kw("ftpProxy", o.ftpProxy));
-        if (o.socksProxy !== null && o.socksProxy !== undefined) kt.push(kw("socksProxy", o.socksProxy));
-        if (o.NoProxyFor !== null && o.NoProxyFor !== undefined) kt.push(kw("NoProxyFor", o.NoProxyFor));
-        if (o.ReversedException !== null && o.ReversedException !== undefined) kt.push(kw("ReversedException", o.ReversedException));
-        await Promise.all(kt);
-        await kw("ProxyType", o.ProxyType || "0");
+        const isSelf = isOurProxyStr(o.httpProxy) || isOurProxyStr(o.httpsProxy) || isOurProxyStr(o.socksProxy);
+        if (!isSelf) {
+          const kt = [kw("httpProxy", o.httpProxy || ""), kw("httpsProxy", o.httpsProxy || "")];
+          if (o.ftpProxy !== null && o.ftpProxy !== undefined) kt.push(kw("ftpProxy", o.ftpProxy));
+          if (o.socksProxy !== null && o.socksProxy !== undefined) kt.push(kw("socksProxy", o.socksProxy));
+          if (o.NoProxyFor !== null && o.NoProxyFor !== undefined) kt.push(kw("NoProxyFor", o.NoProxyFor));
+          if (o.ReversedException !== null && o.ReversedException !== undefined) kt.push(kw("ReversedException", o.ReversedException));
+          await Promise.all(kt);
+          await kw("ProxyType", o.ProxyType || "0");
+          kdeRestored = true;
+          break;
+        } else if (await cleanSelfKdeProxyAsync(v, true)) {
+          kdeRestored = true;
+        }
+      } else if (await cleanSelfKdeProxyAsync(v, hadMarker)) {
         kdeRestored = true;
-        break;
-      } else if ((await kw("ProxyType", "0")) !== null) {
-        kdeRestored = true;
-        break;
       }
     }
     if (kdeRestored) {
       await tryExecAsync("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
     }
-    if (p.systemdEnv) {
-      const toSet = [];
-      const toUnset = [];
-      for (const [k, val] of Object.entries(p.systemdEnv)) {
-        if (val === null || val === undefined) toUnset.push(k);
-        else toSet.push(`${k}=${val}`);
-      }
-      if (toUnset.length) await tryExecAsync("systemctl", ["--user", "unset-environment", ...toUnset]);
-      if (toSet.length) await tryExecAsync("systemctl", ["--user", "set-environment", ...toSet]);
-    } else {
-      await tryExecAsync("systemctl", ["--user", "unset-environment", "http_proxy", "https_proxy", "all_proxy", "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "no_proxy", "NO_PROXY"]);
-    }
+    await cleanPoisonedSystemdEnvAsync();
     delete process.env.http_proxy;
     delete process.env.https_proxy;
     delete process.env.all_proxy;
@@ -1580,6 +1701,7 @@ function addFromText(raw) {
 // ---------------------------------------------------------------------------
 
 const LINUX_SYSTEM_CORE = "/usr/local/lib/aether/aether-core";
+const LINUX_RESOLVED_POLKIT_MARKER = "/usr/local/lib/aether/resolved-polkit.ok";
 let bundledCoreHashCache = { path: "", hash: "" };
 let passwordlessCache = { key: "", value: null };
 let winElevatedCache = null;
@@ -1619,8 +1741,16 @@ function isLinuxRpFilterStrict() {
   }
 }
 
+function needsResolvedPolkitRule() {
+  const resolvedActive = fs.existsSync("/run/systemd/resolve/io.systemd.Resolve")
+    || fs.existsSync("/run/systemd/resolve/stub-resolv.conf");
+  if (!resolvedActive || !fs.existsSync("/etc/polkit-1/rules.d")) return false;
+  return !fs.existsSync(LINUX_RESOLVED_POLKIT_MARKER);
+}
+
 function findPasswordlessTunCore() {
   if (process.platform !== "linux") return null;
+  if (needsResolvedPolkitRule()) return null;
   // Siki rp_filter=1 aktifken setcap'li cekirdek sysctl degistiremez; pkexec veya 1 kez kurulum gerekir.
   const strictRp = isLinuxRpFilterStrict();
   if (strictRp) return null;
@@ -2506,7 +2636,7 @@ app.on("second-instance", () => {
 
 app.whenReady().then(() => {
   killStale();
-  try { if (fs.existsSync(proxyPrevPath())) clearSystemProxy(); } catch { /* yok */ }
+  try { clearSystemProxy(); } catch { /* yok */ }
   createWindow();
   createTray();
   const store = loadStore();

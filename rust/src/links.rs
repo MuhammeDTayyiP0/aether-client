@@ -6,15 +6,84 @@ use std::collections::{HashMap, HashSet};
 use std::net::IpAddr;
 use url::Url;
 
-use crate::models::{NetworkInfo, Profile, ProfileMeta, Store, SubInfo, UplinkProxy};
+use crate::models::{NetworkInfo, Profile, ProfileMeta, Store, SubInfo, UplinkProxy, VpnSettings};
 
 pub const DIRECT_DOMAINS: &[&str] = &["gov.tr", "edu.tr", "k12.tr"];
 pub const NCSI_DOMAINS: &[&str] = &["msftconnecttest.com", "msftncsi.com"];
 pub const PKEXEC_AUTH_MARKER: &str = "__AETHER_AUTH_OK__";
 
+pub const SMART_TR_DOMAINS: &[&str] = &[
+    "gov.tr",
+    "edu.tr",
+    "k12.tr",
+    "com.tr",
+    "org.tr",
+    "net.tr",
+    "bel.tr",
+    "pol.tr",
+    "tsk.tr",
+    "turkiye.gov.tr",
+    "ziraatbank.com.tr",
+    "garantibbva.com.tr",
+    "isbank.com.tr",
+    "yapikredi.com.tr",
+    "akbank.com",
+    "vakifbank.com.tr",
+    "halkbank.com.tr",
+    "qnbfinansbank.com",
+    "enpara.com",
+    "papara.com",
+    "sahibinden.com",
+    "trendyol.com",
+    "hepsiburada.com",
+    "getir.com",
+    "yemeksepeti.com",
+    "migros.com.tr",
+    "e-devlet.gov.tr",
+    "turktelekom.com.tr",
+    "turkcell.com.tr",
+    "vodafone.com.tr",
+];
+
+pub const AD_BLOCK_DOMAINS: &[&str] = &[
+    "doubleclick.net",
+    "googlesyndication.com",
+    "googleadservices.com",
+    "google-analytics.com",
+    "adservice.google.com",
+    "pagead2.googlesyndication.com",
+    "ads.facebook.com",
+    "an.facebook.com",
+    "ads.twitter.com",
+    "ads-api.twitter.com",
+    "analytics.tiktok.com",
+    "ads.tiktok.com",
+    "taboola.com",
+    "outbrain.com",
+    "adnxs.com",
+    "criteo.com",
+    "rubiconproject.com",
+    "pubmatic.com",
+    "scorecardresearch.com",
+    "hotjar.com",
+    "mixpanel.com",
+    "branch.io",
+    "adjust.com",
+    "appsflyer.com",
+    "app-measurement.com",
+];
+
 pub fn has_link_scheme(text: &str) -> bool {
     let low = text.trim().to_ascii_lowercase();
-    low.starts_with("vless://") || low.starts_with("trojan://") || low.starts_with("vmess://")
+    low.starts_with("vless://")
+        || low.starts_with("trojan://")
+        || low.starts_with("vmess://")
+        || low.starts_with("ss://")
+        || low.starts_with("hy2://")
+        || low.starts_with("hysteria2://")
+        || low.starts_with("tuic://")
+        || low.starts_with("wg://")
+        || low.starts_with("wireguard://")
 }
 
 fn percent_decode(s: &str) -> String {
@@ -66,6 +135,55 @@ pub fn decode_base64_flexible(raw: &str) -> Result<String, String> {
         .or_else(|_| URL_SAFE_NO_PAD.decode(&trimmed))
         .map_err(|e| format!("base64 cozulemedi: {e}"))?;
     String::from_utf8(bytes).map_err(|e| format!("utf8 hatasi: {e}"))
+}
+
+fn decode_base64_bytes_flexible(raw: &str) -> Result<Vec<u8>, String> {
+    let trimmed: String = raw.trim().chars().filter(|c| !c.is_whitespace()).collect();
+    STANDARD
+        .decode(&trimmed)
+        .or_else(|_| STANDARD_NO_PAD.decode(&trimmed))
+        .or_else(|_| URL_SAFE.decode(&trimmed))
+        .or_else(|_| URL_SAFE_NO_PAD.decode(&trimmed))
+        .map_err(|e| format!("base64 cozulemedi: {e}"))
+}
+
+fn split_host_port(raw: &str, default_port: u16) -> Result<(String, u16), String> {
+    let s = raw.trim().trim_end_matches('/');
+    if s.is_empty() {
+        return Err("sunucu adresi bos".into());
+    }
+    if let Some(rest) = s.strip_prefix('[') {
+        let Some((host, tail)) = rest.split_once(']') else {
+            return Err("gecersiz IPv6 adresi".into());
+        };
+        let port = if let Some(p) = tail.strip_prefix(':') {
+            p.parse::<u16>().map_err(|_| "gecersiz port".to_string())?
+        } else {
+            default_port
+        };
+        if host.is_empty() || port == 0 {
+            return Err("sunucu veya port eksik".into());
+        }
+        return Ok((host.to_string(), port));
+    }
+    if let Some((host, p)) = s.rsplit_once(':') {
+        if !host.contains(':') {
+            let port = p.parse::<u16>().map_err(|_| "gecersiz port".to_string())?;
+            if host.is_empty() || port == 0 {
+                return Err("sunucu veya port eksik".into());
+            }
+            return Ok((host.to_string(), port));
+        }
+    }
+    Ok((s.to_string(), default_port))
+}
+
+fn parse_bool_flag(val: Option<&String>) -> bool {
+    val.map(|s| {
+        let l = s.trim().to_ascii_lowercase();
+        l == "1" || l == "true" || l == "yes"
+    })
+    .unwrap_or(false)
 }
 
 pub fn is_reality(outbound: &Value) -> bool {
@@ -247,6 +365,309 @@ fn vmess_security(scy: &str) -> String {
     }
 }
 
+fn parse_shadowsocks(trimmed: &str) -> Result<(String, Value), String> {
+    let raw = &trimmed[5..]; // strip "ss://"
+    let (without_frag, frag) = match raw.split_once('#') {
+        Some((a, b)) => (a, Some(percent_decode(b))),
+        None => (raw, None),
+    };
+    let (main_part, _query) = match without_frag.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (without_frag, None),
+    };
+
+    let (method, password, server, port) = if let Some((userinfo, hostport)) = main_part.rsplit_once('@') {
+        // SIP002: ss://base64(method:password)@host:port or plain method:password@host:port
+        let decoded_ui = percent_decode(userinfo);
+        let cred_str = if decoded_ui.contains(':') {
+            decoded_ui
+        } else {
+            decode_base64_flexible(&decoded_ui)?
+        };
+        let (m, p) = cred_str
+            .split_once(':')
+            .ok_or_else(|| "shadowsocks method:password eksik".to_string())?;
+        let (srv, prt) = split_host_port(hostport, 8388)?;
+        (m.trim().to_string(), p.to_string(), srv, prt)
+    } else {
+        // Legacy: ss://base64(method:password@host:port)
+        let decoded = decode_base64_flexible(main_part)?;
+        let (cred_str, hostport) = decoded
+            .rsplit_once('@')
+            .ok_or_else(|| "shadowsocks @ eksik".to_string())?;
+        let (m, p) = cred_str
+            .split_once(':')
+            .ok_or_else(|| "shadowsocks method:password eksik".to_string())?;
+        let (srv, prt) = split_host_port(hostport, 8388)?;
+        (m.trim().to_string(), p.to_string(), srv, prt)
+    };
+
+    if method.is_empty() || password.is_empty() || server.is_empty() || port == 0 {
+        return Err("shadowsocks alanlari eksik".into());
+    }
+
+    let name = frag
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{server} (ss)"));
+    let ob = json!({
+        "type": "shadowsocks",
+        "tag": "proxy",
+        "server": server,
+        "server_port": port,
+        "method": method,
+        "password": password
+    });
+    Ok((name, ob))
+}
+
+fn parse_hysteria2(trimmed: &str) -> Result<(String, Value), String> {
+    let u = Url::parse(trimmed).map_err(|e| format!("hysteria2 link gecersiz: {e}"))?;
+    let password = match u.password() {
+        Some(pw) => format!("{}:{}", percent_decode(u.username()), percent_decode(pw)),
+        None => percent_decode(u.username()),
+    };
+    let server = u
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = u.port().filter(|&p| p > 0).unwrap_or(443);
+    if server.is_empty() || password.is_empty() {
+        return Err("hysteria2 sunucu veya parola eksik".into());
+    }
+    let q = parse_raw_query(u.query());
+    let sni = q
+        .get("sni")
+        .or_else(|| q.get("peer"))
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| server.clone());
+    let insecure = parse_bool_flag(q.get("insecure").or_else(|| q.get("allowInsecure")));
+    let alpn: Vec<String> = q
+        .get("alpn")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["h3".into()]);
+    let name = u
+        .fragment()
+        .map(percent_decode)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{server} (hy2)"));
+
+    let mut ob = Map::new();
+    ob.insert("type".into(), json!("hysteria2"));
+    ob.insert("tag".into(), json!("proxy"));
+    ob.insert("server".into(), json!(server));
+    ob.insert("server_port".into(), json!(port));
+    ob.insert("password".into(), json!(password));
+    ob.insert(
+        "tls".into(),
+        json!({
+            "enabled": true,
+            "server_name": sni,
+            "insecure": insecure,
+            "alpn": alpn
+        }),
+    );
+
+    if let Some(obfs_type) = q.get("obfs").map(|s| s.trim()).filter(|s| !s.is_empty() && *s != "none") {
+        let obfs_pw = q
+            .get("obfs-password")
+            .or_else(|| q.get("obfs_password"))
+            .cloned()
+            .unwrap_or_default();
+        ob.insert(
+            "obfs".into(),
+            json!({
+                "type": obfs_type,
+                "password": obfs_pw
+            }),
+        );
+    }
+    if let Some(up) = q.get("upmbps").and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0) {
+        ob.insert("up_mbps".into(), json!(up));
+    }
+    if let Some(down) = q.get("downmbps").and_then(|s| s.parse::<u32>().ok()).filter(|&n| n > 0) {
+        ob.insert("down_mbps".into(), json!(down));
+    }
+
+    Ok((name, Value::Object(ob)))
+}
+
+fn parse_tuic(trimmed: &str) -> Result<(String, Value), String> {
+    let u = Url::parse(trimmed).map_err(|e| format!("tuic link gecersiz: {e}"))?;
+    let uuid = percent_decode(u.username());
+    let password = u.password().map(percent_decode).unwrap_or_default();
+    let server = u
+        .host_str()
+        .unwrap_or("")
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_string();
+    let port = u.port().filter(|&p| p > 0).unwrap_or(443);
+    if server.is_empty() || uuid.is_empty() {
+        return Err("tuic sunucu veya uuid eksik".into());
+    }
+    let q = parse_raw_query(u.query());
+    let sni = q
+        .get("sni")
+        .or_else(|| q.get("peer"))
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| server.clone());
+    let congestion_control = q
+        .get("congestion_control")
+        .or_else(|| q.get("congestion"))
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "bbr".into());
+    let udp_relay_mode = q
+        .get("udp_relay_mode")
+        .filter(|s| !s.is_empty())
+        .cloned()
+        .unwrap_or_else(|| "native".into());
+    let insecure = parse_bool_flag(
+        q.get("insecure")
+            .or_else(|| q.get("allow_insecure"))
+            .or_else(|| q.get("allowInsecure")),
+    );
+    let alpn: Vec<String> = q
+        .get("alpn")
+        .map(|s| {
+            s.split(',')
+                .map(|x| x.trim().to_string())
+                .filter(|x| !x.is_empty())
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["h3".into()]);
+    let name = u
+        .fragment()
+        .map(percent_decode)
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{server} (tuic)"));
+
+    let ob = json!({
+        "type": "tuic",
+        "tag": "proxy",
+        "server": server,
+        "server_port": port,
+        "uuid": uuid,
+        "password": password,
+        "congestion_control": congestion_control,
+        "udp_relay_mode": udp_relay_mode,
+        "tls": {
+            "enabled": true,
+            "server_name": sni,
+            "insecure": insecure,
+            "alpn": alpn
+        }
+    });
+    Ok((name, ob))
+}
+
+fn parse_wireguard(trimmed: &str) -> Result<(String, Value), String> {
+    let scheme_end = trimmed.find("://").ok_or("wireguard link gecersiz")?;
+    let rest = &trimmed[scheme_end + 3..];
+    let (without_frag, frag) = match rest.split_once('#') {
+        Some((a, b)) => (a, Some(percent_decode(b))),
+        None => (rest, None),
+    };
+    let (authority, raw_query) = match without_frag.split_once('?') {
+        Some((a, b)) => (a, Some(b)),
+        None => (without_frag, None),
+    };
+    let (priv_raw, hostport) = authority
+        .rsplit_once('@')
+        .ok_or_else(|| "wireguard private key eksik".to_string())?;
+    let private_key = percent_decode(priv_raw).trim().to_string();
+    let (server, port) = split_host_port(hostport, 51820)?;
+    if private_key.is_empty() || server.is_empty() {
+        return Err("wireguard sunucu veya ozel anahtar eksik".into());
+    }
+    let q = parse_raw_query(raw_query);
+    let public_key = q
+        .get("publickey")
+        .or_else(|| q.get("public_key"))
+        .or_else(|| q.get("peer_public_key"))
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "wireguard publickey eksik".to_string())?;
+
+    let local_address: Vec<String> = q
+        .get("address")
+        .or_else(|| q.get("local_address"))
+        .map(|raw| {
+            raw.split(',')
+                .map(|s| s.trim())
+                .filter(|s| !s.is_empty())
+                .map(|entry| {
+                    if entry.contains('/') {
+                        entry.to_string()
+                    } else if entry.contains(':') {
+                        format!("{entry}/128")
+                    } else {
+                        format!("{entry}/32")
+                    }
+                })
+                .collect()
+        })
+        .filter(|v: &Vec<String>| !v.is_empty())
+        .unwrap_or_else(|| vec!["10.0.0.2/32".into()]);
+
+    let mtu = q
+        .get("mtu")
+        .and_then(|s| s.trim().parse::<u16>().ok())
+        .map(|m| m.clamp(1280, 1500))
+        .unwrap_or(1408);
+
+    let name = frag
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("{server} (wg)"));
+
+    let mut ob = Map::new();
+    ob.insert("type".into(), json!("wireguard"));
+    ob.insert("tag".into(), json!("proxy"));
+    ob.insert("server".into(), json!(server));
+    ob.insert("server_port".into(), json!(port));
+    ob.insert("local_address".into(), json!(local_address));
+    ob.insert("private_key".into(), json!(private_key));
+    ob.insert("peer_public_key".into(), json!(public_key));
+    ob.insert("mtu".into(), json!(mtu));
+
+    if let Some(psk) = q
+        .get("presharedkey")
+        .or_else(|| q.get("pre_shared_key"))
+        .or_else(|| q.get("psk"))
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty())
+    {
+        ob.insert("pre_shared_key".into(), json!(psk));
+    }
+
+    if let Some(res_raw) = q.get("reserved").map(|s| s.trim()).filter(|s| !s.is_empty()) {
+        let nums: Vec<u8> = res_raw
+            .split(',')
+            .filter_map(|p| p.trim().parse::<u8>().ok())
+            .collect();
+        if nums.len() == 3 {
+            ob.insert("reserved".into(), json!(nums));
+        } else if let Ok(bytes) = decode_base64_bytes_flexible(res_raw) {
+            if bytes.len() == 3 {
+                ob.insert("reserved".into(), json!(bytes));
+            }
+        }
+    }
+
+    Ok((name, Value::Object(ob)))
+}
+
 pub fn parse_link(link: &str) -> Result<(String, Value), String> {
     let trimmed = link.trim();
     let low = trimmed.to_ascii_lowercase();
@@ -426,6 +847,19 @@ pub fn parse_link(link: &str) -> Result<(String, Value), String> {
         return Ok((name, val));
     }
 
+    if low.starts_with("ss://") {
+        return parse_shadowsocks(trimmed);
+    }
+    if low.starts_with("hy2://") || low.starts_with("hysteria2://") {
+        return parse_hysteria2(trimmed);
+    }
+    if low.starts_with("tuic://") {
+        return parse_tuic(trimmed);
+    }
+    if low.starts_with("wg://") || low.starts_with("wireguard://") {
+        return parse_wireguard(trimmed);
+    }
+
     Err("desteklenmeyen link".into())
 }
 
@@ -437,12 +871,15 @@ pub fn make_profile(outbound: Value, name: String, source: &str, explicit_id: Op
         .to_string();
     let net_type = if is_reality(&outbound) {
         "reality".to_string()
+    } else if let Some(tr) = outbound.pointer("/transport/type").and_then(|v| v.as_str()) {
+        tr.to_string()
     } else {
-        outbound
-            .pointer("/transport/type")
-            .and_then(|v| v.as_str())
-            .unwrap_or("tcp")
-            .to_string()
+        match proto.as_str() {
+            "hysteria2" | "tuic" => "quic".to_string(),
+            "wireguard" => "wg".to_string(),
+            "shadowsocks" => "ss".to_string(),
+            _ => "tcp".to_string(),
+        }
     };
     let server = outbound
         .get("server")
@@ -452,11 +889,14 @@ pub fn make_profile(outbound: Value, name: String, source: &str, explicit_id: Op
     let cred = outbound
         .get("uuid")
         .or_else(|| outbound.get("password"))
+        .or_else(|| outbound.get("private_key"))
         .and_then(|v| v.as_str())
         .unwrap_or("")
         .to_string();
-    let encrypted = proto == "vmess"
-        || net_type == "reality"
+    let encrypted = matches!(
+        proto.as_str(),
+        "vmess" | "shadowsocks" | "hysteria2" | "tuic" | "wireguard"
+    ) || net_type == "reality"
         || (proto == "vless"
             && outbound
                 .get("encryption")
@@ -485,6 +925,8 @@ pub fn make_profile(outbound: Value, name: String, source: &str, explicit_id: Op
             .unwrap_or("");
         let enc = outbound
             .get("encryption")
+            .or_else(|| outbound.get("method"))
+            .or_else(|| outbound.get("peer_public_key"))
             .and_then(|v| v.as_str())
             .unwrap_or("");
         let key = format!("{proto}|{net_type}|{server}|{port}|{sni}|{host}|{path}|{enc}|{cred}");
@@ -605,6 +1047,20 @@ pub fn parse_sub_userinfo(header: &str) -> Option<SubInfo> {
     })
 }
 
+fn extract_node_link(n: &Value) -> Option<&str> {
+    n.get("vless")
+        .or_else(|| n.get("trojan"))
+        .or_else(|| n.get("vmess"))
+        .or_else(|| n.get("ss"))
+        .or_else(|| n.get("shadowsocks"))
+        .or_else(|| n.get("hy2"))
+        .or_else(|| n.get("hysteria2"))
+        .or_else(|| n.get("tuic"))
+        .or_else(|| n.get("wg"))
+        .or_else(|| n.get("wireguard"))
+        .and_then(|v| v.as_str())
+}
+
 pub fn parse_subscription(text: &str) -> Result<Vec<Profile>, String> {
     let mut t = text.trim_start_matches('\u{FEFF}').trim().to_string();
     if t.is_empty() {
@@ -625,24 +1081,13 @@ pub fn parse_subscription(text: &str) -> Result<Vec<Profile>, String> {
                 .collect()
         } else if let Some(arr) = j.get("nodes").and_then(|v| v.as_array()) {
             arr.iter()
-                .filter_map(|n| {
-                    n.get("vless")
-                        .or_else(|| n.get("trojan"))
-                        .or_else(|| n.get("vmess"))
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string())
-                })
+                .filter_map(|n| extract_node_link(n).map(|s| s.to_string()))
                 .collect()
         } else if let Some(arr) = j.as_array() {
             arr.iter()
                 .filter_map(|n| {
                     n.as_str()
-                        .or_else(|| {
-                            n.get("vless")
-                                .or_else(|| n.get("trojan"))
-                                .or_else(|| n.get("vmess"))
-                                .and_then(|v| v.as_str())
-                        })
+                        .or_else(|| extract_node_link(n))
                         .map(|s| s.to_string())
                 })
                 .collect()
@@ -808,6 +1253,107 @@ pub fn format_bypass_cidrs(ips: &[String], ipv6: bool) -> Vec<String> {
     out
 }
 
+pub fn parse_bypass_entries(raw: &str) -> (Vec<String>, Vec<String>) {
+    let mut domains = Vec::new();
+    let mut cidrs = Vec::new();
+    let mut seen_d = HashSet::new();
+    let mut seen_c = HashSet::new();
+
+    for token in raw.split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        let mut s = token.trim().to_ascii_lowercase();
+        if s.is_empty() {
+            continue;
+        }
+        if let Some(rest) = s.strip_prefix("https://").or_else(|| s.strip_prefix("http://")) {
+            s = rest.to_string();
+        }
+        if let Some((ip_part, prefix_part)) = s.split_once('/') {
+            if let (Ok(ip), Ok(prefix)) = (ip_part.parse::<IpAddr>(), prefix_part.parse::<u8>()) {
+                let valid = match ip {
+                    IpAddr::V4(_) => prefix <= 32,
+                    IpAddr::V6(_) => prefix <= 128,
+                };
+                if valid {
+                    let cidr = format!("{ip}/{prefix}");
+                    if seen_c.insert(cidr.clone()) {
+                        cidrs.push(cidr);
+                    }
+                    continue;
+                }
+            }
+            // Strip URL path if it wasn't a CIDR
+            s = ip_part.to_string();
+        }
+        if let Ok(ip) = s.parse::<IpAddr>() {
+            let cidr = match ip {
+                IpAddr::V4(v4) => format!("{v4}/32"),
+                IpAddr::V6(v6) => format!("{v6}/128"),
+            };
+            if seen_c.insert(cidr.clone()) {
+                cidrs.push(cidr);
+            }
+            continue;
+        }
+        let cleaned = s.trim_start_matches("*.").trim_start_matches('.').trim();
+        if !cleaned.is_empty()
+            && cleaned
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '.')
+        {
+            if seen_d.insert(cleaned.to_string()) {
+                domains.push(cleaned.to_string());
+            }
+        }
+    }
+    (domains, cidrs)
+}
+
+fn build_remote_dns_server(settings: &VpnSettings) -> Option<Value> {
+    match settings.dns_preset.as_str() {
+        "google" => Some(json!({ "type": "https", "tag": "remote", "server": "8.8.8.8", "detour": "proxy" })),
+        "quad9" => Some(json!({ "type": "https", "tag": "remote", "server": "9.9.9.9", "detour": "proxy" })),
+        "system" => None,
+        "custom" => {
+            let raw = settings.custom_dns.trim();
+            if raw.to_ascii_lowercase().starts_with("https://") {
+                if let Ok(u) = Url::parse(raw) {
+                    if let Some(host) = u.host_str().filter(|h| !h.is_empty()) {
+                        let mut m = Map::new();
+                        m.insert("type".into(), json!("https"));
+                        m.insert("tag".into(), json!("remote"));
+                        m.insert("server".into(), json!(host));
+                        if let Some(p) = u.port() {
+                            m.insert("server_port".into(), json!(p));
+                        }
+                        let path = u.path();
+                        if !path.is_empty() && path != "/" && path != "/dns-query" {
+                            m.insert("path".into(), json!(path));
+                        }
+                        m.insert("detour".into(), json!("proxy"));
+                        return Some(Value::Object(m));
+                    }
+                }
+            } else if !raw.is_empty() {
+                if let Ok((host, port)) = split_host_port(raw, 53) {
+                    if host.parse::<IpAddr>().is_ok() {
+                        let mut m = Map::new();
+                        m.insert("type".into(), json!("udp"));
+                        m.insert("tag".into(), json!("remote"));
+                        m.insert("server".into(), json!(host));
+                        if port != 53 {
+                            m.insert("server_port".into(), json!(port));
+                        }
+                        m.insert("detour".into(), json!("proxy"));
+                        return Some(Value::Object(m));
+                    }
+                }
+            }
+            Some(json!({ "type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy" }))
+        }
+        _ => Some(json!({ "type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy" })),
+    }
+}
+
 pub struct CoreConfigOpts<'a> {
     pub tun: bool,
     pub insecure: bool,
@@ -820,6 +1366,7 @@ pub struct CoreConfigOpts<'a> {
     pub bypass_ips: &'a [String],
     pub api_port: u16,
     pub api_secret: &'a str,
+    pub settings: VpnSettings,
 }
 
 pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
@@ -839,7 +1386,8 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
             m.insert("tag".into(), json!("proxy"));
             if !is_reality(&Value::Object(m.clone())) {
                 if let Some(tls) = m.get_mut("tls").and_then(|v| v.as_object_mut()) {
-                    tls.insert("insecure".into(), json!(opts.insecure));
+                    let prev_insecure = tls.get("insecure").and_then(|v| v.as_bool()).unwrap_or(false);
+                    tls.insert("insecure".into(), json!(opts.insecure || prev_insecure));
                 }
             }
             if opts.uplink.is_some() {
@@ -859,11 +1407,36 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         }));
     }
 
+    let (custom_domains, custom_cidrs) = parse_bypass_entries(&opts.settings.bypass_domains);
+    let mut direct_suffixes: Vec<String> = if opts.settings.routing_mode == "smart_tr" {
+        SMART_TR_DOMAINS.iter().map(|s| (*s).to_string()).collect()
+    } else {
+        DIRECT_DOMAINS.iter().map(|s| (*s).to_string()).collect()
+    };
+    for d in custom_domains {
+        if !direct_suffixes.iter().any(|existing| existing == &d) {
+            direct_suffixes.push(d);
+        }
+    }
+
+    let ipv6_traffic_enabled = opts.settings.ipv6_enabled;
+    let dns_strategy = if ipv6_traffic_enabled {
+        "prefer_ipv4"
+    } else {
+        "ipv4_only"
+    };
+
     let mut rules = vec![
         json!({ "action": "sniff" }),
         json!({ "ip_is_private": true, "outbound": "direct" }),
-        json!({ "domain_suffix": DIRECT_DOMAINS, "outbound": "direct" }),
+        json!({ "domain_suffix": direct_suffixes, "outbound": "direct" }),
     ];
+    if !custom_cidrs.is_empty() {
+        rules.push(json!({ "ip_cidr": custom_cidrs, "outbound": "direct" }));
+    }
+    if opts.settings.block_ads {
+        rules.push(json!({ "domain_suffix": AD_BLOCK_DOMAINS, "action": "reject" }));
+    }
 
     let is_xhttp = outbound.pointer("/transport/type").and_then(|v| v.as_str()) == Some("xhttp");
     if opts.tun || is_xhttp {
@@ -877,10 +1450,27 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         "listen_port": opts.local_port
     })];
 
-    let mut dns = json!({
-        "servers": [{ "type": "local", "tag": "local", "prefer_go": true }],
-        "strategy": "ipv4_only"
-    });
+    let mut proxy_dns_rules = Vec::new();
+    if opts.settings.block_ads {
+        proxy_dns_rules.push(json!({
+            "domain_suffix": AD_BLOCK_DOMAINS,
+            "action": "predefined",
+            "rcode": "NXDOMAIN"
+        }));
+    }
+    let mut dns = if proxy_dns_rules.is_empty() {
+        json!({
+            "servers": [{ "type": "local", "tag": "local", "prefer_go": true }],
+            "strategy": dns_strategy
+        })
+    } else {
+        json!({
+            "servers": [{ "type": "local", "tag": "local", "prefer_go": true }],
+            "rules": proxy_dns_rules,
+            "final": "local",
+            "strategy": dns_strategy
+        })
+    };
     let mut find_process = false;
 
     if opts.tun {
@@ -906,12 +1496,13 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         } else {
             "aether-tun"
         };
+        let mtu = opts.settings.tun_mtu.clamp(1280, 1500);
         let mut tun_ib = Map::new();
         tun_ib.insert("type".into(), json!("tun"));
         tun_ib.insert("tag".into(), json!("tun-in"));
         tun_ib.insert("interface_name".into(), json!(tun_iface));
         tun_ib.insert("address".into(), tun_address);
-        tun_ib.insert("mtu".into(), json!(1400));
+        tun_ib.insert("mtu".into(), json!(mtu));
         tun_ib.insert("auto_route".into(), json!(true));
         tun_ib.insert("strict_route".into(), json!(true));
         tun_ib.insert("stack".into(), json!("gvisor"));
@@ -935,21 +1526,37 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
             }
         }
         let mut dns_rules = vec![
-            json!({ "domain_suffix": DIRECT_DOMAINS, "server": "local" }),
+            json!({ "domain_suffix": direct_suffixes, "server": "local" }),
             json!({ "domain_suffix": NCSI_DOMAINS, "server": "local" }),
-            json!({ "query_type": "AAAA", "action": "predefined", "rcode": "NOERROR" }),
         ];
+        if opts.settings.block_ads {
+            dns_rules.push(json!({
+                "domain_suffix": AD_BLOCK_DOMAINS,
+                "action": "predefined",
+                "rcode": "NXDOMAIN"
+            }));
+        }
+        if !ipv6_traffic_enabled {
+            dns_rules.push(json!({ "query_type": "AAAA", "action": "predefined", "rcode": "NOERROR" }));
+        }
         if !direct_hosts.is_empty() {
             dns_rules.insert(0, json!({ "domain": direct_hosts, "server": "local" }));
         }
+
+        let mut dns_servers = Vec::new();
+        let final_dns = if let Some(remote_srv) = build_remote_dns_server(&opts.settings) {
+            dns_servers.push(remote_srv);
+            "remote"
+        } else {
+            "local"
+        };
+        dns_servers.push(json!({ "type": "local", "tag": "local", "prefer_go": true }));
+
         dns = json!({
-            "servers": [
-                { "type": "https", "tag": "remote", "server": "1.1.1.1", "detour": "proxy" },
-                { "type": "local", "tag": "local", "prefer_go": true }
-            ],
+            "servers": dns_servers,
             "rules": dns_rules,
-            "final": "remote",
-            "strategy": "ipv4_only"
+            "final": final_dns,
+            "strategy": dns_strategy
         });
 
         rules.insert(1, json!({ "protocol": "dns", "action": "hijack-dns" }));
@@ -969,7 +1576,9 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         for (offset, rule) in bypass_rules.into_iter().enumerate() {
             rules.insert(2 + offset, rule);
         }
-        rules.push(json!({ "ip_version": 6, "action": "reject" }));
+        if !ipv6_traffic_enabled {
+            rules.push(json!({ "ip_version": 6, "action": "reject" }));
+        }
     }
 
     let mut route = Map::new();
@@ -1331,6 +1940,74 @@ mod tests {
     }
 
     #[test]
+    fn parses_ss_hysteria2_tuic_and_wireguard_links() {
+        // Shadowsocks SIP002
+        let sip002_ui = STANDARD_NO_PAD.encode("aes-256-gcm:mySecretPass");
+        let ss_sip002 = format!("ss://{sip002_ui}@ss.example.com:8388#SS%20SIP002");
+        assert!(has_link_scheme(&ss_sip002));
+        let (name, ob) = parse_link(&ss_sip002).unwrap();
+        assert_eq!(name, "SS SIP002");
+        assert_eq!(ob["type"], "shadowsocks");
+        assert_eq!(ob["method"], "aes-256-gcm");
+        assert_eq!(ob["password"], "mySecretPass");
+        assert_eq!(ob["server"], "ss.example.com");
+        assert_eq!(ob["server_port"], 8388);
+
+        // Shadowsocks Legacy
+        let legacy_b64 = STANDARD.encode("chacha20-ietf-poly1305:legacyPass@198.51.100.7:9443");
+        let ss_legacy = format!("ss://{legacy_b64}#SS-Legacy");
+        let (lname, lob) = parse_link(&ss_legacy).unwrap();
+        assert_eq!(lname, "SS-Legacy");
+        assert_eq!(lob["method"], "chacha20-ietf-poly1305");
+        assert_eq!(lob["password"], "legacyPass");
+        assert_eq!(lob["server"], "198.51.100.7");
+        assert_eq!(lob["server_port"], 9443);
+
+        // Hysteria2
+        let hy2 = "hy2://topsecret@hy2.example.com:8443?sni=cdn.example.com&obfs=salamander&obfs-password=obfspw&insecure=1#HY2%20DE";
+        assert!(has_link_scheme(hy2));
+        let (hname, hob) = parse_link(hy2).unwrap();
+        assert_eq!(hname, "HY2 DE");
+        assert_eq!(hob["type"], "hysteria2");
+        assert_eq!(hob["password"], "topsecret");
+        assert_eq!(hob["server_port"], 8443);
+        assert_eq!(hob["tls"]["server_name"], "cdn.example.com");
+        assert_eq!(hob["tls"]["insecure"], true);
+        assert_eq!(hob["obfs"]["type"], "salamander");
+        assert_eq!(hob["obfs"]["password"], "obfspw");
+
+        // TUIC v5
+        let tuic = format!("tuic://{UUID}:tuicpw@tuic.example.com:4433?sni=tuic.example.com&congestion_control=cubic&alpn=h3&udp_relay_mode=quic#TUIC%20NL");
+        assert!(has_link_scheme(&tuic));
+        let (tname, tob) = parse_link(&tuic).unwrap();
+        assert_eq!(tname, "TUIC NL");
+        assert_eq!(tob["type"], "tuic");
+        assert_eq!(tob["uuid"], UUID);
+        assert_eq!(tob["password"], "tuicpw");
+        assert_eq!(tob["congestion_control"], "cubic");
+        assert_eq!(tob["udp_relay_mode"], "quic");
+        assert_eq!(tob["tls"]["alpn"][0], "h3");
+
+        // WireGuard
+        let wg = "wg://cHJpdmF0ZWtleQ%3D%3D@wg.example.com:51820?publickey=cHVibGlja2V5&address=10.66.0.2/32,fd42::2/128&reserved=1,2,3&mtu=1280#WG%20FI";
+        assert!(has_link_scheme(wg));
+        let (wname, wob) = parse_link(wg).unwrap();
+        assert_eq!(wname, "WG FI");
+        assert_eq!(wob["type"], "wireguard");
+        assert_eq!(wob["private_key"], "cHJpdmF0ZWtleQ==");
+        assert_eq!(wob["peer_public_key"], "cHVibGlja2V5");
+        assert_eq!(wob["local_address"][0], "10.66.0.2/32");
+        assert_eq!(wob["local_address"][1], "fd42::2/128");
+        assert_eq!(wob["reserved"], json!([1, 2, 3]));
+        assert_eq!(wob["mtu"], 1280);
+
+        let prof = make_profile(wob, wname, "local", None);
+        assert_eq!(prof.meta.proto, "wireguard");
+        assert_eq!(prof.meta.net, "wg");
+        assert!(prof.meta.encrypted);
+    }
+
+    #[test]
     fn builds_singbox_114_config_with_tun_mtu_quic_and_clash_api() {
         let link = format!("vless://{UUID}@{D}:443?encryption=none&type=xhttp&host={D}&path=%2Fp-xh&security=tls&sni={D}#XH");
         let (_, ob) = parse_link(&link).unwrap();
@@ -1346,6 +2023,7 @@ mod tests {
             bypass_ips: &["104.21.10.10".into()],
             api_port: 17895,
             api_secret: "secret123",
+            settings: VpnSettings::default(),
         });
         assert_eq!(cfg.pointer("/inbounds/0/mtu").and_then(|v| v.as_u64()), Some(1400));
         assert_eq!(cfg.pointer("/inbounds/0/address/0").and_then(|v| v.as_str()), Some("172.19.0.1/30"));
@@ -1362,6 +2040,58 @@ mod tests {
                     .and_then(|v| v.as_array())
                     .map(|a| a.iter().any(|x| x.as_str() == Some("msftconnecttest.com")))
                     .unwrap_or(false)
+        }));
+    }
+
+    #[test]
+    fn applies_routing_dns_adblock_ipv6_and_mtu_settings() {
+        let link = format!("vless://{UUID}@{D}:443?encryption=none&type=ws&host={D}&path=%2Fp&security=tls&sni={D}#WS");
+        let (_, ob) = parse_link(&link).unwrap();
+        let settings = VpnSettings {
+            routing_mode: "smart_tr".into(),
+            dns_preset: "custom".into(),
+            custom_dns: "https://dns.adguard-dns.com/dns-query".into(),
+            bypass_domains: "mybank.example.com, 198.51.100.0/24\n203.0.113.5".into(),
+            block_ads: true,
+            ipv6_enabled: true,
+            tun_mtu: 1360,
+            ..VpnSettings::default()
+        };
+        let cfg = build_core_config(&ob, &CoreConfigOpts {
+            tun: true,
+            insecure: false,
+            uplink: None,
+            local_port: 17890,
+            xray_port: 0,
+            xray_process: "",
+            xray_path: "",
+            ipv6: true,
+            bypass_ips: &[],
+            api_port: 0,
+            api_secret: "",
+            settings,
+        });
+        assert_eq!(cfg.pointer("/inbounds/0/mtu").and_then(|v| v.as_u64()), Some(1360));
+        assert_eq!(cfg.pointer("/dns/strategy").and_then(|v| v.as_str()), Some("prefer_ipv4"));
+        assert_eq!(cfg.pointer("/dns/servers/0/server").and_then(|v| v.as_str()), Some("dns.adguard-dns.com"));
+        let dns_rules = cfg.pointer("/dns/rules").and_then(|v| v.as_array()).unwrap();
+        assert!(dns_rules.iter().any(|r| r.get("rcode").and_then(|v| v.as_str()) == Some("NXDOMAIN")));
+        assert!(!dns_rules.iter().any(|r| r.get("query_type").and_then(|v| v.as_str()) == Some("AAAA")));
+        let route_rules = cfg.pointer("/route/rules").and_then(|v| v.as_array()).unwrap();
+        assert!(!route_rules.iter().any(|r| r.get("ip_version").and_then(|v| v.as_u64()) == Some(6)));
+        assert!(route_rules.iter().any(|r| {
+            r.get("domain_suffix")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some("ziraatbank.com.tr"))
+                    && a.iter().any(|x| x.as_str() == Some("mybank.example.com")))
+                .unwrap_or(false)
+        }));
+        assert!(route_rules.iter().any(|r| {
+            r.get("ip_cidr")
+                .and_then(|v| v.as_array())
+                .map(|a| a.iter().any(|x| x.as_str() == Some("198.51.100.0/24"))
+                    && a.iter().any(|x| x.as_str() == Some("203.0.113.5/32")))
+                .unwrap_or(false)
         }));
     }
 

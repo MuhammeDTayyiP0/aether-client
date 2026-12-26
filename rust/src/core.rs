@@ -22,17 +22,20 @@ use crate::links::{
     needs_xray, pick_profile, xray_pins, CoreConfigOpts, PKEXEC_AUTH_MARKER,
 };
 use crate::models::{
-    Profile, StatusPayload, TrafficPayload, UplinkProxy, VlistPayload, LOCAL_PORT,
+    DiagnosticReport, ExitGeoInfo, NodePingResult, Profile, StatusPayload, TrafficPayload,
+    UplinkProxy, VlistPayload, VpnSettings, LOCAL_PORT,
 };
 use crate::netprobe::{
-    probe_exit_ip, probe_network, pull_remote_subscription, resolve_host_ipv4, warm_tls_cache,
+    ping_all_profiles as probe_ping_all, ping_profile as probe_ping_single, probe_exit_geo,
+    probe_exit_ip, probe_network, pull_remote_subscription, resolve_host_ipv4,
+    run_diagnostics_probe, warm_tls_cache,
 };
 use crate::store::{
     data_path, load_store, mask_subscription, update_store, update_store_bg, write_atomic,
 };
 use crate::sysproxy::{
     apply_system_proxy_async, clear_system_proxy, clear_system_proxy_async, detect_desktop_env,
-    detect_uplink, system_proxy_support_info,
+    detect_uplink, repair_network_state, system_proxy_support_info,
 };
 
 #[cfg(target_os = "linux")]
@@ -336,12 +339,17 @@ pub struct CoreState {
     pub xray_child: Option<Child>,
     pub active_id: Option<String>,
     pub exit_ip: String,
+    pub exit_geo: Option<ExitGeoInfo>,
     pub latency_ms: u64,
     pub connected_at: u64,
     pub tun_active: bool,
     pub connect_seq: u64,
+    pub last_profile_id: Option<String>,
+    pub last_proto: String,
+    pub reconnect_attempts: u8,
     pub traffic_task: Option<JoinHandle<()>>,
     pub watchdog_task: Option<JoinHandle<()>>,
+    pub reconnect_task: Option<JoinHandle<()>>,
     pub logs: VecDeque<String>,
     pub cached_elevated: Option<bool>,
     pub cached_has_pkexec: Option<bool>,
@@ -359,12 +367,17 @@ impl Default for CoreState {
             xray_child: None,
             active_id: None,
             exit_ip: String::new(),
+            exit_geo: None,
             latency_ms: 0,
             connected_at: 0,
             tun_active: false,
             connect_seq: 0,
+            last_profile_id: None,
+            last_proto: "auto".into(),
+            reconnect_attempts: 0,
             traffic_task: None,
             watchdog_task: None,
+            reconnect_task: None,
             logs: VecDeque::with_capacity(MAX_LOGS),
             cached_elevated: None,
             cached_has_pkexec: None,
@@ -460,6 +473,62 @@ impl CoreManager {
             .lock()
             .map(|st| st.logs.iter().cloned().collect::<Vec<_>>().join("\n"))
             .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub fn logs_snapshot(&self) -> Vec<String> {
+        self.inner
+            .lock()
+            .map(|st| st.logs.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    #[allow(dead_code)]
+    pub fn clear_logs(&self) {
+        if let Ok(mut st) = self.inner.lock() {
+            st.logs.clear();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub async fn ping_all_profiles(&self, profiles: &[Profile]) -> Vec<NodePingResult> {
+        let uplink = tokio::task::spawn_blocking(detect_uplink)
+            .await
+            .ok()
+            .flatten();
+        probe_ping_all(profiles, uplink).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn ping_single_profile(&self, profile: &Profile) -> NodePingResult {
+        let uplink = tokio::task::spawn_blocking(detect_uplink)
+            .await
+            .ok()
+            .flatten();
+        probe_ping_single(profile, uplink.as_ref()).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn run_diagnostics(&self) -> DiagnosticReport {
+        let (running, exit_ip) = self
+            .inner
+            .lock()
+            .map(|st| (st.child.is_some(), st.exit_ip.clone()))
+            .unwrap_or((false, String::new()));
+        let ipv6_enabled = load_store().settings.ipv6_enabled;
+        run_diagnostics_probe(running, LOCAL_PORT, &exit_ip, ipv6_enabled).await
+    }
+
+    #[allow(dead_code)]
+    pub async fn repair_network(&self) -> String {
+        if self.is_running() {
+            self.stop_async(true).await;
+        }
+        self.cleanup_stale_orphans();
+        let report = repair_network_state().await;
+        self.push_log("repair", &report);
+        self.emit(AppEvent::Status(self.status_payload(None, None)));
+        report
     }
 
     fn spawn_stderr_drain(&self, tag: &'static str, stderr: std::process::ChildStderr) {
@@ -780,6 +849,7 @@ impl CoreManager {
             running,
             active_id,
             exit_ip,
+            exit_geo,
             latency_ms,
             connected_at,
             tun_armed,
@@ -795,6 +865,7 @@ impl CoreManager {
                     st.child.is_some(),
                     st.active_id.clone(),
                     st.exit_ip.clone(),
+                    st.exit_geo.clone(),
                     st.latency_ms,
                     st.connected_at,
                     st.tun_active,
@@ -804,7 +875,7 @@ impl CoreManager {
                     st.cached_xray_ok,
                 )
             })
-            .unwrap_or((false, None, String::new(), 0, 0, false, None, None, None, None));
+            .unwrap_or((false, None, String::new(), None, 0, 0, false, None, None, None, None));
 
         let (elevated, has_pkexec, core_ok, xray_ok) = if probe_if_missing {
             let elev = c_elev.unwrap_or_else(Self::is_elevated);
@@ -845,6 +916,7 @@ impl CoreManager {
             system_proxy: system_proxy_support_info(),
             version: app_version().to_string(),
             exit_ip,
+            exit_geo,
             latency_ms,
             connected_at,
             tun_mode: store.tun_mode,
@@ -929,6 +1001,7 @@ impl CoreManager {
             }
             st.active_id = None;
             st.exit_ip.clear();
+            st.exit_geo = None;
             st.latency_ms = 0;
             st.connected_at = 0;
             st.tun_active = false;
@@ -966,33 +1039,46 @@ impl CoreManager {
     }
 
     pub async fn stop_async(&self, emit_status: bool) {
-        // Bump sequence immediately so any in-flight start_core aborts before acquiring op_lock.
-        if let Ok(mut st) = self.inner.lock() {
+        // Bump sequence immediately and cancel any pending auto-reconnect.
+        let reconnect_task = if let Ok(mut st) = self.inner.lock() {
             st.connect_seq += 1;
+            st.reconnect_attempts = 0;
+            st.reconnect_task.take()
+        } else {
+            None
+        };
+        if let Some(r) = reconnect_task {
+            r.abort();
         }
         let _op = self.op_lock.lock().await;
         self.stop_children_unlocked(false, emit_status, None).await;
     }
 
     pub fn stop_sync(&self) {
-        let (mut child, pkexec, mut xray, traffic_task, watchdog_task) = {
+        let (mut child, pkexec, mut xray, traffic_task, watchdog_task, reconnect_task) = {
             let Ok(mut st) = self.inner.lock() else {
                 return;
             };
             st.connect_seq += 1;
             st.active_id = None;
             st.exit_ip.clear();
+            st.exit_geo = None;
             st.latency_ms = 0;
             st.connected_at = 0;
             st.tun_active = false;
+            st.reconnect_attempts = 0;
             (
                 st.child.take(),
                 std::mem::replace(&mut st.child_via_pkexec, false),
                 st.xray_child.take(),
                 st.traffic_task.take(),
                 st.watchdog_task.take(),
+                st.reconnect_task.take(),
             )
         };
+        if let Some(r) = reconnect_task {
+            r.abort();
+        }
         if let Some(t) = traffic_task {
             t.abort();
         }
@@ -1125,9 +1211,76 @@ impl CoreManager {
                         None => base_msg,
                     };
                     mgr.push_log("watchdog", &full_msg);
-                    let _op = mgr.op_lock.lock().await;
-                    if mgr.current_seq() == seq {
-                        mgr.stop_children_unlocked(true, true, Some(full_msg)).await;
+                    let auto_reconnect = load_store().settings.auto_reconnect;
+                    let target = mgr
+                        .inner
+                        .lock()
+                        .ok()
+                        .and_then(|st| st.last_profile_id.clone().map(|id| (id, st.last_proto.clone())));
+
+                    let should_reconnect = {
+                        let _op = mgr.op_lock.lock().await;
+                        if mgr.current_seq() != seq {
+                            false
+                        } else if auto_reconnect && target.is_some() {
+                            mgr.stop_children_unlocked(true, false, None).await;
+                            true
+                        } else {
+                            mgr.stop_children_unlocked(true, true, Some(full_msg.clone())).await;
+                            false
+                        }
+                    };
+
+                    if should_reconnect {
+                        if let Some((pid, proto)) = target {
+                            let r_mgr = mgr.clone();
+                            let initial_err = full_msg;
+                            let r_handle = tokio::spawn(async move {
+                                let mut last_err = initial_err;
+                                for attempt in 1..=3u8 {
+                                    if let Ok(mut st) = r_mgr.inner.lock() {
+                                        st.reconnect_attempts = attempt;
+                                    }
+                                    r_mgr.push_log(
+                                        "watchdog",
+                                        &format!("otomatik yeniden baglanti denemesi {attempt}/3"),
+                                    );
+                                    r_mgr.emit(AppEvent::Status(r_mgr.status_payload(
+                                        Some(last_err.clone()),
+                                        Some(format!("Yeniden bağlanıyor… ({attempt}/3)")),
+                                    )));
+                                    sleep(Duration::from_millis(2500 * u64::from(attempt))).await;
+                                    match r_mgr.start_core_inner(&pid, &proto, true).await {
+                                        Ok(_) => {
+                                            if let Ok(mut st) = r_mgr.inner.lock() {
+                                                st.reconnect_attempts = 0;
+                                            }
+                                            return;
+                                        }
+                                        Err(e) => {
+                                            if e.contains("iptal edildi")
+                                                || e.contains("yetkilendirmesi")
+                                            {
+                                                return;
+                                            }
+                                            last_err = e;
+                                        }
+                                    }
+                                }
+                                if let Ok(mut st) = r_mgr.inner.lock() {
+                                    st.reconnect_attempts = 0;
+                                }
+                                r_mgr.emit(AppEvent::Status(r_mgr.status_payload(
+                                    Some(last_err),
+                                    Some(String::new()),
+                                )));
+                            });
+                            if let Ok(mut st) = mgr.inner.lock() {
+                                if let Some(old) = st.reconnect_task.replace(r_handle) {
+                                    old.abort();
+                                }
+                            }
+                        }
                     }
                     break;
                 }
@@ -1276,6 +1429,7 @@ impl CoreManager {
         core_bin: &Path,
         xray_bin: &Path,
         uplink: Option<&UplinkProxy>,
+        settings: &VpnSettings,
     ) -> Result<StatusPayload, String> {
         let reality = is_reality(&profile.outbound);
         let server = profile
@@ -1430,6 +1584,7 @@ impl CoreManager {
                 bypass_ips: &bypass_ips,
                 api_port,
                 api_secret: &api_secret,
+                settings: settings.clone(),
             },
         );
         let cfg_path = data_path("active.json");
@@ -1616,26 +1771,74 @@ impl CoreManager {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
+        let exit_ip_for_geo = final_res.0.clone();
         if let Ok(mut st) = self.inner.lock() {
             st.exit_ip = final_res.0;
+            st.exit_geo = None;
             st.latency_ms = final_res.1;
             st.connected_at = now_ms;
             st.active_id = Some(profile.id.clone());
+            st.reconnect_attempts = 0;
         }
         self.spawn_traffic_monitor(api_port, api_secret, now_ms, is_tun, seq);
         self.spawn_watchdog(seq);
         let payload = self.status_payload(None, Some(String::new()));
         self.emit(AppEvent::Status(payload.clone()));
+
+        // Fetch exit GeoIP asynchronously so connection completes instantaneously.
+        let geo_mgr = self.clone();
+        tokio::spawn(async move {
+            if let Some(geo) = probe_exit_geo(LOCAL_PORT, &exit_ip_for_geo).await {
+                let updated = if let Ok(mut st) = geo_mgr.inner.lock() {
+                    if st.connect_seq == seq && st.child.is_some() {
+                        st.exit_geo = Some(geo);
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                };
+                if updated {
+                    geo_mgr.emit(AppEvent::Status(geo_mgr.status_payload(None, None)));
+                }
+            }
+        });
+
         Ok(payload)
     }
 
     pub async fn start_core(&self, id: &str, transport: &str) -> Result<StatusPayload, String> {
+        self.start_core_inner(id, transport, false).await
+    }
+
+    async fn start_core_inner(
+        &self,
+        id: &str,
+        transport: &str,
+        from_reconnect: bool,
+    ) -> Result<StatusPayload, String> {
         // Reserve a fresh sequence number FIRST so any concurrent start_core aborts immediately.
-        let seq = {
+        let (seq, old_reconnect) = {
             let mut st = self.inner.lock().map_err(|_| "lock")?;
             st.connect_seq += 1;
-            st.connect_seq
+            st.last_profile_id = Some(id.to_string());
+            st.last_proto = if transport.is_empty() {
+                "auto".to_string()
+            } else {
+                transport.to_string()
+            };
+            let old_r = if !from_reconnect {
+                st.reconnect_attempts = 0;
+                st.reconnect_task.take()
+            } else {
+                None
+            };
+            (st.connect_seq, old_r)
         };
+        if let Some(r) = old_reconnect {
+            r.abort();
+        }
         let _op = self.op_lock.lock().await;
         if self.current_seq() != seq {
             return Err("iptal edildi".into());
@@ -1646,6 +1849,7 @@ impl CoreManager {
         }
 
         let store = load_store();
+        let settings = store.settings.clone();
         let bundled_core = Self::resolve_bin("aether-core");
         let xray_bin = Self::resolve_bin("aether-xray");
         if !bundled_core.exists() {
@@ -1766,6 +1970,7 @@ impl CoreManager {
                     &core_bin,
                     &xray_bin,
                     uplink.as_ref(),
+                    &settings,
                 )
                 .await
             {

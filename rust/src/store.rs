@@ -131,6 +131,19 @@ pub fn migrate_store(mut store: Store) -> Store {
     store
         .profiles
         .retain(|p| p.source == "local" || has_sub);
+    if !matches!(
+        store.settings.routing_mode.as_str(),
+        "global" | "smart_tr" | "bypass"
+    ) {
+        store.settings.routing_mode = "global".into();
+    }
+    if !matches!(
+        store.settings.dns_preset.as_str(),
+        "cloudflare" | "google" | "quad9" | "system" | "custom"
+    ) {
+        store.settings.dns_preset = "cloudflare".into();
+    }
+    store.settings.tun_mtu = store.settings.tun_mtu.clamp(1280, 1500);
     store
 }
 

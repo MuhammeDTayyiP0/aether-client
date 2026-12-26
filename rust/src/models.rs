@@ -60,6 +60,91 @@ pub struct NetworkInfo {
     pub checked_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ExitGeoInfo {
+    pub ip: String,
+    #[serde(default)]
+    pub country: String,
+    #[serde(default)]
+    pub country_code: String,
+    #[serde(default)]
+    pub city: String,
+    #[serde(default)]
+    pub isp: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NodePingResult {
+    pub profile_id: String,
+    pub latency_ms: Option<u64>,
+    #[serde(default)]
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct DiagnosticReport {
+    pub tunnel_ok: bool,
+    pub exit_geo: Option<ExitGeoInfo>,
+    pub latency_ms: u64,
+    pub dns_resolver: String,
+    pub dns_ok: bool,
+    pub ipv6_leak: bool,
+    pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VpnSettings {
+    /// "global" | "smart_tr" | "bypass"
+    #[serde(default = "default_routing_mode")]
+    pub routing_mode: String,
+    /// "cloudflare" | "google" | "quad9" | "system" | "custom"
+    #[serde(default = "default_dns_preset")]
+    pub dns_preset: String,
+    #[serde(default)]
+    pub custom_dns: String,
+    #[serde(default)]
+    pub bypass_domains: String,
+    #[serde(default)]
+    pub block_ads: bool,
+    #[serde(default)]
+    pub ipv6_enabled: bool,
+    #[serde(default = "default_tun_mtu")]
+    pub tun_mtu: u16,
+    #[serde(default)]
+    pub autostart: bool,
+    #[serde(default)]
+    pub auto_connect: bool,
+    #[serde(default = "default_true")]
+    pub auto_reconnect: bool,
+}
+
+fn default_routing_mode() -> String { "global".into() }
+fn default_dns_preset() -> String { "cloudflare".into() }
+fn default_tun_mtu() -> u16 { 1400 }
+fn default_true() -> bool { true }
+fn default_tun_mode() -> bool { cfg!(target_os = "linux") }
+
+impl Default for VpnSettings {
+    fn default() -> Self {
+        Self {
+            routing_mode: default_routing_mode(),
+            dns_preset: default_dns_preset(),
+            custom_dns: String::new(),
+            bypass_domains: String::new(),
+            block_ads: false,
+            ipv6_enabled: false,
+            tun_mtu: default_tun_mtu(),
+            autostart: false,
+            auto_connect: false,
+            auto_reconnect: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Store {
@@ -71,7 +156,7 @@ pub struct Store {
     pub theme: String,
     #[serde(default = "default_mood")]
     pub mood: String,
-    #[serde(default)]
+    #[serde(default = "default_tun_mode")]
     pub tun_mode: bool,
     #[serde(default)]
     pub selected_id: Option<String>,
@@ -85,6 +170,8 @@ pub struct Store {
     pub remote_at: Option<String>,
     #[serde(default)]
     pub network: Option<NetworkInfo>,
+    #[serde(default)]
+    pub settings: VpnSettings,
 }
 
 fn default_locale() -> String { "tr".into() }
@@ -99,13 +186,14 @@ impl Default for Store {
             locale: default_locale(),
             theme: default_theme(),
             mood: default_mood(),
-            tun_mode: false,
+            tun_mode: default_tun_mode(),
             selected_id: None,
             selected_proto: default_proto(),
             subscription: None,
             sub_info: None,
             remote_at: None,
             network: None,
+            settings: VpnSettings::default(),
         }
     }
 }
@@ -137,6 +225,8 @@ pub struct StatusPayload {
     pub system_proxy: SystemProxyInfo,
     pub version: String,
     pub exit_ip: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_geo: Option<ExitGeoInfo>,
     pub latency_ms: u64,
     pub connected_at: u64,
     pub tun_mode: bool,

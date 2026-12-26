@@ -1,8 +1,7 @@
 use chrono::{DateTime, Local, Utc};
 use egui::{
-    Align, Align2, Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily,
-    FontId, Id, Key, Layout, Mesh, Order, PaintCallback, Pos2, Rect, RichText, Sense, Shadow,
-    Shape, Stroke, StrokeKind, TextEdit, Ui, Vec2,
+    Align, Align2, Color32, CornerRadius, CursorIcon, Id, Key, Layout, Order, PaintCallback, Pos2,
+    Rect, RichText, Sense, Shadow, StrokeKind, TextEdit, Ui, Vec2,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -10,170 +9,40 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::{app_version, AppEvent, CoreManager};
+use crate::drawer_panels::{
+    draw_drawer_tabs, draw_logs_panel, draw_node_row_ping_badge, draw_nodes_toolbar,
+    draw_settings_panel, DrawerAction, DrawerTab,
+};
 use crate::i18n::{mitm_desc, proto_index, proto_shift, strings, PROTO_ORDER};
 use crate::links::{
     has_link_scheme, make_profile, migrate_subscription_url, normalize_subscription, parse_link,
     parse_subscription,
 };
 use crate::models::{
-    NetworkInfo, Profile, StatusPayload, SubInfo, Subscription, SystemProxyInfo, DEFAULT_SERVER,
-    LEGACY_SERVERS,
+    DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, StatusPayload, SubInfo,
+    Subscription, SystemProxyInfo, VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
 };
 use crate::shader::{GpuShaders, PebbleUniforms, SilkUniforms};
 use crate::spring::{
-    blend_tint, exp_smooth, hex_rgb, lerp_color, rgb_to_color32, smooth_rgb, with_alpha, Spring,
+    blend_tint, exp_smooth, lerp_color, rgb_to_color32, smooth_rgb, with_alpha, Spring,
 };
 use crate::store::{
     load_store, mask_subscription, update_store, update_store_bg,
 };
-use crate::sysproxy::{clear_system_proxy_async, launch_isolated_browser};
+use crate::style::{
+    build_palette, draw_copy_glyph, draw_crescent_moon, draw_gradient_circle, draw_refresh_icon,
+    draw_rounded_arc, draw_sparkline, font_light, font_mono, font_reg, font_semi, ghost_btn,
+    icon_x_btn, install_fonts, layout_single_line_ellipsis, mood_def, paint_accent_pill,
+    paint_circle_icon, paint_gradient_bar, paint_pillow,
+    paint_vertical_fade_rect, pill_btn, silk_target_intensity, silk_target_wave_alpha, st, Palette,
+    MOOD_IDS,
+};
+use crate::sysproxy::{
+    clear_system_proxy_async, is_autostart_enabled, launch_isolated_browser, set_autostart,
+};
 use crate::tray::{spawn_tray, TrayGuard};
 
-const FONT_REGULAR: &[u8] = include_bytes!("../assets/fonts/FiraSans-Regular.ttf");
-const FONT_SEMIBOLD: &[u8] = include_bytes!("../assets/fonts/FiraSans-SemiBold.ttf");
-const FONT_LIGHT: &[u8] = include_bytes!("../assets/fonts/FiraSans-Light.ttf");
-const FONT_MONO: &[u8] = include_bytes!("../assets/fonts/DejaVuSansMono.ttf");
-
 const HIST_LEN: usize = 36;
-const MOOD_IDS: [&str; 4] = ["sage", "apricot", "pearl", "rose"];
-
-fn st(w: f32, c: Color32) -> Stroke {
-    Stroke::new(w, c)
-}
-
-fn font_semi(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("semibold".into()))
-}
-fn font_light(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Name("light".into()))
-}
-fn font_reg(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Proportional)
-}
-fn font_mono(size: f32) -> FontId {
-    FontId::new(size, FontFamily::Monospace)
-}
-
-pub fn install_fonts(ctx: &egui::Context) {
-    let mut fonts = FontDefinitions::empty();
-    fonts.font_data.insert(
-        "fira_reg".into(),
-        Arc::new(FontData::from_static(FONT_REGULAR)),
-    );
-    fonts.font_data.insert(
-        "fira_semi".into(),
-        Arc::new(FontData::from_static(FONT_SEMIBOLD)),
-    );
-    fonts.font_data.insert(
-        "fira_light".into(),
-        Arc::new(FontData::from_static(FONT_LIGHT)),
-    );
-    fonts.font_data.insert(
-        "dejavu_mono".into(),
-        Arc::new(FontData::from_static(FONT_MONO)),
-    );
-
-    fonts.families.insert(
-        FontFamily::Proportional,
-        vec!["fira_reg".into(), "dejavu_mono".into()],
-    );
-    fonts.families.insert(
-        FontFamily::Name("semibold".into()),
-        vec!["fira_semi".into(), "dejavu_mono".into()],
-    );
-    fonts.families.insert(
-        FontFamily::Name("light".into()),
-        vec!["fira_light".into(), "dejavu_mono".into()],
-    );
-    fonts.families.insert(
-        FontFamily::Monospace,
-        vec!["dejavu_mono".into(), "fira_reg".into()],
-    );
-    ctx.set_fonts(fonts);
-}
-
-#[derive(Clone, Copy)]
-struct MoodDef {
-    c1: [f32; 3],
-    c2: [f32; 3],
-    c3: [f32; 3],
-    accent_dark: [f32; 3],
-    on_accent_dark: [f32; 3],
-    accent_light: [f32; 3],
-    on_accent_light: [f32; 3],
-}
-
-fn mood_def(id: &str) -> MoodDef {
-    match id {
-        "apricot" => MoodDef {
-            c1: hex_rgb(0xfb923c),
-            c2: hex_rgb(0xf472b6),
-            c3: hex_rgb(0xfde68a),
-            accent_dark: hex_rgb(0xfba465),
-            on_accent_dark: hex_rgb(0x2c1104),
-            accent_light: hex_rgb(0xd95d24),
-            on_accent_light: hex_rgb(0xffffff),
-        },
-        "pearl" => MoodDef {
-            c1: hex_rgb(0x7dd3fc),
-            c2: hex_rgb(0xc4b5fd),
-            c3: hex_rgb(0x99f6e4),
-            accent_dark: hex_rgb(0x7dd3fc),
-            on_accent_dark: hex_rgb(0x062030),
-            accent_light: hex_rgb(0x0284c7),
-            on_accent_light: hex_rgb(0xffffff),
-        },
-        "rose" => MoodDef {
-            c1: hex_rgb(0xfda4af),
-            c2: hex_rgb(0xf5c28b),
-            c3: hex_rgb(0xd8b4fe),
-            accent_dark: hex_rgb(0xfda4af),
-            on_accent_dark: hex_rgb(0x2d0712),
-            accent_light: hex_rgb(0xbe123c),
-            on_accent_light: hex_rgb(0xffffff),
-        },
-        _ => MoodDef {
-            c1: hex_rgb(0x5eead4),
-            c2: hex_rgb(0xfbbf24),
-            c3: hex_rgb(0x86efac),
-            accent_dark: hex_rgb(0x6ee7b7),
-            on_accent_dark: hex_rgb(0x052e23),
-            accent_light: hex_rgb(0x0d9488),
-            on_accent_light: hex_rgb(0xffffff),
-        },
-    }
-}
-
-#[derive(Clone, Copy)]
-struct Palette {
-    light: f32,
-    bg_rgb: [f32; 3],
-    c1_rgb: [f32; 3],
-    c2_rgb: [f32; 3],
-    c3_rgb: [f32; 3],
-    accent_rgb: [f32; 3],
-    text: Color32,
-    sub: Color32,
-    muted: Color32,
-    border: Color32,
-    border_strong: Color32,
-    well: Color32,
-    well_hover: Color32,
-    pillow_bg: Color32,
-    pillow_sheen: Color32,
-    drawer_bg: Color32,
-    shadow_tint: Color32,
-    accent: Color32,
-    on_accent: Color32,
-    c1: Color32,
-    c2: Color32,
-    ok: Color32,
-    warn: Color32,
-    warn_border: Color32,
-    err: Color32,
-    err_bg: Color32,
-    err_border: Color32,
-}
 
 enum UiResult {
     ConnectDone { seq: u64, res: Result<StatusPayload, String> },
@@ -185,6 +54,11 @@ enum UiResult {
     ClearSubDone(Vec<Profile>),
     InstallTunDone(Result<StatusPayload, String>),
     BrowserDone(String),
+    PingAllDone(Vec<NodePingResult>),
+    PingOneDone(NodePingResult),
+    DiagDone(DiagnosticReport),
+    RepairDone(String),
+    AutostartErr(String),
 }
 
 pub struct AetherApp {
@@ -209,6 +83,7 @@ pub struct AetherApp {
     busy: bool,
     core_ok: bool,
     exit_ip: String,
+    exit_geo: Option<ExitGeoInfo>,
     latency_ms: u64,
     connected_at: u64,
     tun_mode: bool,
@@ -220,6 +95,7 @@ pub struct AetherApp {
     subscription: String,
     sub_info: Option<SubInfo>,
     remote_at: Option<String>,
+    settings: VpnSettings,
     connecting_note: String,
     error_text: String,
     error_need_admin: bool,
@@ -227,6 +103,7 @@ pub struct AetherApp {
 
     // UI transient state
     drawer_open: bool,
+    drawer_tab: DrawerTab,
     import_open: bool,
     import_text: String,
     importing: bool,
@@ -240,6 +117,18 @@ pub struct AetherApp {
     browser_feedback: Option<(String, Instant)>,
     window_hidden: bool,
     allow_quit: bool,
+
+    // Node ping, diagnostics, network repair & logs UI state
+    node_pings: HashMap<String, Option<u64>>,
+    pinging_all: bool,
+    sort_by_ping: bool,
+    connect_fastest_pending: bool,
+    repairing_net: bool,
+    repair_msg: Option<String>,
+    diag_running: bool,
+    diag_report: Option<DiagnosticReport>,
+    log_filter: String,
+    auto_connect_pending: bool,
 
     // Live traffic telemetry
     down_bps: u64,
@@ -389,6 +278,10 @@ impl AetherApp {
             hist_up.push_back(0.0);
         }
 
+        let mut settings = store.settings;
+        settings.autostart = is_autostart_enabled();
+        let auto_connect_pending = settings.auto_connect && !store.profiles.is_empty();
+
         let app = Self {
             rt,
             mgr,
@@ -409,6 +302,7 @@ impl AetherApp {
             busy: false,
             core_ok: status.core_ok,
             exit_ip: status.exit_ip,
+            exit_geo: status.exit_geo,
             latency_ms: status.latency_ms,
             connected_at: status.connected_at,
             tun_mode,
@@ -420,11 +314,13 @@ impl AetherApp {
             subscription: status.subscription,
             sub_info: store.sub_info,
             remote_at: store.remote_at,
+            settings,
             connecting_note: String::new(),
             error_text: String::new(),
             error_need_admin: false,
             toggle_seq: 0,
             drawer_open: false,
+            drawer_tab: DrawerTab::Nodes,
             import_open: false,
             import_text: String::new(),
             importing: false,
@@ -438,6 +334,16 @@ impl AetherApp {
             browser_feedback: None,
             window_hidden: false,
             allow_quit: false,
+            node_pings: HashMap::new(),
+            pinging_all: false,
+            sort_by_ping: false,
+            connect_fastest_pending: false,
+            repairing_net: false,
+            repair_msg: None,
+            diag_running: false,
+            diag_report: None,
+            log_filter: String::new(),
+            auto_connect_pending,
             down_bps: 0,
             up_bps: 0,
             total_down: 0,
@@ -448,11 +354,11 @@ impl AetherApp {
             last_dt: 1.0 / 60.0,
             silk_time: 0.0,
             pebble_time: 0.0,
-            smooth_energy: 0.34,
-            smooth_intensity: if is_light { 0.17 } else { 0.14 },
+            smooth_energy: 0.28,
+            smooth_intensity: silk_target_intensity(false, false, is_light),
             smooth_shift: proto_shift(&store.selected_proto),
             smooth_wave_alpha: 0.0,
-            smooth_wave_amp: 0.025,
+            smooth_wave_amp: 0.024,
             smooth_up: 0.0,
             smooth_busy: 0.0,
             smooth_hover: 0.0,
@@ -490,87 +396,14 @@ impl AetherApp {
     }
 
     fn palette(&self) -> Palette {
-        let l = self.smooth_theme.clamp(0.0, 1.0);
-        let bg_dark = hex_rgb(0x0a0b0f);
-        let bg_light = hex_rgb(0xf5f2eb);
-        let bg_rgb = [
-            bg_dark[0] + (bg_light[0] - bg_dark[0]) * l,
-            bg_dark[1] + (bg_light[1] - bg_dark[1]) * l,
-            bg_dark[2] + (bg_light[2] - bg_dark[2]) * l,
-        ];
-        Palette {
-            light: l,
-            bg_rgb,
-            c1_rgb: self.cur_c1,
-            c2_rgb: self.cur_c2,
-            c3_rgb: self.cur_c3,
-            accent_rgb: self.cur_accent,
-            text: lerp_color(Color32::from_rgb(246, 245, 241), Color32::from_rgb(24, 22, 19), l),
-            sub: lerp_color(Color32::from_rgb(172, 175, 189), Color32::from_rgb(86, 81, 74), l),
-            muted: lerp_color(Color32::from_rgb(120, 124, 140), Color32::from_rgb(134, 127, 118), l),
-            border: lerp_color(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                Color32::from_rgba_unmultiplied(34, 28, 22, 24),
-                l,
-            ),
-            border_strong: lerp_color(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                Color32::from_rgba_unmultiplied(34, 28, 22, 44),
-                l,
-            ),
-            well: lerp_color(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-                Color32::from_rgba_unmultiplied(32, 26, 20, 14),
-                l,
-            ),
-            well_hover: lerp_color(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 26),
-                Color32::from_rgba_unmultiplied(32, 26, 20, 26),
-                l,
-            ),
-            pillow_bg: lerp_color(
-                Color32::from_rgba_unmultiplied(18, 20, 28, 194),
-                Color32::from_rgba_unmultiplied(255, 254, 250, 226),
-                l,
-            ),
-            pillow_sheen: lerp_color(
-                Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-                Color32::from_rgba_unmultiplied(255, 255, 255, 235),
-                l,
-            ),
-            drawer_bg: lerp_color(
-                Color32::from_rgba_unmultiplied(14, 16, 23, 244),
-                Color32::from_rgba_unmultiplied(252, 250, 244, 248),
-                l,
-            ),
-            shadow_tint: lerp_color(
-                Color32::from_rgb(2, 3, 6),
-                Color32::from_rgb(38, 28, 18),
-                l,
-            ),
-            accent: rgb_to_color32(self.cur_accent, 255),
-            on_accent: rgb_to_color32(self.cur_on_accent, 255),
-            c1: rgb_to_color32(self.cur_c1, 255),
-            c2: rgb_to_color32(self.cur_c2, 255),
-            ok: lerp_color(Color32::from_rgb(74, 222, 128), Color32::from_rgb(16, 148, 92), l),
-            warn: lerp_color(Color32::from_rgb(251, 191, 36), Color32::from_rgb(180, 83, 9), l),
-            warn_border: lerp_color(
-                Color32::from_rgba_unmultiplied(251, 191, 36, 104),
-                Color32::from_rgba_unmultiplied(180, 83, 9, 95),
-                l,
-            ),
-            err: lerp_color(Color32::from_rgb(251, 113, 133), Color32::from_rgb(190, 18, 60), l),
-            err_bg: lerp_color(
-                Color32::from_rgba_unmultiplied(251, 113, 133, 30),
-                Color32::from_rgba_unmultiplied(190, 18, 60, 22),
-                l,
-            ),
-            err_border: lerp_color(
-                Color32::from_rgba_unmultiplied(251, 113, 133, 92),
-                Color32::from_rgba_unmultiplied(190, 18, 60, 76),
-                l,
-            ),
-        }
+        build_palette(
+            self.smooth_theme,
+            self.cur_c1,
+            self.cur_c2,
+            self.cur_c3,
+            self.cur_accent,
+            self.cur_on_accent,
+        )
     }
 
     fn selected_profile(&self) -> Option<&Profile> {
@@ -621,6 +454,7 @@ impl AetherApp {
             self.set_error(strings(&self.locale).no_core);
         }
         self.exit_ip = s.exit_ip;
+        self.exit_geo = s.exit_geo;
         self.latency_ms = s.latency_ms;
         self.connected_at = s.connected_at;
         self.tun_mode = s.tun_mode;
@@ -983,6 +817,120 @@ impl AetherApp {
         });
     }
 
+    fn trigger_ping_all(&mut self, ctx: &egui::Context) {
+        if self.pinging_all || self.profiles.is_empty() {
+            return;
+        }
+        self.pinging_all = true;
+        let profiles = self.profiles.clone();
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let results = mgr.ping_all_profiles(&profiles).await;
+            let _ = tx.send(UiResult::PingAllDone(results));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_ping_one(&mut self, ctx: &egui::Context, id: String) {
+        let Some(prof) = self.profiles.iter().find(|p| p.id == id).cloned() else {
+            return;
+        };
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.ping_single_profile(&prof).await;
+            let _ = tx.send(UiResult::PingOneDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_connect_fastest(&mut self, ctx: &egui::Context) {
+        if self.profiles.is_empty() || self.busy {
+            return;
+        }
+        if let Some(best_id) = self.fastest_profile_id() {
+            self.selected_id = Some(best_id.clone());
+            self.drawer_open = false;
+            self.save_ui_prefs();
+            let proto = self.selected_proto.clone();
+            self.start_connect(ctx, best_id, proto);
+        } else {
+            self.connect_fastest_pending = true;
+            self.trigger_ping_all(ctx);
+        }
+    }
+
+    fn fastest_profile_id(&self) -> Option<String> {
+        self.profiles
+            .iter()
+            .filter_map(|p| {
+                self.node_pings
+                    .get(&p.id)
+                    .and_then(|opt| *opt)
+                    .map(|ms| (p.id.clone(), ms))
+            })
+            .min_by_key(|(_, ms)| *ms)
+            .map(|(id, _)| id)
+    }
+
+    fn trigger_save_settings(&mut self, ctx: &egui::Context, next: VpnSettings) {
+        let prev_autostart = self.settings.autostart;
+        self.settings = next.clone();
+        let next_for_store = next.clone();
+        let _ = update_store_bg(|st| {
+            st.settings = next_for_store;
+        });
+        if next.autostart != prev_autostart {
+            let want = next.autostart;
+            let tx = self.res_tx.clone();
+            let c = ctx.clone();
+            self.rt.spawn(async move {
+                let res = tokio::task::spawn_blocking(move || set_autostart(want))
+                    .await
+                    .map_err(|e| e.to_string())
+                    .and_then(|r| r);
+                if let Err(e) = res {
+                    let _ = tx.send(UiResult::AutostartErr(e));
+                    c.request_repaint();
+                }
+            });
+        }
+    }
+
+    fn trigger_repair_network(&mut self, ctx: &egui::Context) {
+        if self.repairing_net {
+            return;
+        }
+        self.repairing_net = true;
+        self.repair_msg = None;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let msg = mgr.repair_network().await;
+            let _ = tx.send(UiResult::RepairDone(msg));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_run_diagnostics(&mut self, ctx: &egui::Context) {
+        if self.diag_running {
+            return;
+        }
+        self.diag_running = true;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let rep = mgr.run_diagnostics().await;
+            let _ = tx.send(UiResult::DiagDone(rep));
+            c.request_repaint();
+        });
+    }
+
     fn copy_text(&self, ctx: &egui::Context, text: String) {
         // Use egui-winit's persistent clipboard (supports X11, Wayland, and Windows without dropping owner).
         ctx.copy_text(text);
@@ -1178,6 +1126,39 @@ impl AetherApp {
                 UiResult::BrowserDone(msg) => {
                     self.browser_feedback = Some((msg, Instant::now() + Duration::from_millis(1800)));
                 }
+                UiResult::PingAllDone(results) => {
+                    self.pinging_all = false;
+                    for r in results {
+                        self.node_pings.insert(r.profile_id, r.latency_ms);
+                    }
+                    if self.connect_fastest_pending {
+                        self.connect_fastest_pending = false;
+                        if let Some(best_id) = self.fastest_profile_id() {
+                            self.selected_id = Some(best_id.clone());
+                            self.drawer_open = false;
+                            self.save_ui_prefs();
+                            let proto = self.selected_proto.clone();
+                            self.start_connect(ctx, best_id, proto);
+                        }
+                    }
+                }
+                UiResult::PingOneDone(r) => {
+                    self.node_pings.insert(r.profile_id, r.latency_ms);
+                }
+                UiResult::DiagDone(rep) => {
+                    self.diag_running = false;
+                    self.diag_report = Some(rep);
+                }
+                UiResult::RepairDone(msg) => {
+                    self.repairing_net = false;
+                    self.repair_msg = Some(msg);
+                    let st = self.mgr.status_payload(None, None);
+                    self.apply_status(st);
+                }
+                UiResult::AutostartErr(err) => {
+                    self.settings.autostart = is_autostart_enabled();
+                    self.set_error(&err);
+                }
             }
         }
     }
@@ -1215,29 +1196,15 @@ impl AetherApp {
 
         let mbps = (self.down_bps as f32 * 8.0) / 1_000_000.0;
         let target_energy = if self.running {
-            (0.85 + mbps / 50.0).min(2.3)
+            (0.78 + mbps / 55.0).min(2.2)
         } else if self.busy {
-            1.35
+            1.15
         } else {
-            0.38
+            0.28
         };
-        let target_intensity = if self.running {
-            if is_light { 0.44 } else { 0.40 }
-        } else if self.busy {
-            if is_light { 0.34 } else { 0.30 }
-        } else if is_light {
-            0.29
-        } else {
-            0.25
-        };
-        let target_wave_alpha = if self.running {
-            if is_light { 0.34 } else { 0.28 }
-        } else if self.busy {
-            if is_light { 0.22 } else { 0.19 }
-        } else {
-            0.0
-        };
-        let target_wave_amp = (0.024 + (mbps * 0.00048).min(0.046)).min(0.072);
+        let target_intensity = silk_target_intensity(self.running, self.busy, is_light);
+        let target_wave_alpha = silk_target_wave_alpha(self.running, self.busy, is_light);
+        let target_wave_amp = (0.022 + (mbps * 0.00042).min(0.042)).min(0.066);
 
         self.smooth_energy = exp_smooth(self.smooth_energy, target_energy, 8.0, dt);
         self.smooth_intensity = exp_smooth(self.smooth_intensity, target_intensity, 10.0, dt);
@@ -1325,11 +1292,11 @@ impl AetherApp {
                 shift: self.smooth_shift,
                 is_light: pal.light,
                 mote_boost: if self.running {
-                    0.52
+                    0.42
                 } else if self.busy {
-                    0.35
+                    0.28
                 } else {
-                    0.20
+                    0.15
                 },
                 mote_col: if pal.light > 0.5 {
                     pal.accent_rgb
@@ -1359,40 +1326,7 @@ impl AetherApp {
         pal: &Palette,
         border_col: Option<Color32>,
     ) {
-        let cr = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
-        // Dual-layer sculpted elevation shadow (contact + atmospheric float)
-        let contact = Shadow {
-            offset: [0, 2],
-            blur: 6,
-            spread: 0,
-            color: with_alpha(pal.shadow_tint, if pal.light > 0.5 { 14 } else { 52 }),
-        };
-        let ambient = Shadow {
-            offset: [0, 9],
-            blur: 24,
-            spread: 0,
-            color: with_alpha(pal.shadow_tint, if pal.light > 0.5 { 18 } else { 74 }),
-        };
-        painter.add(ambient.as_shape(rect, cr));
-        painter.add(contact.as_shape(rect, cr));
-
-        // Main frosted velvet / morning porcelain body
-        painter.rect_filled(rect, cr, pal.pillow_bg);
-
-        // Tapered 1px luminous top specular bevel (melts seamlessly into rounded corners)
-        paint_top_specular(
-            painter,
-            rect,
-            radius,
-            with_alpha(pal.pillow_sheen, if pal.light > 0.5 { 210 } else { 32 }),
-        );
-
-        painter.rect_stroke(
-            rect,
-            cr,
-            st(1.0, border_col.unwrap_or(pal.border)),
-            StrokeKind::Inside,
-        );
+        paint_pillow(painter, rect, radius, pal, border_col);
     }
 
     fn paint_accent_pill(
@@ -1402,29 +1336,7 @@ impl AetherApp {
         radius: f32,
         pal: &Palette,
     ) {
-        let cr = CornerRadius::same(radius.round().clamp(0.0, 255.0) as u8);
-        let glow = Shadow {
-            offset: [0, 4],
-            blur: 16,
-            spread: 0,
-            color: with_alpha(pal.accent, if pal.light > 0.5 { 62 } else { 86 }),
-        };
-        painter.add(glow.as_shape(rect, cr));
-        painter.rect_filled(rect, cr, pal.accent);
-
-        // Delicate 1px top specular edge bevel (keeps active lozenge typography 100% razor-sharp)
-        paint_top_specular(
-            painter,
-            rect,
-            radius,
-            with_alpha(Color32::WHITE, if pal.light > 0.5 { 85 } else { 115 }),
-        );
-        painter.rect_stroke(
-            rect,
-            cr,
-            st(1.0, with_alpha(Color32::WHITE, if pal.light > 0.5 { 34 } else { 54 })),
-            StrokeKind::Inside,
-        );
+        paint_accent_pill(painter, rect, radius, pal);
     }
 
     fn draw_topbar(&mut self, ui: &mut Ui, rect: Rect, pal: &Palette) {
@@ -2137,6 +2049,14 @@ impl AetherApp {
             let copied = self.ip_copied_until.is_some();
             let ip_txt = if copied {
                 t.copied.to_string()
+            } else if let Some(ref geo) = self.exit_geo {
+                let loc = match (geo.country_code.is_empty(), geo.city.is_empty()) {
+                    (false, false) => format!("{} {} · ", geo.country_code, geo.city),
+                    (false, true) => format!("{} · ", geo.country_code),
+                    (true, false) => format!("{} · ", geo.city),
+                    (true, true) => String::new(),
+                };
+                format!("{loc}{}", self.exit_ip)
             } else {
                 self.exit_ip.clone()
             };
@@ -2277,6 +2197,8 @@ impl AetherApp {
                 } else {
                     self.connecting_note.as_str()
                 }
+            } else if cfg!(target_os = "linux") && !self.tun_mode {
+                t.proxy_linux_hint
             } else {
                 t.proto_desc[proto_index(&self.selected_proto)]
             };
@@ -2411,154 +2333,15 @@ impl AetherApp {
     }
 
     fn draw_sparkline(&self, painter: &egui::Painter, rect: Rect, pal: &Palette) {
-        if !self.running {
-            // Serene breathing tapered horizon line (fades smoothly to 0 at edges)
-            let y = rect.bottom() - 6.0;
-            let breath = 0.72 + 0.28 * (self.pebble_time * 1.4).sin();
-            let peak_a = ((if pal.light > 0.5 { 44.0 } else { 38.0 }) * breath) as u8;
-            let segs = 24usize;
-            let mut mesh = Mesh::default();
-            let half_w = 0.75_f32;
-            for i in 0..=segs {
-                let f = i as f32 / segs as f32;
-                let x = rect.left() + f * rect.width();
-                let env = (f * std::f32::consts::PI).sin().powf(1.2);
-                let col = with_alpha(pal.text, (peak_a as f32 * env) as u8);
-                let base = (i * 2) as u32;
-                mesh.colored_vertex(Pos2::new(x, y - half_w), col);
-                mesh.colored_vertex(Pos2::new(x, y + half_w), col);
-                if i < segs {
-                    mesh.add_triangle(base, base + 1, base + 2);
-                    mesh.add_triangle(base + 1, base + 3, base + 2);
-                }
-            }
-            painter.add(Shape::mesh(mesh));
-            return;
-        }
-
-        // Ultra-subtle precision horizontal reference hairlines
-        let guide_col = with_alpha(pal.text, if pal.light > 0.5 { 14 } else { 13 });
-        for frac in [0.30_f32, 0.68_f32] {
-            let gy = rect.top() + rect.height() * frac;
-            painter.line_segment(
-                [Pos2::new(rect.left(), gy), Pos2::new(rect.right(), gy)],
-                st(1.0, guide_col),
-            );
-        }
-
-        let mut max_peak = 256.0 * 1024.0_f32;
-        for &v in &self.hist_down {
-            if v > max_peak {
-                max_peak = v;
-            }
-        }
-        for &v in &self.hist_up {
-            if v > max_peak {
-                max_peak = v;
-            }
-        }
-        let max_val = max_peak * 1.18;
-        let pulse = 0.75 + 0.25 * (self.pebble_time * 3.2).sin();
-
-        let plot = |arr: &VecDeque<f32>,
-                    stroke_col: Color32,
-                    fill_alpha: u8,
-                    lw: f32,
-                    glow_alpha: u8,
-                    tip_r: f32| {
-            let n = arr.len();
-            if n < 2 {
-                return;
-            }
-            let pad = 4.5;
-            let span = (rect.height() - pad * 2.0).max(1.0);
-            let step = rect.width() / (n - 1) as f32;
-
-            let raw: Vec<Pos2> = arr
-                .iter()
-                .enumerate()
-                .map(|(i, &v)| {
-                    let x = rect.left() + i as f32 * step;
-                    let norm = (v / max_val).clamp(0.0, 1.0);
-                    let y = rect.bottom() - pad - norm * span;
-                    Pos2::new(x, y)
-                })
-                .collect();
-
-            let mut pts = Vec::with_capacity(n * 3);
-            for i in 0..n - 1 {
-                let p0 = raw[i.saturating_sub(1)];
-                let p1 = raw[i];
-                let p2 = raw[i + 1];
-                let p3 = raw[(i + 2).min(n - 1)];
-                pts.push(p1);
-                for s in 1..3 {
-                    let t = s as f32 / 3.0;
-                    let t2 = t * t;
-                    let t3 = t2 * t;
-                    let y = 0.5
-                        * ((2.0 * p1.y)
-                            + (-p0.y + p2.y) * t
-                            + (2.0 * p0.y - 5.0 * p1.y + 4.0 * p2.y - p3.y) * t2
-                            + (-p0.y + 3.0 * p1.y - 3.0 * p2.y + p3.y) * t3);
-                    let x = p1.x + (p2.x - p1.x) * t;
-                    pts.push(Pos2::new(x, y.clamp(rect.top() + 1.5, rect.bottom() - pad)));
-                }
-            }
-            if let Some(&last_raw) = raw.last() {
-                pts.push(last_raw);
-            }
-
-            // Lush 2-band vertical gradient silk fill under curve
-            if fill_alpha > 0 && pts.len() >= 2 {
-                let mut mesh = Mesh::default();
-                let top_c = with_alpha(stroke_col, fill_alpha);
-                let mid_c = with_alpha(stroke_col, (fill_alpha as f32 * 0.34) as u8);
-                let bot_c = with_alpha(stroke_col, 0);
-                for (idx, pt) in pts.iter().enumerate() {
-                    let base = (idx * 3) as u32;
-                    let mid_y = pt.y + (rect.bottom() - pt.y) * 0.48;
-                    mesh.colored_vertex(*pt, top_c);
-                    mesh.colored_vertex(Pos2::new(pt.x, mid_y), mid_c);
-                    mesh.colored_vertex(Pos2::new(pt.x, rect.bottom()), bot_c);
-                    if idx + 1 < pts.len() {
-                        mesh.add_triangle(base, base + 1, base + 3);
-                        mesh.add_triangle(base + 1, base + 4, base + 3);
-                        mesh.add_triangle(base + 1, base + 2, base + 4);
-                        mesh.add_triangle(base + 2, base + 5, base + 4);
-                    }
-                }
-                painter.add(Shape::mesh(mesh));
-            }
-
-            // Soft luminous glow under-stroke
-            if glow_alpha > 0 {
-                painter.add(Shape::line(
-                    pts.clone(),
-                    st(lw + 3.2, with_alpha(stroke_col, glow_alpha)),
-                ));
-            }
-            // Crisp leading curve
-            painter.add(Shape::line(pts.clone(), st(lw, stroke_col)));
-
-            // Luminous pulsing leading-edge tip dot
-            if let Some(&tip) = pts.last() {
-                painter.circle_filled(
-                    tip,
-                    tip_r * 2.5 * pulse,
-                    with_alpha(stroke_col, if pal.light > 0.5 { 46 } else { 64 }),
-                );
-                painter.circle_filled(tip, tip_r, stroke_col);
-                painter.circle_filled(
-                    tip,
-                    tip_r * 0.45,
-                    with_alpha(Color32::WHITE, if pal.light > 0.5 { 210 } else { 230 }),
-                );
-            }
-        };
-
-        plot(&self.hist_up, pal.c2, 42, 1.45, 22, 2.2);
-        plot(&self.hist_down, pal.c1, 68, 2.0, 42, 2.8);
+        draw_sparkline(
+            painter,
+            rect,
+            pal,
+            self.running,
+            self.pebble_time,
+            &self.hist_down,
+            &self.hist_up,
+        );
     }
 
     fn draw_bottom_dock(&mut self, ui: &mut Ui, dock_rect: Rect, pal: &Palette) {
@@ -3093,406 +2876,498 @@ impl AetherApp {
                     self.trigger_refresh(&c);
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(10.0);
 
-                // 2. SUBSCRIPTION / QUOTA DETAIL CARD (always shows Unlink even if server returns no quota header)
-                if !self.subscription.is_empty() {
-                    let has_info = self.sub_info.is_some();
-                    let card_h = if has_info { 70.0 } else { 36.0 };
-                    let (card_rect, _) = ui.allocate_exact_size(
-                        Vec2::new(inner.width(), card_h),
-                        Sense::hover(),
-                    );
-                    {
-                        let cp = ui.painter();
-                        cp.rect_filled(card_rect, CornerRadius::same(15), pal.well);
-                        paint_top_specular(
-                            cp,
-                            card_rect,
-                            15.0,
-                            with_alpha(Color32::WHITE, if pal.light > 0.5 { 185 } else { 28 }),
-                        );
-                        cp.rect_stroke(
-                            card_rect,
-                            CornerRadius::same(15),
-                            st(1.0, pal.border_strong),
-                            StrokeKind::Inside,
-                        );
-                        if let Some(info) = self.sub_info.clone() {
-                            let (q_str, e_str, pct, has_total) = format_quota_info(&info, t);
-                            cp.text(
-                                Pos2::new(card_rect.left() + 13.0, card_rect.top() + 17.0),
-                                Align2::LEFT_CENTER,
-                                q_str,
-                                font_mono(11.5),
-                                pal.text,
-                            );
-                            cp.text(
-                                Pos2::new(card_rect.right() - 13.0, card_rect.top() + 17.0),
-                                Align2::RIGHT_CENTER,
-                                e_str,
-                                font_mono(11.0),
-                                pal.muted,
-                            );
-                            let tr = Rect::from_min_size(
-                                Pos2::new(card_rect.left() + 13.0, card_rect.top() + 33.0),
-                                Vec2::new(card_rect.width() - 26.0, 5.0),
-                            );
-                            cp.rect_filled(tr, CornerRadius::same(3), pal.border);
-                            if has_total {
-                                let (c_left, c_right) = if pct >= 0.90 {
-                                    (pal.err, pal.err)
-                                } else if pct >= 0.75 {
-                                    (pal.warn, pal.err)
-                                } else {
-                                    (pal.c1, pal.c2)
-                                };
-                                let fr = Rect::from_min_size(
-                                    tr.min,
-                                    Vec2::new((tr.width() * pct).max(4.0), 5.0),
-                                );
-                                paint_gradient_bar(cp, fr, 2.5, c_left, c_right);
-                            } else {
-                                paint_gradient_bar(
-                                    cp,
-                                    tr,
-                                    2.5,
-                                    with_alpha(pal.c1, 145),
-                                    with_alpha(pal.c2, 145),
-                                );
-                            }
-                        }
-                        let status_lbl = format!("{} · {}", t.nodes_pill, self.profiles.len());
-                        let bot_y = if has_info {
-                            card_rect.bottom() - 14.0
-                        } else {
-                            card_rect.center().y
-                        };
-                        cp.text(
-                            Pos2::new(card_rect.left() + 13.0, bot_y),
-                            Align2::LEFT_CENTER,
-                            status_lbl,
-                            font_mono(10.5),
-                            pal.muted,
-                        );
-                    }
-                    let armed = self.confirm_clear_until.is_some();
-                    let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
-                    let lbl_gal = ui.painter().layout_no_wrap(
-                        lbl.into(),
-                        font_reg(11.0),
-                        if armed { pal.err } else { pal.muted },
-                    );
-                    let link_y = if has_info {
-                        card_rect.bottom() - 22.0
-                    } else {
-                        card_rect.center().y - 8.0
-                    };
-                    let link_rect = Rect::from_min_size(
-                        Pos2::new(card_rect.right() - 13.0 - lbl_gal.size().x, link_y),
-                        Vec2::new(lbl_gal.size().x, 16.0),
-                    );
-                    let clear_id = Id::new("clear_sub_link");
-                    let lresp = ui.interact(link_rect, clear_id, Sense::click());
-                    let lh = self.hover_t(clear_id, lresp.hovered());
-                    if lresp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    let col = if armed {
-                        pal.err
-                    } else {
-                        lerp_color(pal.muted, pal.err, lh)
-                    };
-                    ui.painter().text(
-                        Pos2::new(link_rect.right(), link_rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        lbl,
-                        font_reg(11.0),
-                        col,
-                    );
-                    if lresp.clicked() {
-                        if armed {
-                            let c = ui.ctx().clone();
-                            self.trigger_clear_sub(&c);
-                        } else {
-                            self.confirm_clear_until =
-                                Some(Instant::now() + Duration::from_secs(3));
-                        }
-                    }
-                    ui.add_space(10.0);
-                }
+                // 1.5 DRAWER TABS (Nodes | Settings | Logs)
+                draw_drawer_tabs(
+                    ui,
+                    inner.width(),
+                    &mut self.drawer_tab,
+                    self.profiles.len(),
+                    pal,
+                    t,
+                );
+                ui.add_space(10.0);
 
-                // 3. INLINE IMPORT SHEET
-                if self.import_open {
-                    egui::Frame::NONE
-                        .fill(pal.well)
-                        .stroke(st(1.0, with_alpha(pal.accent, 185)))
-                        .corner_radius(CornerRadius::same(15))
-                        .inner_margin(egui::Margin::symmetric(12, 10))
-                        .show(ui, |ui| {
-                            ui.set_width(inner.width() - 24.0);
-                            ui.label(
-                                RichText::new(t.import_label)
-                                    .font(font_semi(11.5))
-                                    .color(pal.sub),
+                let mut drawer_actions: Vec<DrawerAction> = Vec::new();
+                let footer_h = 40.0;
+
+                match self.drawer_tab {
+                    DrawerTab::Nodes => {
+                        // 2. SUBSCRIPTION / QUOTA DETAIL CARD
+                        if !self.subscription.is_empty() {
+                            let has_info = self.sub_info.is_some();
+                            let card_h = if has_info { 68.0 } else { 34.0 };
+                            let (card_rect, _) = ui.allocate_exact_size(
+                                Vec2::new(inner.width(), card_h),
+                                Sense::hover(),
                             );
-                            ui.add_space(4.0);
-                            let te_resp = ui.add(
-                                TextEdit::multiline(&mut self.import_text)
-                                    .desired_rows(3)
-                                    .desired_width(inner.width() - 28.0)
-                                    .font(font_mono(11.0))
-                                    .hint_text(t.import_placeholder),
-                            );
-                            if te_resp.has_focus()
-                                && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter))
                             {
-                                let c = ui.ctx().clone();
-                                self.trigger_import(&c);
+                                let cp = ui.painter();
+                                cp.rect_filled(card_rect, CornerRadius::same(14), pal.well);
+                                cp.rect_stroke(
+                                    card_rect,
+                                    CornerRadius::same(14),
+                                    st(1.0, pal.border),
+                                    StrokeKind::Inside,
+                                );
+                                if let Some(info) = self.sub_info.clone() {
+                                    let (q_str, e_str, pct, has_total) = format_quota_info(&info, t);
+                                    cp.text(
+                                        Pos2::new(card_rect.left() + 13.0, card_rect.top() + 16.0),
+                                        Align2::LEFT_CENTER,
+                                        q_str,
+                                        font_mono(11.5),
+                                        pal.text,
+                                    );
+                                    cp.text(
+                                        Pos2::new(card_rect.right() - 13.0, card_rect.top() + 16.0),
+                                        Align2::RIGHT_CENTER,
+                                        e_str,
+                                        font_mono(11.0),
+                                        pal.muted,
+                                    );
+                                    let tr = Rect::from_min_size(
+                                        Pos2::new(card_rect.left() + 13.0, card_rect.top() + 31.0),
+                                        Vec2::new(card_rect.width() - 26.0, 5.0),
+                                    );
+                                    cp.rect_filled(tr, CornerRadius::same(3), pal.border);
+                                    if has_total {
+                                        let (c_left, c_right) = if pct >= 0.90 {
+                                            (pal.err, pal.err)
+                                        } else if pct >= 0.75 {
+                                            (pal.warn, pal.err)
+                                        } else {
+                                            (pal.c1, pal.c2)
+                                        };
+                                        let fr = Rect::from_min_size(
+                                            tr.min,
+                                            Vec2::new((tr.width() * pct).max(4.0), 5.0),
+                                        );
+                                        paint_gradient_bar(cp, fr, 2.5, c_left, c_right);
+                                    } else {
+                                        paint_gradient_bar(
+                                            cp,
+                                            tr,
+                                            2.5,
+                                            with_alpha(pal.c1, 145),
+                                            with_alpha(pal.c2, 145),
+                                        );
+                                    }
+                                }
+                                let status_lbl = format!("{} · {}", t.nodes_pill, self.profiles.len());
+                                let bot_y = if has_info {
+                                    card_rect.bottom() - 14.0
+                                } else {
+                                    card_rect.center().y
+                                };
+                                cp.text(
+                                    Pos2::new(card_rect.left() + 13.0, bot_y),
+                                    Align2::LEFT_CENTER,
+                                    status_lbl,
+                                    font_mono(10.5),
+                                    pal.muted,
+                                );
                             }
-                            ui.add_space(6.0);
-                            ui.allocate_ui_with_layout(
-                                Vec2::new(inner.width() - 24.0, 26.0),
-                                Layout::right_to_left(Align::Center),
-                                |ui| {
-                                    if pill_btn(ui, t.import_action, pal.accent, pal.on_accent, None)
-                                        .clicked()
+                            let armed = self.confirm_clear_until.is_some();
+                            let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
+                            let lbl_gal = ui.painter().layout_no_wrap(
+                                lbl.into(),
+                                font_reg(11.0),
+                                if armed { pal.err } else { pal.muted },
+                            );
+                            let link_y = if has_info {
+                                card_rect.bottom() - 22.0
+                            } else {
+                                card_rect.center().y - 8.0
+                            };
+                            let link_rect = Rect::from_min_size(
+                                Pos2::new(card_rect.right() - 13.0 - lbl_gal.size().x, link_y),
+                                Vec2::new(lbl_gal.size().x, 16.0),
+                            );
+                            let clear_id = Id::new("clear_sub_link");
+                            let lresp = ui.interact(link_rect, clear_id, Sense::click());
+                            let lh = self.hover_t(clear_id, lresp.hovered());
+                            if lresp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            let col = if armed {
+                                pal.err
+                            } else {
+                                lerp_color(pal.muted, pal.err, lh)
+                            };
+                            ui.painter().text(
+                                Pos2::new(link_rect.right(), link_rect.center().y),
+                                Align2::RIGHT_CENTER,
+                                lbl,
+                                font_reg(11.0),
+                                col,
+                            );
+                            if lresp.clicked() {
+                                if armed {
+                                    let c = ui.ctx().clone();
+                                    self.trigger_clear_sub(&c);
+                                } else {
+                                    self.confirm_clear_until =
+                                        Some(Instant::now() + Duration::from_secs(3));
+                                }
+                            }
+                            ui.add_space(8.0);
+                        }
+
+                        // 3. INLINE IMPORT SHEET
+                        if self.import_open {
+                            egui::Frame::NONE
+                                .fill(pal.well)
+                                .stroke(st(1.0, with_alpha(pal.accent, 165)))
+                                .corner_radius(CornerRadius::same(14))
+                                .inner_margin(egui::Margin::symmetric(12, 10))
+                                .show(ui, |ui| {
+                                    ui.set_width(inner.width() - 24.0);
+                                    ui.label(
+                                        RichText::new(t.import_label)
+                                            .font(font_semi(11.5))
+                                            .color(pal.sub),
+                                    );
+                                    ui.add_space(4.0);
+                                    let te_resp = ui.add(
+                                        TextEdit::multiline(&mut self.import_text)
+                                            .desired_rows(3)
+                                            .desired_width(inner.width() - 28.0)
+                                            .font(font_mono(11.0))
+                                            .hint_text(t.import_placeholder),
+                                    );
+                                    if te_resp.has_focus()
+                                        && ui.input(|i| i.modifiers.command && i.key_pressed(Key::Enter))
                                     {
                                         let c = ui.ctx().clone();
                                         self.trigger_import(&c);
                                     }
-                                    if pill_btn(
-                                        ui,
-                                        t.cancel_btn,
-                                        pal.well,
-                                        pal.text,
-                                        Some(pal.border_strong),
-                                    )
-                                    .clicked()
-                                    {
-                                        self.import_open = false;
-                                    }
-                                },
+                                    ui.add_space(6.0);
+                                    ui.allocate_ui_with_layout(
+                                        Vec2::new(inner.width() - 24.0, 26.0),
+                                        Layout::right_to_left(Align::Center),
+                                        |ui| {
+                                            if pill_btn(ui, t.import_action, pal.accent, pal.on_accent, None)
+                                                .clicked()
+                                            {
+                                                let c = ui.ctx().clone();
+                                                self.trigger_import(&c);
+                                            }
+                                            if pill_btn(
+                                                ui,
+                                                t.cancel_btn,
+                                                pal.well,
+                                                pal.text,
+                                                Some(pal.border_strong),
+                                            )
+                                            .clicked()
+                                            {
+                                                self.import_open = false;
+                                            }
+                                        },
+                                    );
+                                });
+                            ui.add_space(8.0);
+                        }
+
+                        // 3.5 NODES PING / FASTEST / SORT TOOLBAR
+                        if !self.profiles.is_empty() {
+                            let has_any_ping = self.node_pings.values().any(|v| v.is_some());
+                            draw_nodes_toolbar(
+                                ui,
+                                inner.width(),
+                                self.pinging_all,
+                                self.sort_by_ping,
+                                !self.profiles.is_empty(),
+                                has_any_ping,
+                                pal,
+                                t,
+                                &mut drawer_actions,
                             );
-                        });
-                    ui.add_space(10.0);
-                }
+                            ui.add_space(8.0);
+                        }
 
-                // 4. SCROLLABLE NODE LIST (fills exact remaining space above footer!)
-                let footer_h = 44.0;
-                let list_top = ui.cursor().top();
-                let list_h = (inner.bottom() - list_top - footer_h).max(120.0);
-                let sel_id = self
-                    .selected_id
-                    .clone()
-                    .or_else(|| self.profiles.first().map(|p| p.id.clone()))
-                    .unwrap_or_default();
+                        // 4. SCROLLABLE NODE LIST (optionally sorted by measured latency!)
+                        let list_top = ui.cursor().top();
+                        let list_h = (inner.bottom() - list_top - footer_h).max(110.0);
+                        let sel_id = self
+                            .selected_id
+                            .clone()
+                            .or_else(|| self.profiles.first().map(|p| p.id.clone()))
+                            .unwrap_or_default();
 
-                let mut clicked_node: Option<String> = None;
-                let mut delete_node: Option<String> = None;
-                let profiles_snapshot = self.profiles.clone();
+                        let mut profiles_snapshot = self.profiles.clone();
+                        if self.sort_by_ping {
+                            let pings = &self.node_pings;
+                            profiles_snapshot.sort_by_key(|p| match pings.get(&p.id) {
+                                Some(Some(ms)) => (0u8, *ms),
+                                None => (1u8, u64::MAX),
+                                Some(None) => (2u8, u64::MAX),
+                            });
+                        }
 
-                egui::ScrollArea::vertical()
-                    .max_height(list_h)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if profiles_snapshot.is_empty() {
-                            ui.add_space(24.0);
-                            ui.vertical_centered(|ui| {
-                                ui.label(RichText::new(t.empty).font(font_reg(12.0)).color(pal.sub));
-                                ui.add_space(10.0);
-                                if pill_btn(ui, t.empty_cta, pal.accent, pal.on_accent, None).clicked() {
-                                    self.import_open = true;
+                        egui::ScrollArea::vertical()
+                            .id_salt("nodes_scroll")
+                            .max_height(list_h)
+                            .auto_shrink([false, false])
+                            .show(ui, |ui| {
+                                if profiles_snapshot.is_empty() {
+                                    ui.add_space(24.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(RichText::new(t.empty).font(font_reg(12.0)).color(pal.sub));
+                                        ui.add_space(10.0);
+                                        if pill_btn(ui, t.empty_cta, pal.accent, pal.on_accent, None).clicked() {
+                                            self.import_open = true;
+                                        }
+                                    });
+                                } else {
+                                    for prof in &profiles_snapshot {
+                                        let is_sel = prof.id == sel_id;
+                                        let is_conn = self.running
+                                            && self.active_id.as_deref() == Some(prof.id.as_str());
+                                        let is_local = prof.source == "local";
+                                        let row_w = inner.width() - 8.0;
+                                        let del_w = if is_local { 32.0 } else { 0.0 };
+                                        let main_w = (row_w - del_w).max(120.0);
+
+                                        ui.horizontal(|ui| {
+                                            let (rect, resp) =
+                                                ui.allocate_exact_size(Vec2::new(main_w, 50.0), Sense::click());
+                                            let row_id = Id::new(("node_row", &prof.id));
+                                            let rh = self.hover_t(row_id, resp.hovered());
+                                            if resp.hovered() {
+                                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                            }
+                                            let rp = ui.painter();
+                                            let base_bg = if is_sel {
+                                                blend_tint(
+                                                    pal.well_hover,
+                                                    pal.accent,
+                                                    if pal.light > 0.5 { 0.10 } else { 0.12 },
+                                                )
+                                            } else {
+                                                lerp_color(
+                                                    with_alpha(pal.well, if pal.light > 0.5 { 10 } else { 10 }),
+                                                    pal.well_hover,
+                                                    rh,
+                                                )
+                                            };
+                                            let bd = if is_sel {
+                                                with_alpha(pal.accent, if pal.light > 0.5 { 150 } else { 135 })
+                                            } else {
+                                                lerp_color(pal.border, pal.border_strong, rh)
+                                            };
+                                            rp.rect_filled(rect, CornerRadius::same(14), base_bg);
+                                            if is_sel {
+                                                let bar_r = Rect::from_min_size(
+                                                    Pos2::new(rect.left() + 4.0, rect.top() + 12.0),
+                                                    Vec2::new(2.5, rect.height() - 24.0),
+                                                );
+                                                rp.rect_filled(bar_r, CornerRadius::same(2), pal.accent);
+                                            }
+                                            rp.rect_stroke(
+                                                rect,
+                                                CornerRadius::same(14),
+                                                st(1.0, bd),
+                                                StrokeKind::Inside,
+                                            );
+
+                                            let dot_pos = Pos2::new(rect.left() + 17.0, rect.center().y);
+                                            let dot_col = if is_conn {
+                                                pal.accent
+                                            } else if is_sel {
+                                                pal.text
+                                            } else {
+                                                lerp_color(with_alpha(pal.text, 64), pal.sub, rh)
+                                            };
+                                            if is_conn {
+                                                rp.circle_filled(
+                                                    dot_pos,
+                                                    5.6,
+                                                    with_alpha(pal.accent, 48),
+                                                );
+                                            }
+                                            rp.circle_filled(dot_pos, 3.2, dot_col);
+
+                                            let (tag_text, tag_accent) = node_tag_info(prof, t);
+                                            let tag_col = if tag_accent { pal.accent } else { pal.sub };
+                                            let tag_gal =
+                                                rp.layout_no_wrap(tag_text.into(), font_mono(9.6), tag_col);
+                                            let tag_w = tag_gal.size().x + 12.0;
+                                            let tag_rect = Rect::from_min_size(
+                                                Pos2::new(rect.right() - 10.0 - tag_w, rect.center().y - 9.5),
+                                                Vec2::new(tag_w, 19.0),
+                                            );
+                                            let tag_bg = if tag_accent {
+                                                with_alpha(pal.accent, if pal.light > 0.5 { 20 } else { 22 })
+                                            } else {
+                                                pal.well
+                                            };
+                                            rp.rect_filled(tag_rect, CornerRadius::same(9), tag_bg);
+                                            rp.galley(
+                                                Pos2::new(
+                                                    tag_rect.center().x - tag_gal.size().x * 0.5,
+                                                    tag_rect.center().y - tag_gal.size().y * 0.5,
+                                                ),
+                                                tag_gal,
+                                                tag_col,
+                                            );
+
+                                            let ping_w = draw_node_row_ping_badge(
+                                                rp,
+                                                tag_rect.left() - 5.0,
+                                                rect.center().y,
+                                                self.node_pings.get(&prof.id),
+                                                self.pinging_all,
+                                                pal,
+                                            );
+
+                                            let text_x = rect.left() + 29.0;
+                                            let max_tx = (tag_rect.left() - ping_w - text_x - 8.0).max(40.0);
+                                            let name_gal = layout_single_line_ellipsis(
+                                                rp,
+                                                &prof.name,
+                                                font_semi(12.2),
+                                                pal.text,
+                                                max_tx,
+                                            );
+                                            rp.galley(Pos2::new(text_x, rect.top() + 8.5), name_gal, pal.text);
+
+                                            let sub_str = format!("{} · {}", prof.meta.proto, prof.domain);
+                                            let sub_gal = layout_single_line_ellipsis(
+                                                rp,
+                                                &sub_str,
+                                                font_mono(9.8),
+                                                pal.muted,
+                                                max_tx,
+                                            );
+                                            rp.galley(Pos2::new(text_x, rect.bottom() - 19.5), sub_gal, pal.muted);
+
+                                            if resp.clicked() && !self.busy {
+                                                drawer_actions.push(DrawerAction::SelectNode(prof.id.clone()));
+                                            } else if resp.secondary_clicked() {
+                                                drawer_actions.push(DrawerAction::PingOne(prof.id.clone()));
+                                            }
+
+                                            if is_local
+                                                && icon_x_btn(
+                                                    ui,
+                                                    Id::new(("del_node", &prof.id)),
+                                                    pal,
+                                                    t.remove_node,
+                                                )
+                                                .clicked()
+                                            {
+                                                drawer_actions.push(DrawerAction::DeleteNode(prof.id.clone()));
+                                            }
+                                        });
+                                        ui.add_space(5.0);
+                                    }
+                                    ui.add_space(10.0);
                                 }
                             });
-                        } else {
-                            for prof in &profiles_snapshot {
-                                let is_sel = prof.id == sel_id;
-                                let is_conn = self.running
-                                    && self.active_id.as_deref() == Some(prof.id.as_str());
-                                let is_local = prof.source == "local";
-                                let row_w = inner.width() - 8.0;
-                                let del_w = if is_local { 32.0 } else { 0.0 };
-                                let main_w = (row_w - del_w).max(120.0);
 
-                                ui.horizontal(|ui| {
-                                    let (rect, resp) =
-                                        ui.allocate_exact_size(Vec2::new(main_w, 50.0), Sense::click());
-                                    let row_id = Id::new(("node_row", &prof.id));
-                                    let rh = self.hover_t(row_id, resp.hovered());
-                                    if resp.hovered() {
-                                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                    }
-                                    let rp = ui.painter();
-                                    let base_bg = if is_sel {
-                                        blend_tint(
-                                            pal.well_hover,
-                                            pal.accent,
-                                            if pal.light > 0.5 { 0.14 } else { 0.16 },
-                                        )
-                                    } else {
-                                        lerp_color(
-                                            with_alpha(pal.well, if pal.light > 0.5 { 14 } else { 13 }),
-                                            pal.well_hover,
-                                            rh,
-                                        )
-                                    };
-                                    let bd = if is_sel {
-                                        with_alpha(pal.accent, if pal.light > 0.5 { 165 } else { 150 })
-                                    } else {
-                                        lerp_color(
-                                            with_alpha(pal.border, if pal.light > 0.5 { 28 } else { 28 }),
-                                            pal.border_strong,
-                                            rh,
-                                        )
-                                    };
-                                    rp.rect_filled(rect, CornerRadius::same(14), base_bg);
-                                    if is_sel {
-                                        // Subtle top specular highlight on selected card
-                                        paint_top_specular(
-                                            rp,
-                                            rect,
-                                            14.0,
-                                            with_alpha(Color32::WHITE, if pal.light > 0.5 { 175 } else { 38 }),
-                                        );
-                                        // Sleek glowing 3px left accent indicator bar
-                                        let bar_r = Rect::from_min_size(
-                                            Pos2::new(rect.left() + 4.0, rect.top() + 11.0),
-                                            Vec2::new(3.0, rect.height() - 22.0),
-                                        );
-                                        rp.rect_filled(
-                                            bar_r.expand(1.5),
-                                            CornerRadius::same(3),
-                                            with_alpha(pal.accent, 52),
-                                        );
-                                        rp.rect_filled(bar_r, CornerRadius::same(2), pal.accent);
-                                    }
-                                    rp.rect_stroke(
-                                        rect,
-                                        CornerRadius::same(14),
-                                        st(1.0, bd),
-                                        StrokeKind::Inside,
-                                    );
-
-                                    let dot_pos = Pos2::new(rect.left() + 17.5, rect.center().y);
-                                    let dot_col = if is_conn {
-                                        pal.accent
-                                    } else if is_sel {
-                                        pal.text
-                                    } else {
-                                        lerp_color(with_alpha(pal.text, 68), pal.sub, rh)
-                                    };
-                                    if is_conn {
-                                        let pulse = 0.78 + 0.22 * (self.pebble_time * 2.5).sin();
-                                        rp.circle_filled(
-                                            dot_pos,
-                                            6.4 * pulse,
-                                            with_alpha(pal.accent, 66),
-                                        );
-                                    }
-                                    rp.circle_filled(dot_pos, 3.3, dot_col);
-
-                                    let (tag_text, tag_accent) = node_tag_info(prof, t);
-                                    let tag_col = if tag_accent { pal.accent } else { pal.sub };
-                                    let tag_gal =
-                                        rp.layout_no_wrap(tag_text.into(), font_mono(9.8), tag_col);
-                                    let tag_w = tag_gal.size().x + 14.0;
-                                    let tag_rect = Rect::from_min_size(
-                                        Pos2::new(rect.right() - 10.0 - tag_w, rect.center().y - 9.5),
-                                        Vec2::new(tag_w, 19.0),
-                                    );
-                                    let tag_bg = if tag_accent {
-                                        with_alpha(pal.accent, if pal.light > 0.5 { 26 } else { 28 })
-                                    } else {
-                                        pal.well
-                                    };
-                                    rp.rect_filled(tag_rect, CornerRadius::same(9), tag_bg);
-                                    if tag_accent {
-                                        rp.rect_stroke(
-                                            tag_rect,
-                                            CornerRadius::same(9),
-                                            st(1.0, with_alpha(pal.accent, if pal.light > 0.5 { 68 } else { 72 })),
-                                            StrokeKind::Inside,
-                                        );
-                                    }
-                                    rp.galley(
-                                        Pos2::new(
-                                            tag_rect.center().x - tag_gal.size().x * 0.5,
-                                            tag_rect.center().y - tag_gal.size().y * 0.5,
-                                        ),
-                                        tag_gal,
-                                        tag_col,
-                                    );
-
-                                    let text_x = rect.left() + 30.0;
-                                    let max_tx = (tag_rect.left() - text_x - 8.0).max(40.0);
-                                    let name_gal = layout_single_line_ellipsis(
-                                        rp,
-                                        &prof.name,
-                                        font_semi(12.5),
-                                        pal.text,
-                                        max_tx,
-                                    );
-                                    rp.galley(Pos2::new(text_x, rect.top() + 8.5), name_gal, pal.text);
-
-                                    let sub_str = format!("{} · {}", prof.meta.proto, prof.domain);
-                                    let sub_gal = layout_single_line_ellipsis(
-                                        rp,
-                                        &sub_str,
-                                        font_mono(10.0),
-                                        pal.muted,
-                                        max_tx,
-                                    );
-                                    rp.galley(Pos2::new(text_x, rect.bottom() - 19.5), sub_gal, pal.muted);
-
-                                    if resp.clicked() && !self.busy {
-                                        clicked_node = Some(prof.id.clone());
-                                    }
-
-                                    if is_local
-                                        && icon_x_btn(
-                                            ui,
-                                            Id::new(("del_node", &prof.id)),
-                                            pal,
-                                            t.remove_node,
-                                        )
-                                        .clicked()
-                                    {
-                                        delete_node = Some(prof.id.clone());
-                                    }
-                                });
-                                ui.add_space(5.0);
-                            }
-                            ui.add_space(10.0);
-                        }
-                    });
-
-                // Soft bottom scroll fade mask right above footer divider
-                let fade_h = 22.0;
-                let fade_rect = Rect::from_min_max(
-                    Pos2::new(inner.left(), (list_top + list_h - fade_h).max(list_top)),
-                    Pos2::new(inner.right(), list_top + list_h),
-                );
-                paint_vertical_fade_rect(
-                    ui.painter(),
-                    fade_rect,
-                    with_alpha(pal.drawer_bg, 0),
-                    with_alpha(pal.drawer_bg, 235),
-                );
-
-                if let Some(nid) = clicked_node {
-                    self.selected_id = Some(nid.clone());
-                    self.drawer_open = false;
-                    self.save_ui_prefs();
-                    if self.running && self.active_id.as_deref() != Some(nid.as_str()) {
-                        let c = ui.ctx().clone();
-                        let pr = self.selected_proto.clone();
-                        self.start_connect(&c, nid, pr);
+                        // Soft bottom scroll fade mask right above footer divider
+                        let fade_h = 20.0;
+                        let fade_rect = Rect::from_min_max(
+                            Pos2::new(inner.left(), (list_top + list_h - fade_h).max(list_top)),
+                            Pos2::new(inner.right(), list_top + list_h),
+                        );
+                        paint_vertical_fade_rect(
+                            ui.painter(),
+                            fade_rect,
+                            with_alpha(pal.drawer_bg, 0),
+                            with_alpha(pal.drawer_bg, 235),
+                        );
+                    }
+                    DrawerTab::Settings => {
+                        let panel_top = ui.cursor().top();
+                        let panel_h = (inner.bottom() - panel_top - footer_h).max(160.0);
+                        draw_settings_panel(
+                            ui,
+                            inner.width(),
+                            panel_h,
+                            &mut self.settings,
+                            self.running,
+                            self.repairing_net,
+                            self.repair_msg.as_deref(),
+                            pal,
+                            t,
+                            &mut drawer_actions,
+                        );
+                    }
+                    DrawerTab::Logs => {
+                        let panel_top = ui.cursor().top();
+                        let panel_h = (inner.bottom() - panel_top - footer_h).max(160.0);
+                        let logs_snap = self.mgr.logs_snapshot();
+                        draw_logs_panel(
+                            ui,
+                            inner.width(),
+                            panel_h,
+                            &logs_snap,
+                            &mut self.log_filter,
+                            self.diag_running,
+                            self.diag_report.as_ref(),
+                            pal,
+                            t,
+                            &mut drawer_actions,
+                        );
                     }
                 }
-                if let Some(did) = delete_node {
-                    let c = ui.ctx().clone();
-                    self.trigger_remove_profile(&c, did);
+
+                // Dispatch drawer actions cleanly
+                for act in drawer_actions {
+                    match act {
+                        DrawerAction::SelectNode(nid) => {
+                            self.selected_id = Some(nid.clone());
+                            self.drawer_open = false;
+                            self.save_ui_prefs();
+                            if self.running && self.active_id.as_deref() != Some(nid.as_str()) {
+                                let c = ui.ctx().clone();
+                                let pr = self.selected_proto.clone();
+                                self.start_connect(&c, nid, pr);
+                            }
+                        }
+                        DrawerAction::DeleteNode(did) => {
+                            let c = ui.ctx().clone();
+                            self.trigger_remove_profile(&c, did);
+                        }
+                        DrawerAction::PingAll => {
+                            let c = ui.ctx().clone();
+                            self.trigger_ping_all(&c);
+                        }
+                        DrawerAction::PingOne(pid) => {
+                            let c = ui.ctx().clone();
+                            self.trigger_ping_one(&c, pid);
+                        }
+                        DrawerAction::ConnectFastest => {
+                            let c = ui.ctx().clone();
+                            self.trigger_connect_fastest(&c);
+                        }
+                        DrawerAction::ToggleSortByPing => {
+                            self.sort_by_ping = !self.sort_by_ping;
+                        }
+                        DrawerAction::SaveSettings(next) => {
+                            let c = ui.ctx().clone();
+                            self.trigger_save_settings(&c, next);
+                        }
+                        DrawerAction::RepairNetwork => {
+                            let c = ui.ctx().clone();
+                            self.trigger_repair_network(&c);
+                        }
+                        DrawerAction::RunDiagnostics => {
+                            let c = ui.ctx().clone();
+                            self.trigger_run_diagnostics(&c);
+                        }
+                        DrawerAction::CopyLogs => {
+                            self.copy_text(ui.ctx(), self.mgr.dump_logs());
+                            self.logs_copied_until = Some(Instant::now() + Duration::from_millis(1400));
+                        }
+                        DrawerAction::ClearLogs => {
+                            self.mgr.clear_logs();
+                        }
+                    }
                 }
 
                 // 5. DRAWER FOOTER pinned cleanly at bottom
@@ -3558,6 +3433,15 @@ impl eframe::App for AetherApp {
         }
 
         self.pump_events(ctx);
+
+        // Auto-connect on startup if user enabled auto_connect in Settings
+        if self.auto_connect_pending && !self.busy && !self.running {
+            self.auto_connect_pending = false;
+            if let Some(p) = self.selected_profile().cloned() {
+                let proto = self.selected_proto.clone();
+                self.start_connect(ctx, p.id, proto);
+            }
+        }
 
         // Close-to-tray when VPN is connected (or minimize safely if desktop has no system tray)!
         if ctx.input(|i| i.viewport().close_requested()) && !self.allow_quit {
@@ -3670,7 +3554,14 @@ impl eframe::App for AetherApp {
         // Adaptive frame pacing: full native monitor VSync (75–240Hz) when focused or actively transitioning;
         // gentle low-power pacing when unfocused in background to save laptop battery & GPU/CPU.
         let focused = ctx.input(|i| i.focused);
-        if focused || self.busy || self.drawer_open || self.refreshing {
+        if focused
+            || self.busy
+            || self.drawer_open
+            || self.refreshing
+            || self.pinging_all
+            || self.diag_running
+            || self.repairing_net
+        {
             ctx.request_repaint();
         } else {
             ctx.request_repaint_after(Duration::from_millis(120));
@@ -3688,323 +3579,18 @@ impl eframe::App for AetherApp {
 }
 
 // ============================================================================
-// HELPER DRAWING & FORMATTING FUNCTIONS
+// FORMATTING HELPERS
 // ============================================================================
 
-/// Smooth vertical gradient fill mesh inside `rect`
-fn paint_vertical_fade_rect(
-    painter: &egui::Painter,
-    rect: Rect,
-    top_col: Color32,
-    bot_col: Color32,
-) {
-    if rect.width() <= 0.5 || rect.height() <= 0.5 {
-        return;
-    }
-    let mut mesh = Mesh::default();
-    mesh.colored_vertex(rect.left_top(), top_col);
-    mesh.colored_vertex(rect.right_top(), top_col);
-    mesh.colored_vertex(rect.right_bottom(), bot_col);
-    mesh.colored_vertex(rect.left_bottom(), bot_col);
-    mesh.add_triangle(0, 1, 2);
-    mesh.add_triangle(0, 2, 3);
-    painter.add(Shape::mesh(mesh));
-}
-
-/// Tapered 1px luminous top specular bevel that fades softly to 0 near rounded corners
-fn paint_top_specular(painter: &egui::Painter, rect: Rect, radius: f32, col: Color32) {
-    let inset = (radius * 0.55).min(rect.width() * 0.24);
-    let x0 = rect.left() + inset;
-    let x3 = rect.right() - inset;
-    if x3 - x0 < 8.0 {
-        return;
-    }
-    let taper = ((x3 - x0) * 0.18).min(24.0);
-    let x1 = x0 + taper;
-    let x2 = x3 - taper;
-    let y0 = rect.top() + 0.8;
-    let y1 = rect.top() + 1.8;
-    let zero = with_alpha(col, 0);
-    let mut mesh = Mesh::default();
-    for (i, &(x, c)) in [(x0, zero), (x1, col), (x2, col), (x3, zero)].iter().enumerate() {
-        let base = (i * 2) as u32;
-        mesh.colored_vertex(Pos2::new(x, y0), c);
-        mesh.colored_vertex(Pos2::new(x, y1), c);
-        if i < 3 {
-            mesh.add_triangle(base, base + 1, base + 2);
-            mesh.add_triangle(base + 1, base + 3, base + 2);
-        }
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
-/// Smooth horizontal rounded gradient bar (`c_left` → `c_right`)
-fn paint_gradient_bar(
-    painter: &egui::Painter,
-    rect: Rect,
-    radius: f32,
-    c_left: Color32,
-    c_right: Color32,
-) {
-    let w = rect.width();
-    let h = rect.height();
-    if w <= 0.5 || h <= 0.5 {
-        return;
-    }
-    let r = radius.min(h * 0.5).min(w * 0.5);
-    let segs = 12usize;
-    let mut mesh = Mesh::default();
-    let x0 = rect.left() + r;
-    let x1 = (rect.right() - r).max(x0);
-    // Left cap
-    painter.circle_filled(Pos2::new(x0, rect.center().y), r, c_left);
-    // Right cap
-    painter.circle_filled(Pos2::new(x1, rect.center().y), r, c_right);
-    if x1 > x0 {
-        for i in 0..=segs {
-            let f = i as f32 / segs as f32;
-            let x = x0 + (x1 - x0) * f;
-            let c = lerp_color(c_left, c_right, f);
-            let base = (i * 2) as u32;
-            mesh.colored_vertex(Pos2::new(x, rect.top()), c);
-            mesh.colored_vertex(Pos2::new(x, rect.bottom()), c);
-            if i < segs {
-                mesh.add_triangle(base, base + 1, base + 2);
-                mesh.add_triangle(base + 1, base + 3, base + 2);
-            }
-        }
-        painter.add(Shape::mesh(mesh));
-    }
-}
-
-/// Crisp miniature vector copy glyph (overlapping rounded squares)
-fn draw_copy_glyph(painter: &egui::Painter, center: Pos2, col: Color32) {
-    let front = Rect::from_min_size(center + Vec2::new(-2.0, -2.5), Vec2::new(6.2, 7.2));
-    painter.rect_stroke(front, CornerRadius::same(1), st(1.15, col), StrokeKind::Middle);
-    let p_back = [
-        center + Vec2::new(-4.2, 2.2),
-        center + Vec2::new(-4.2, -4.4),
-        center + Vec2::new(1.8, -4.4),
-    ];
-    painter.add(Shape::line(p_back.to_vec(), st(1.15, with_alpha(col, 175))));
-}
-
-/// Smooth 135° diagonal gradient circle (matches CSS linear-gradient(135deg, c1, c2))
-fn draw_gradient_circle(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    c1: Color32,
-    c2: Color32,
-) {
-    let segs = 20usize;
-    let mut mesh = Mesh::default();
-    let mid = lerp_color(c1, c2, 0.5);
-    mesh.colored_vertex(center, mid);
-    for i in 0..=segs {
-        let a = (i as f32 / segs as f32) * std::f32::consts::TAU;
-        let dx = a.cos();
-        let dy = a.sin();
-        let t = ((dx + dy) * 0.35355 + 0.5).clamp(0.0, 1.0);
-        mesh.colored_vertex(
-            Pos2::new(center.x + dx * radius, center.y + dy * radius),
-            lerp_color(c1, c2, t),
-        );
-    }
-    for i in 1..=segs as u32 {
-        mesh.add_triangle(0, i, i + 1);
-    }
-    painter.add(Shape::mesh(mesh));
-}
-
-/// Crisp anti-aliased arc with smooth rounded end caps
-fn draw_rounded_arc(
-    painter: &egui::Painter,
-    center: Pos2,
-    radius: f32,
-    start_angle: f32,
-    sweep: f32,
-    segments: usize,
-    width: f32,
-    color: Color32,
-) {
-    let mut pts = Vec::with_capacity(segments + 1);
-    for i in 0..=segments {
-        let a = start_angle + sweep * (i as f32 / segments as f32);
-        pts.push(Pos2::new(center.x + a.cos() * radius, center.y + a.sin() * radius));
-    }
-    if let Some(&first) = pts.first() {
-        painter.circle_filled(first, width * 0.5, color);
-    }
-    if let Some(&last) = pts.last() {
-        painter.circle_filled(last, width * 0.5, color);
-    }
-    painter.add(Shape::line(pts, st(width, color)));
-}
-
-/// Crisp closed vector crescent moon icon (never uses opaque circle masks, zero panics!)
-fn draw_crescent_moon(painter: &egui::Painter, center: Pos2, r: f32, stroke: Stroke) {
-    let mut pts = Vec::with_capacity(28);
-    let a0 = -0.22_f32;
-    let a1 = std::f32::consts::PI * 1.32;
-    for i in 0..=16 {
-        let a = a0 + (a1 - a0) * (i as f32 / 16.0);
-        pts.push(Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r));
-    }
-    let ic = center + Vec2::new(r * 0.52, -r * 0.44);
-    let ir = r * 0.84;
-    let (Some(&p_start), Some(&p_end)) = (pts.last(), pts.first()) else {
-        return;
-    };
-    let b0 = (p_start.y - ic.y).atan2(p_start.x - ic.x);
-    let mut b1 = (p_end.y - ic.y).atan2(p_end.x - ic.x);
-    if b1 > b0 {
-        b1 -= std::f32::consts::TAU;
-    }
-    for i in 1..=10 {
-        let a = b0 + (b1 - b0) * (i as f32 / 10.0);
-        pts.push(Pos2::new(ic.x + a.cos() * ir, ic.y + a.sin() * ir));
-    }
-    pts.push(p_end);
-    painter.add(Shape::line(pts, stroke));
-}
-
-/// Proper dual-arrow spinning refresh icon
-fn draw_refresh_icon(painter: &egui::Painter, center: Pos2, r: f32, angle: f32, col: Color32) {
-    for k in 0..2 {
-        let base = angle + k as f32 * std::f32::consts::PI;
-        let sweep = std::f32::consts::PI * 0.72;
-        draw_rounded_arc(painter, center, r, base, sweep, 10, 1.5, col);
-        let tip_a = base + sweep;
-        let tip = Pos2::new(center.x + tip_a.cos() * r, center.y + tip_a.sin() * r);
-        let tang = Vec2::new(-tip_a.sin(), tip_a.cos());
-        let rad = Vec2::new(tip_a.cos(), tip_a.sin());
-        painter.line_segment([tip, tip - tang * 3.0 + rad * 1.4], st(1.4, col));
-        painter.line_segment([tip, tip - tang * 2.2 - rad * 2.3], st(1.4, col));
-    }
-}
-
-/// Single-line text layout with clean ellipsis truncation (zero wrapping, zero overflow!)
-fn layout_single_line_ellipsis(
-    painter: &egui::Painter,
-    text: &str,
-    font: FontId,
-    color: Color32,
-    max_width: f32,
-) -> Arc<egui::Galley> {
-    let full = painter.layout_no_wrap(text.to_string(), font.clone(), color);
-    if full.size().x <= max_width {
-        return full;
-    }
-    let chars: Vec<char> = text.chars().collect();
-    let mut lo = 0usize;
-    let mut hi = chars.len();
-    while lo < hi {
-        let mid = (lo + hi + 1) / 2;
-        let mut s: String = chars[..mid].iter().collect();
-        s.push('…');
-        if painter.layout_no_wrap(s, font.clone(), color).size().x <= max_width {
-            lo = mid;
-        } else {
-            hi = mid - 1;
-        }
-    }
-    let mut out: String = chars[..lo].iter().collect();
-    out.push('…');
-    painter.layout_no_wrap(out, font, color)
-}
-
-fn paint_circle_icon<F: FnOnce(&egui::Painter, Pos2, Color32)>(
-    p: &egui::Painter,
-    rect: Rect,
-    pal: &Palette,
-    hover: f32,
-    draw_icon: F,
-) {
-    p.circle_filled(
-        rect.center(),
-        14.5,
-        lerp_color(pal.well, pal.well_hover, hover),
-    );
-    p.circle_stroke(
-        rect.center(),
-        14.5,
-        st(1.0, lerp_color(pal.border_strong, pal.accent, hover * 0.55)),
-    );
-    draw_icon(p, rect.center(), lerp_color(pal.sub, pal.text, hover));
-}
-
-fn pill_btn(
-    ui: &mut Ui,
-    label: &str,
-    bg: Color32,
-    fg: Color32,
-    border: Option<Color32>,
-) -> egui::Response {
-    let gal = ui.painter().layout_no_wrap(label.into(), font_semi(11.5), fg);
-    let size = Vec2::new(gal.size().x + 22.0, 25.0);
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
-    if let Some(b) = border {
-        ui.painter()
-            .rect_stroke(rect, CornerRadius::same(13), st(1.0, b), StrokeKind::Inside);
-    }
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - gal.size().x * 0.5,
-            rect.center().y - gal.size().y * 0.5,
-        ),
-        gal,
-        fg,
-    );
-    resp
-}
-
-fn ghost_btn(
-    ui: &mut Ui,
-    label: &str,
-    fg: Color32,
-    fg_hover: Color32,
-    hover_bg: Color32,
-) -> egui::Response {
-    let gal = ui.painter().layout_no_wrap(label.into(), font_semi(11.5), fg);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(gal.size().x + 14.0, 24.0), Sense::click());
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter().rect_filled(rect, CornerRadius::same(8), hover_bg);
-    }
-    let col = if resp.hovered() { fg_hover } else { fg };
-    let gal2 = ui.painter().layout_no_wrap(label.into(), font_semi(11.5), col);
-    ui.painter().galley(
-        Pos2::new(
-            rect.center().x - gal2.size().x * 0.5,
-            rect.center().y - gal2.size().y * 0.5,
-        ),
-        gal2,
-        col,
-    );
-    resp
-}
-
-fn icon_x_btn(ui: &mut Ui, id: Id, pal: &Palette, tip: &str) -> egui::Response {
-    let (rect, resp) = ui.allocate_exact_size(Vec2::splat(26.0), Sense::click());
-    let resp = resp.on_hover_text(tip);
-    if resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter().circle_filled(rect.center(), 12.0, pal.err_bg);
-    }
-    let c = rect.center();
-    let col = if resp.hovered() { pal.err } else { pal.muted };
-    ui.painter().line_segment([c + Vec2::new(-3.8, -3.8), c + Vec2::new(3.8, 3.8)], st(1.5, col));
-    ui.painter().line_segment([c + Vec2::new(3.8, -3.8), c + Vec2::new(-3.8, 3.8)], st(1.5, col));
-    let _ = id;
-    resp
-}
-
 fn node_tag_info<'a>(p: &Profile, t: &'a crate::i18n::Strings) -> (&'a str, bool) {
+    let proto = p.meta.proto.as_str();
+    match proto {
+        "hysteria2" => return ("HY2", true),
+        "tuic" => return ("TUIC", true),
+        "shadowsocks" => return ("SS", false),
+        "wireguard" => return ("WG", true),
+        _ => {}
+    }
     let net = p.meta.net.as_str();
     if net == "xhttp" && p.meta.encrypted {
         return (t.tag_meb, true);

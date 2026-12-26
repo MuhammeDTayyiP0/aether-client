@@ -9,6 +9,7 @@ use url::Url;
 use crate::models::{NetworkInfo, Profile, ProfileMeta, Store, SubInfo, UplinkProxy};
 
 pub const DIRECT_DOMAINS: &[&str] = &["gov.tr", "edu.tr", "k12.tr"];
+pub const NCSI_DOMAINS: &[&str] = &["msftconnecttest.com", "msftncsi.com"];
 pub const PKEXEC_AUTH_MARKER: &str = "__AETHER_AUTH_OK__";
 
 pub fn has_link_scheme(text: &str) -> bool {
@@ -884,9 +885,9 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
 
     if opts.tun {
         let tun_address = if opts.ipv6 {
-            json!(["198.18.0.1/30", "fdfe:dcba:9876::1/126"])
+            json!(["172.19.0.1/30", "fdfe:dcba:9876::1/126"])
         } else {
-            json!(["198.18.0.1/30"])
+            json!(["172.19.0.1/30"])
         };
         let mut all_bypass: Vec<String> = opts.bypass_ips.to_vec();
         if let Some(up) = opts.uplink {
@@ -900,10 +901,15 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         }
         let bypass_cidrs = format_bypass_cidrs(&all_bypass, opts.ipv6);
 
+        let tun_iface = if cfg!(target_os = "windows") {
+            "Aether VPN"
+        } else {
+            "aether-tun"
+        };
         let mut tun_ib = Map::new();
         tun_ib.insert("type".into(), json!("tun"));
         tun_ib.insert("tag".into(), json!("tun-in"));
-        tun_ib.insert("interface_name".into(), json!("aether-tun"));
+        tun_ib.insert("interface_name".into(), json!(tun_iface));
         tun_ib.insert("address".into(), tun_address);
         tun_ib.insert("mtu".into(), json!(1400));
         tun_ib.insert("auto_route".into(), json!(true));
@@ -930,6 +936,7 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         }
         let mut dns_rules = vec![
             json!({ "domain_suffix": DIRECT_DOMAINS, "server": "local" }),
+            json!({ "domain_suffix": NCSI_DOMAINS, "server": "local" }),
             json!({ "query_type": "AAAA", "action": "predefined", "rcode": "NOERROR" }),
         ];
         if !direct_hosts.is_empty() {
@@ -946,7 +953,7 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         });
 
         rules.insert(1, json!({ "protocol": "dns", "action": "hijack-dns" }));
-        let mut bypass_rules = Vec::new();
+        let mut bypass_rules = vec![json!({ "domain_suffix": NCSI_DOMAINS, "outbound": "direct" })];
         if !bypass_cidrs.is_empty() {
             bypass_rules.push(json!({ "ip_cidr": bypass_cidrs, "outbound": "direct" }));
         }
@@ -1261,8 +1268,9 @@ mv -f '{target_path}.tmp' '{target_path}'
 if [ -d /etc/sysctl.d ]; then
   printf 'net.ipv4.conf.all.rp_filter = 2\nnet.ipv4.conf.default.rp_filter = 2\n' > /etc/sysctl.d/99-aether-vpn.conf
 fi
-echo 2 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
-echo 2 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true"#
+for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
+  echo 2 > "$f" 2>/dev/null || true
+done"#
     )
 }
 
@@ -1311,6 +1319,7 @@ mod tests {
             api_secret: "secret123",
         });
         assert_eq!(cfg.pointer("/inbounds/0/mtu").and_then(|v| v.as_u64()), Some(1400));
+        assert_eq!(cfg.pointer("/inbounds/0/address/0").and_then(|v| v.as_str()), Some("172.19.0.1/30"));
         assert_eq!(cfg.pointer("/outbounds/0/udp_fragment").and_then(|v| v.as_bool()), Some(true));
         assert_eq!(
             cfg.pointer("/experimental/clash_api/external_controller").and_then(|v| v.as_str()),
@@ -1318,6 +1327,13 @@ mod tests {
         );
         let rules = cfg.pointer("/route/rules").and_then(|v| v.as_array()).unwrap();
         assert!(rules.iter().any(|r| r.get("network").and_then(|v| v.as_str()) == Some("udp") && r.get("port").and_then(|v| v.as_u64()) == Some(443)));
+        assert!(rules.iter().any(|r| {
+            r.get("outbound").and_then(|v| v.as_str()) == Some("direct")
+                && r.get("domain_suffix")
+                    .and_then(|v| v.as_array())
+                    .map(|a| a.iter().any(|x| x.as_str() == Some("msftconnecttest.com")))
+                    .unwrap_or(false)
+        }));
     }
 
     #[test]

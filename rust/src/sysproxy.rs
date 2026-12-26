@@ -72,6 +72,10 @@ struct GnomeProxySnap {
     http_port: String,
     https_host: String,
     https_port: String,
+    #[serde(default)]
+    socks_host: String,
+    #[serde(default)]
+    socks_port: String,
     ignore_hosts: String,
 }
 
@@ -80,6 +84,12 @@ struct KdeProxySnap {
     proxy_type: String,
     http_proxy: String,
     https_proxy: String,
+    #[serde(default)]
+    socks_proxy: String,
+    #[serde(default)]
+    no_proxy_for: String,
+    #[serde(default)]
+    reversed_exception: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -445,12 +455,14 @@ async fn capture_proxy_snapshot_async() -> ProxySnapshot {
     {
         let (has_gs, has_k6, has_k5, has_kr6, has_kr5, _) = linux_proxy_tools();
         if has_gs {
-            let (mode, hh, hp, sh, sp, ign) = tokio::join!(
+            let (mode, hh, hp, sh, sp, skh, skp, ign) = tokio::join!(
                 try_cmd_async("gsettings", ["get", "org.gnome.system.proxy", "mode"]),
                 try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.http", "host"]),
                 try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.http", "port"]),
                 try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.https", "host"]),
                 try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.https", "port"]),
+                try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.socks", "host"]),
+                try_cmd_async("gsettings", ["get", "org.gnome.system.proxy.socks", "port"]),
                 try_cmd_async("gsettings", ["get", "org.gnome.system.proxy", "ignore-hosts"]),
             );
             if let Some(m) = mode {
@@ -460,32 +472,46 @@ async fn capture_proxy_snapshot_async() -> ProxySnapshot {
                     http_port: hp.unwrap_or_else(|| "0".into()),
                     https_host: strip_gsettings_quotes(&sh.unwrap_or_default()),
                     https_port: sp.unwrap_or_else(|| "0".into()),
+                    socks_host: strip_gsettings_quotes(&skh.unwrap_or_default()),
+                    socks_port: skp.unwrap_or_else(|| "0".into()),
                     ignore_hosts: ign.unwrap_or_default(),
                 });
             }
         }
         if has_k6 && has_kr6 {
-            let (pt, hp, sp) = tokio::join!(
+            let (pt, hp, sp, sk, np, rev) = tokio::join!(
                 try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]),
                 try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy"]),
                 try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy"]),
+                try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy"]),
+                try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor"]),
+                try_cmd_async("kreadconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException"]),
             );
             snap.kde6 = Some(KdeProxySnap {
                 proxy_type: pt.unwrap_or_else(|| "0".into()),
                 http_proxy: hp.unwrap_or_default(),
                 https_proxy: sp.unwrap_or_default(),
+                socks_proxy: sk.unwrap_or_default(),
+                no_proxy_for: np.unwrap_or_default(),
+                reversed_exception: rev.unwrap_or_default(),
             });
         }
         if has_k5 && has_kr5 {
-            let (pt, hp, sp) = tokio::join!(
+            let (pt, hp, sp, sk, np, rev) = tokio::join!(
                 try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType"]),
                 try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy"]),
                 try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy"]),
+                try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy"]),
+                try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor"]),
+                try_cmd_async("kreadconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException"]),
             );
             snap.kde5 = Some(KdeProxySnap {
                 proxy_type: pt.unwrap_or_else(|| "0".into()),
                 http_proxy: hp.unwrap_or_default(),
                 https_proxy: sp.unwrap_or_default(),
+                socks_proxy: sk.unwrap_or_default(),
+                no_proxy_for: np.unwrap_or_default(),
+                reversed_exception: rev.unwrap_or_default(),
             });
         }
     }
@@ -548,6 +574,12 @@ pub fn clear_system_proxy() {
                     if !g.https_port.is_empty() {
                         let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.https", "port", &g.https_port]);
                     }
+                    if !g.socks_host.is_empty() {
+                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.socks", "host", &g.socks_host]);
+                    }
+                    if !g.socks_port.is_empty() {
+                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.socks", "port", &g.socks_port]);
+                    }
                     if !g.ignore_hosts.is_empty() {
                         let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy", "ignore-hosts", &g.ignore_hosts]);
                     }
@@ -565,6 +597,9 @@ pub fn clear_system_proxy() {
                 if !is_self && !k.proxy_type.is_empty() {
                     let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]);
                     let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]);
+                    let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &k.socks_proxy]);
+                    let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", &k.no_proxy_for]);
+                    let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", &k.reversed_exception]);
                     let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", &k.proxy_type]);
                 } else {
                     let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
@@ -579,6 +614,9 @@ pub fn clear_system_proxy() {
                 if !is_self && !k.proxy_type.is_empty() {
                     let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]);
                     let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]);
+                    let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &k.socks_proxy]);
+                    let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", &k.no_proxy_for]);
+                    let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", &k.reversed_exception]);
                     let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", &k.proxy_type]);
                 } else {
                     let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]);
@@ -629,6 +667,8 @@ pub async fn apply_system_proxy_async() {
     let addr = format!("127.0.0.1:{LOCAL_PORT}");
     let port_s = LOCAL_PORT.to_string();
     let http_url = format!("http://{addr}");
+    let socks_url = format!("socks://{addr}");
+    const KDE_NO_PROXY: &str = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
     #[cfg(target_os = "linux")]
     {
         let (has_gs, has_k6, has_k5, _, _, has_dbus) = linux_proxy_tools();
@@ -639,6 +679,8 @@ pub async fn apply_system_proxy_async() {
                     try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "port", &port_s]),
                     try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "host", "127.0.0.1"]),
                     try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &port_s]),
+                    try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.socks", "host", "127.0.0.1"]),
+                    try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.socks", "port", &port_s]),
                     try_cmd_async(
                         "gsettings",
                         [
@@ -657,6 +699,9 @@ pub async fn apply_system_proxy_async() {
                 let _ = tokio::join!(
                     try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
                     try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
+                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_url]),
+                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", KDE_NO_PROXY]),
+                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", "false"]),
                 );
                 let _ = try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]).await;
             }
@@ -666,6 +711,9 @@ pub async fn apply_system_proxy_async() {
                 let _ = tokio::join!(
                     try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
                     try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
+                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_url]),
+                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", KDE_NO_PROXY]),
+                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", "false"]),
                 );
                 let _ = try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "1"]).await;
             }
@@ -684,11 +732,11 @@ pub async fn apply_system_proxy_async() {
         );
         let _ = try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"]).await;
         notify_wininet_proxy_changed();
-        let _ = (port_s, http_url);
+        let _ = (port_s, http_url, socks_url, KDE_NO_PROXY);
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (addr, port_s, http_url);
+        let _ = (addr, port_s, http_url, socks_url, KDE_NO_PROXY);
     }
 }
 
@@ -721,6 +769,12 @@ pub async fn clear_system_proxy_async() {
                     if !g.https_port.is_empty() {
                         let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &g.https_port]).await;
                     }
+                    if !g.socks_host.is_empty() {
+                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.socks", "host", &g.socks_host]).await;
+                    }
+                    if !g.socks_port.is_empty() {
+                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.socks", "port", &g.socks_port]).await;
+                    }
                     if !g.ignore_hosts.is_empty() {
                         let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", &g.ignore_hosts]).await;
                     }
@@ -740,6 +794,9 @@ pub async fn clear_system_proxy_async() {
                     let _ = tokio::join!(
                         try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]),
                         try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]),
+                        try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &k.socks_proxy]),
+                        try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", &k.no_proxy_for]),
+                        try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", &k.reversed_exception]),
                     );
                     let _ = try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", &k.proxy_type]).await;
                     return;
@@ -757,6 +814,9 @@ pub async fn clear_system_proxy_async() {
                     let _ = tokio::join!(
                         try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]),
                         try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]),
+                        try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &k.socks_proxy]),
+                        try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", &k.no_proxy_for]),
+                        try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", &k.reversed_exception]),
                     );
                     let _ = try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", &k.proxy_type]).await;
                     return;

@@ -618,6 +618,31 @@ impl CoreManager {
         Ok(staged)
     }
 
+    #[cfg(target_os = "linux")]
+    fn singbox_major_minor(path: &Path) -> Option<String> {
+        let out = Command::new(path).arg("version").output().ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let first = text.lines().next()?.trim();
+        let ver = first.strip_prefix("sing-box version ")?.trim();
+        let mut parts = ver.split('.');
+        let major = parts.next()?;
+        let minor = parts.next()?;
+        Some(format!("{major}.{minor}"))
+    }
+
+    #[cfg(target_os = "linux")]
+    fn is_safe_system_core(path: &Path) -> bool {
+        use std::os::unix::fs::MetadataExt;
+        let Ok(meta) = fs::metadata(path) else {
+            return false;
+        };
+        // Must be a regular file owned by root and not writable by group/others.
+        meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
+    }
+
     pub fn find_passwordless_tun_core() -> Option<PathBuf> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -628,14 +653,26 @@ impl CoreManager {
             let getcap = Self::find_getcap_bin()?;
             let bundled = Self::resolve_bin("aether-core");
             let bundled_hash = Self::sha256_file(&bundled);
-            for cand in [PathBuf::from(LINUX_SYSTEM_CORE), bundled] {
+            let bundled_mm = Self::singbox_major_minor(&bundled);
+            let sys_path = PathBuf::from(LINUX_SYSTEM_CORE);
+            for cand in [sys_path.clone(), bundled] {
                 if !cand.exists() {
                     continue;
                 }
-                if let Some(ref want) = bundled_hash {
-                    if Self::sha256_file(&cand).as_deref() != Some(want.as_str()) {
-                        continue;
-                    }
+                let hash_ok = bundled_hash
+                    .as_deref()
+                    .map(|want| Self::sha256_file(&cand).as_deref() == Some(want))
+                    .unwrap_or(false);
+                // If an existing root-owned `/usr/local/lib/aether/aether-core` already has the
+                // same sing-box major.minor series (e.g. 1.14.x), keep using it passwordlessly
+                // instead of nagging the user for a password on every AppImage rebuild/patch!
+                let compatible_sys = !hash_ok
+                    && cand == sys_path
+                    && Self::is_safe_system_core(&cand)
+                    && bundled_mm.is_some()
+                    && Self::singbox_major_minor(&cand) == bundled_mm;
+                if !hash_ok && !compatible_sys {
+                    continue;
                 }
                 if let Ok(out) = Command::new(&getcap).arg(&cand).output() {
                     let s = String::from_utf8_lossy(&out.stdout);
@@ -1629,7 +1666,42 @@ impl CoreManager {
                     if let Some(p) = pw {
                         core_bin = p;
                     } else if pk {
-                        use_pkexec = true;
+                        // One-time automatic passwordless TUN setup: ask for admin password ONCE
+                        // so every future connect, protocol switch, fallback, and disconnect uses
+                        // 0 passwords!
+                        self.emit(AppEvent::Status(self.status_payload(
+                            None,
+                            Some("Şifresiz TUN kuruluyor (yalnızca 1 kez)…".into()),
+                        )));
+                        let setup_res =
+                            tokio::task::spawn_blocking(Self::install_linux_passwordless_tun)
+                                .await
+                                .map_err(|e| e.to_string())
+                                .and_then(|r| r);
+                        if self.current_seq() != seq {
+                            return Err("iptal edildi".into());
+                        }
+                        match setup_res {
+                            Ok(true) => {
+                                self.invalidate_caps_cache();
+                                if let Some(p) = Self::find_passwordless_tun_core() {
+                                    core_bin = p;
+                                    use_pkexec = false;
+                                } else {
+                                    use_pkexec = true;
+                                }
+                            }
+                            Err(e) if e.contains("setcap") => {
+                                // System lacks libcap/setcap: fall back to single-shot pkexec
+                                use_pkexec = true;
+                            }
+                            Err(e) => {
+                                return Err(e);
+                            }
+                            Ok(false) => {
+                                use_pkexec = true;
+                            }
+                        }
                     } else {
                         return Err(
                             "NEED_ADMIN:TUN modu yönetici yetkisi ister (pkexec bulunamadı).".into(),
@@ -1644,12 +1716,14 @@ impl CoreManager {
             .ok()
             .flatten();
         let known_mitm = store.network.as_ref().map(|n| n.mitm).unwrap_or(false);
+        let max_attempts = if is_tun && use_pkexec { 1 } else { 3 };
         let candidates: Vec<Profile> = if transport.is_empty() || transport == "auto" {
             let list = fallback_candidates(&store, id, known_mitm);
             if list.is_empty() {
                 return Err("Düğüm yok".into());
             }
-            list.into_iter().take(3).collect()
+            // Never prompt pkexec password repeatedly across fallback attempts!
+            list.into_iter().take(max_attempts).collect()
         } else {
             vec![pick_profile(&store, id, transport, known_mitm)?.clone()]
         };

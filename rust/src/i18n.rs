@@ -143,6 +143,25 @@ pub struct Strings {
     pub logs_filter_hint: &'static str,
     // Platform hints
     pub proxy_linux_hint: &'static str,
+    // Updater (#7)
+    pub update_busy: &'static str,
+    pub update_tip: &'static str,
+    // Node Search, Favorites & QR (#9)
+    pub search_nodes_hint: &'static str,
+    pub fav_filter_tip: &'static str,
+    pub fav_add_tip: &'static str,
+    pub fav_rem_tip: &'static str,
+    pub qr_tip: &'static str,
+    pub qr_title: &'static str,
+    pub qr_hint: &'static str,
+    pub copy_uri: &'static str,
+    pub no_search_match: &'static str,
+    pub extra_subs_title: &'static str,
+    // Server Live Integration (#12)
+    pub server_warp_domains: &'static str,
+    pub server_warp_all: &'static str,
+    pub server_speed_limit: &'static str,
+    pub server_notice_label: &'static str,
 }
 
 pub const TR: Strings = Strings {
@@ -272,6 +291,22 @@ pub const TR: Strings = Strings {
     logs_clear: "Temizle",
     logs_filter_hint: "Loglarda ara…",
     proxy_linux_hint: "Linux'ta Flatpak/Firefox için TUN önerilir",
+    update_busy: "İndiriliyor…",
+    update_tip: "Yeni sürümü indir ve güncelle",
+    search_nodes_hint: "Düğüm ara…",
+    fav_filter_tip: "Sadece favorileri göster",
+    fav_add_tip: "Favorilere ekle",
+    fav_rem_tip: "Favorilerden çıkar",
+    qr_tip: "QR kod ile paylaş",
+    qr_title: "Mobil için QR Kod",
+    qr_hint: "v2rayNG, Hiddify veya Streisand ile okutun",
+    copy_uri: "Linki Kopyala",
+    no_search_match: "Aramayla eşleşen düğüm bulunamadı.",
+    extra_subs_title: "Ek Abonelikler",
+    server_warp_domains: "WARP Yayın Koruması",
+    server_warp_all: "WARP Tam Çıkış",
+    server_speed_limit: "Hız Limiti",
+    server_notice_label: "Sunucu Duyurusu",
 };
 
 pub const EN: Strings = Strings {
@@ -401,6 +436,22 @@ pub const EN: Strings = Strings {
     logs_clear: "Clear",
     logs_filter_hint: "Filter logs…",
     proxy_linux_hint: "TUN mode is recommended on Linux for Flatpak & Firefox",
+    update_busy: "Downloading…",
+    update_tip: "Download and install update",
+    search_nodes_hint: "Search nodes…",
+    fav_filter_tip: "Show favorites only",
+    fav_add_tip: "Add to favorites",
+    fav_rem_tip: "Remove from favorites",
+    qr_tip: "Share via QR code",
+    qr_title: "QR Code for Mobile",
+    qr_hint: "Scan with v2rayNG, Hiddify, or Streisand",
+    copy_uri: "Copy Link",
+    no_search_match: "No nodes match your search.",
+    extra_subs_title: "Extra Subscriptions",
+    server_warp_domains: "WARP Streaming",
+    server_warp_all: "WARP Full Exit",
+    server_speed_limit: "Speed Limit",
+    server_notice_label: "Server Notice",
 };
 
 pub fn strings(locale: &str) -> &'static Strings {

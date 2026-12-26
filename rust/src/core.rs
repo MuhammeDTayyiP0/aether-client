@@ -1,7 +1,7 @@
 use chrono::Utc;
 use rand::Rng;
 use sha2::{Digest, Sha256};
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 #[cfg(target_os = "linux")]
 use std::io::Read;
@@ -55,7 +55,10 @@ pub enum AppEvent {
     Vlist(VlistPayload),
     VlistError(String),
     ShowWindow,
+    ConnectFromTray,
     DisconnectFromTray,
+    ToggleTunFromTray,
+    SelectNodeFromTray(String),
     QuitApp,
 }
 
@@ -936,9 +939,15 @@ impl CoreManager {
 
     pub async fn pull_subscription(&self) -> Result<VlistPayload, String> {
         let st = load_store();
-        let sub = st
-            .subscription
-            .ok_or_else(|| "Abonelik kodu girilmedi".to_string())?;
+        let primary_sub = st.subscription.filter(|s| !s.url.trim().is_empty());
+        let extra_subs: Vec<_> = st
+            .extra_subscriptions
+            .into_iter()
+            .filter(|s| !s.url.trim().is_empty())
+            .collect();
+        if primary_sub.is_none() && extra_subs.is_empty() {
+            return Err("Abonelik kodu girilmedi".to_string());
+        }
         let (running, tun_active) = self
             .inner
             .lock()
@@ -958,24 +967,101 @@ impl CoreManager {
                 .ok()
                 .flatten()
         };
-        let (remote, sub_info, net_info) = pull_remote_subscription(
-            &sub.url,
-            uplink.as_ref(),
-            running,
-            skip_network_record,
-            app_version(),
-        )
-        .await?;
+
+        let mut merged_remote: Vec<Profile> = Vec::new();
+        let mut seen_ids: HashSet<String> = HashSet::new();
+        let mut primary_url_seen: Option<String> = None;
+        let mut sub_info = None;
+        let mut net_info = None;
+        let mut succeeded_any = false;
+        let mut last_extra_err: Option<String> = None;
+
+        if let Some(sub) = primary_sub {
+            primary_url_seen = Some(sub.url.clone());
+            let (remote, p_info, p_net) = pull_remote_subscription(
+                &sub.url,
+                uplink.as_ref(),
+                running,
+                skip_network_record,
+                app_version(),
+            )
+            .await?;
+            for p in remote {
+                if seen_ids.insert(p.id.clone()) {
+                    merged_remote.push(p);
+                }
+            }
+            sub_info = p_info;
+            net_info = p_net;
+            succeeded_any = true;
+        }
+
+        for extra in extra_subs {
+            if primary_url_seen.as_deref() == Some(extra.url.as_str()) {
+                continue;
+            }
+            match pull_remote_subscription(
+                &extra.url,
+                uplink.as_ref(),
+                running,
+                skip_network_record,
+                app_version(),
+            )
+            .await
+            {
+                Ok((extra_profiles, e_info, e_net)) => {
+                    succeeded_any = true;
+                    for p in extra_profiles {
+                        if seen_ids.insert(p.id.clone()) {
+                            merged_remote.push(p);
+                        }
+                    }
+                    if sub_info.is_none() {
+                        sub_info = e_info;
+                    }
+                    if net_info.is_none() {
+                        net_info = e_net;
+                    }
+                }
+                Err(e) => {
+                    let label = if extra.name.trim().is_empty() {
+                        mask_subscription(&extra.url)
+                    } else {
+                        extra.name.clone()
+                    };
+                    self.push_log("sub", &format!("ek abonelik alinamadi ({label}): {e}"));
+                    last_extra_err = Some(e);
+                }
+            }
+        }
+
+        if !succeeded_any {
+            return Err(last_extra_err.unwrap_or_else(|| "Abonelik alinamadi".to_string()));
+        }
 
         // Atomic read-modify-write so concurrent theme/proto/TUN edits are never clobbered.
         let fresh = update_store(|fresh| {
+            let has_any_sub =
+                fresh.subscription.is_some() || !fresh.extra_subscriptions.is_empty();
             let locals: Vec<Profile> = fresh
                 .profiles
                 .drain(..)
                 .filter(|p| p.source == "local")
                 .collect();
-            let mut merged = remote;
-            merged.extend(locals);
+            let mut merged = Vec::new();
+            let mut merged_ids: HashSet<String> = HashSet::new();
+            if has_any_sub {
+                for p in merged_remote {
+                    if merged_ids.insert(p.id.clone()) {
+                        merged.push(p);
+                    }
+                }
+            }
+            for p in locals {
+                if merged_ids.insert(p.id.clone()) {
+                    merged.push(p);
+                }
+            }
             fresh.profiles = merged;
             fresh.remote_at = Some(Utc::now().to_rfc3339());
             fresh.sub_info = sub_info;

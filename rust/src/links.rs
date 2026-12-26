@@ -953,6 +953,7 @@ pub fn make_profile(outbound: Value, name: String, source: &str, explicit_id: Op
             encrypted,
         },
         source: source.to_string(),
+        raw_uri: String::new(),
     }
 }
 
@@ -1044,11 +1045,114 @@ pub fn parse_sub_userinfo(header: &str) -> Option<SubInfo> {
         download: download.unwrap_or(0),
         total: total.unwrap_or(0),
         expire: expire.unwrap_or(0),
+        ..SubInfo::default()
     })
 }
 
+pub fn parse_aether_headers(headers: &HashMap<String, String>, info: &mut SubInfo) {
+    for (k, v) in headers {
+        let key = k.trim().to_ascii_lowercase();
+        let val = v.trim();
+        match key.as_str() {
+            "x-aether-speedlimit" => {
+                if let Some(n) = val.parse::<u64>().ok().or_else(|| {
+                    val.parse::<f64>()
+                        .ok()
+                        .filter(|f| f.is_finite() && *f >= 0.0)
+                        .map(|f| f.round() as u64)
+                }) {
+                    info.speed_limit_mbps = n;
+                }
+            }
+            "x-aether-warp" => {
+                let m = val.to_ascii_lowercase();
+                if matches!(m.as_str(), "off" | "domains" | "all" | "cloudflare") {
+                    info.warp_mode = m;
+                }
+            }
+            "x-aether-user" => {
+                if val.is_empty() {
+                    info.user_name.clear();
+                } else if let Ok(dec) = decode_base64_flexible(val) {
+                    info.user_name = dec.trim().to_string();
+                }
+            }
+            "x-aether-notice" => {
+                if val.is_empty() {
+                    info.notice.clear();
+                } else if let Ok(dec) = decode_base64_flexible(val) {
+                    info.notice = dec.trim().to_string();
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+pub fn parse_subscription_meta(body: &str) -> Option<SubInfo> {
+    let trimmed = body.trim_start_matches('\u{FEFF}').trim();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let j: Value = serde_json::from_str(trimmed).ok()?;
+    let has_usage = j.get("quotaGb").is_some()
+        || j.get("usedBytes").is_some()
+        || j.get("expiry").is_some();
+    let has_aether = j.get("speedLimitMbps").is_some()
+        || j.get("warpMode").is_some()
+        || j.get("notice").is_some()
+        || j.get("user").is_some();
+    if !has_usage && !has_aether {
+        return None;
+    }
+
+    let mut info = SubInfo::default();
+    if has_usage {
+        info.download = j.get("usedBytes").and_then(|v| v.as_u64()).unwrap_or(0);
+        let quota_gb = j.get("quotaGb").and_then(|v| v.as_f64()).unwrap_or(0.0);
+        info.total = (quota_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
+        info.expire = j
+            .get("expiry")
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+            .and_then(|d| {
+                chrono::DateTime::parse_from_rfc3339(d)
+                    .or_else(|_| {
+                        chrono::DateTime::parse_from_rfc3339(&format!("{d}T23:59:59+03:00"))
+                    })
+                    .ok()
+                    .map(|dt| dt.timestamp().max(0) as u64)
+            })
+            .unwrap_or(0);
+    }
+    if let Some(sp) = j.get("speedLimitMbps").and_then(|v| {
+        v.as_u64().or_else(|| {
+            v.as_f64()
+                .filter(|f| f.is_finite() && *f >= 0.0)
+                .map(|f| f.round() as u64)
+        })
+    }) {
+        info.speed_limit_mbps = sp;
+    }
+    if let Some(w) = j.get("warpMode").and_then(|v| v.as_str()) {
+        let m = w.trim().to_ascii_lowercase();
+        if matches!(m.as_str(), "off" | "domains" | "all" | "cloudflare") {
+            info.warp_mode = m;
+        }
+    }
+    if let Some(n) = j.get("notice").and_then(|v| v.as_str()) {
+        info.notice = n.trim().to_string();
+    }
+    if let Some(u) = j.get("user").and_then(|v| v.as_str()) {
+        info.user_name = u.trim().to_string();
+    }
+    Some(info)
+}
+
 fn extract_node_link(n: &Value) -> Option<&str> {
-    n.get("vless")
+    n.get("uri")
+        .or_else(|| n.get("link"))
+        .or_else(|| n.get("vless"))
         .or_else(|| n.get("trojan"))
         .or_else(|| n.get("vmess"))
         .or_else(|| n.get("ss"))
@@ -1106,7 +1210,8 @@ pub fn parse_subscription(text: &str) -> Result<Vec<Profile>, String> {
             continue;
         }
         if let Ok((name, ob)) = parse_link(s) {
-            let p = make_profile(ob, name, "remote", None);
+            let mut p = make_profile(ob, name, "remote", None);
+            p.raw_uri = s.to_string();
             if seen.insert(p.id.clone()) {
                 profiles.push(p);
             }
@@ -1935,8 +2040,61 @@ mod tests {
         assert_eq!(profiles[2].outbound.pointer("/transport/max_early_data").and_then(|v| v.as_u64()), Some(2048));
 
         let info = parse_sub_userinfo("upload=100; download=200; total=5000; expire=1800000000").unwrap();
-        assert_eq!(info, SubInfo { upload: 100, download: 200, total: 5000, expire: 1800000000 });
+        assert_eq!(info, SubInfo { upload: 100, download: 200, total: 5000, expire: 1800000000, ..SubInfo::default() });
         assert!(parse_sub_userinfo("").is_none());
+    }
+
+    #[test]
+    fn parses_aether_headers_json_meta_and_preserves_raw_uri() {
+        let mut headers = HashMap::new();
+        headers.insert("X-Aether-SpeedLimit".into(), "25".into());
+        headers.insert("X-Aether-Warp".into(), "domains".into());
+        headers.insert("X-Aether-User".into(), STANDARD.encode("Ahmet Yılmaz"));
+        headers.insert("X-Aether-Notice".into(), STANDARD.encode("Bakım bu gece 03:00'te"));
+
+        let mut info = SubInfo::default();
+        parse_aether_headers(&headers, &mut info);
+        assert_eq!(info.speed_limit_mbps, 25);
+        assert_eq!(info.warp_mode, "domains");
+        assert_eq!(info.user_name, "Ahmet Yılmaz");
+        assert_eq!(info.notice, "Bakım bu gece 03:00'te");
+
+        // JSON subscription meta + raw_uri preservation (links & nodes.uri)
+        let uri1 = format!("vless://{UUID}@{D}:443?encryption=none&type=ws&host={D}&path=%2Fp&security=tls&sni={D}#WS1");
+        let uri2 = format!("trojan://pass123@{D}:443?security=tls&sni={D}#TR1");
+        let json_sub = serde_json::json!({
+            "user": "Ayşe",
+            "quotaGb": 50,
+            "usedBytes": 123456,
+            "expiry": "2027-01-15",
+            "speedLimitMbps": 15,
+            "warpMode": "all",
+            "notice": "Hoş geldiniz",
+            "links": [uri1, uri2]
+        })
+        .to_string();
+        let meta = parse_subscription_meta(&json_sub).expect("meta ok");
+        assert_eq!(meta.user_name, "Ayşe");
+        assert_eq!(meta.download, 123456);
+        assert_eq!(meta.total, 50 * 1024 * 1024 * 1024);
+        assert!(meta.expire > 0);
+        assert_eq!(meta.speed_limit_mbps, 15);
+        assert_eq!(meta.warp_mode, "all");
+        assert_eq!(meta.notice, "Hoş geldiniz");
+
+        let profs = parse_subscription(&json_sub).expect("parse ok");
+        assert_eq!(profs.len(), 2);
+        assert_eq!(profs[0].raw_uri, uri1);
+        assert_eq!(profs[1].raw_uri, uri2);
+
+        // Also test JSON nodes with `uri` field
+        let json_nodes = serde_json::json!({
+            "nodes": [{ "name": "Node 1", "uri": uri1 }]
+        })
+        .to_string();
+        let node_profs = parse_subscription(&json_nodes).expect("nodes uri parse ok");
+        assert_eq!(node_profs.len(), 1);
+        assert_eq!(node_profs[0].raw_uri, uri1);
     }
 
     #[test]

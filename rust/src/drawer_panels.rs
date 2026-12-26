@@ -1,11 +1,12 @@
 use egui::{
-    Align, Color32, CornerRadius, CursorIcon, Id, Key, Layout, Pos2, Rect, RichText, Sense,
-    StrokeKind, TextEdit, Ui, Vec2,
+    Align, Color32, CornerRadius, CursorIcon, Id, Key, Layout, Mesh, Pos2, Rect, RichText, Sense,
+    Shape, StrokeKind, TextEdit, Ui, Vec2,
 };
 
 use crate::i18n::Strings;
-use crate::models::{DiagnosticReport, VpnSettings};
+use crate::models::{DiagnosticReport, SubInfo, Subscription, VpnSettings};
 use crate::spring::{blend_tint, lerp_color, with_alpha};
+use crate::store::mask_subscription;
 use crate::style::{
     font_mono, font_reg, font_semi, ghost_btn, layout_single_line_ellipsis, paint_top_specular,
     pill_btn, seg_btn, st, toggle_switch, Palette,
@@ -32,6 +33,9 @@ pub enum DrawerAction {
     RunDiagnostics,
     CopyLogs,
     ClearLogs,
+    ToggleFavorite(String),
+    ShowQr(String),
+    RemoveExtraSub(usize),
 }
 
 /// Clean 3-column matte-velvet segmented tab bar (`Nodes (N)` | `Settings` | `Logs`).
@@ -294,6 +298,425 @@ pub fn draw_node_row_ping_badge(
     );
 
     pill_w + 6.0
+}
+
+/// Sleek compact search bar (`28px` height) with clear `×` button and favorites-only star filter chip.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_nodes_search_bar(
+    ui: &mut Ui,
+    width: f32,
+    search_query: &mut String,
+    only_favorites: &mut bool,
+    fav_count: usize,
+    pal: &Palette,
+    t: &Strings,
+) {
+    let row_w = width.max(140.0);
+    let row_h = 28.0;
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+
+    // Compute right-aligned star filter chip width
+    let count_str = if fav_count > 0 {
+        Some(fav_count.to_string())
+    } else {
+        None
+    };
+    let count_gal = count_str
+        .as_ref()
+        .map(|s| ui.painter().layout_no_wrap(s.clone(), font_semi(10.5), pal.text));
+    let chip_w = match &count_gal {
+        Some(g) => (26.0 + g.size().x + 6.0).max(40.0),
+        None => 30.0,
+    };
+    let gap = 6.0;
+    let input_w = (row_w - chip_w - gap).max(80.0);
+
+    let input_rect = Rect::from_min_size(bar_rect.min, Vec2::new(input_w, row_h));
+    let chip_rect = Rect::from_min_size(
+        Pos2::new(input_rect.right() + gap, bar_rect.top()),
+        Vec2::new(chip_w, row_h),
+    );
+
+    // 1. Search input shell + frameless TextEdit + clear button
+    let clear_w = if search_query.is_empty() { 0.0 } else { 22.0 };
+    let icon_pad = 24.0;
+    let te_rect = Rect::from_min_max(
+        Pos2::new(input_rect.left() + icon_pad, input_rect.top() + 3.0),
+        Pos2::new((input_rect.right() - clear_w - 6.0).max(input_rect.left() + icon_pad + 20.0), input_rect.bottom() - 3.0),
+    );
+
+    // Paint search box background before TextEdit so text sits crisply on top
+    {
+        let p = ui.painter();
+        p.rect_filled(input_rect, CornerRadius::same(11), pal.well);
+        p.rect_stroke(input_rect, CornerRadius::same(11), st(1.0, pal.border), StrokeKind::Inside);
+
+        // Minimalist vector magnifying glass on the left
+        let lc = Pos2::new(input_rect.left() + 12.0, input_rect.center().y - 0.8);
+        let glass_col = if search_query.is_empty() { pal.muted } else { pal.sub };
+        p.circle_stroke(lc, 3.8, st(1.25, glass_col));
+        p.line_segment(
+            [lc + Vec2::new(2.7, 2.7), lc + Vec2::new(5.4, 5.4)],
+            st(1.35, glass_col),
+        );
+    }
+
+    let mut te_ui = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(te_rect)
+            .layout(Layout::left_to_right(Align::Center)),
+    );
+    let te_resp = te_ui.add(
+        TextEdit::singleline(search_query)
+            .id(Id::new("nodes_search_input"))
+            .frame(false)
+            .desired_width(te_rect.width())
+            .font(font_reg(11.2))
+            .text_color(pal.text)
+            .hint_text(
+                RichText::new(t.search_nodes_hint)
+                    .font(font_reg(11.0))
+                    .color(pal.muted),
+            ),
+    );
+    if te_resp.has_focus() {
+        ui.painter().rect_stroke(
+            input_rect,
+            CornerRadius::same(11),
+            st(1.0, with_alpha(pal.accent, if pal.light > 0.5 { 135 } else { 120 })),
+            StrokeKind::Inside,
+        );
+    }
+
+    if !search_query.is_empty() {
+        let clr_rect = Rect::from_min_size(
+            Pos2::new(input_rect.right() - 22.0, input_rect.center().y - 10.0),
+            Vec2::splat(20.0),
+        );
+        let clr_resp = ui.interact(clr_rect, Id::new("nodes_search_clear_btn"), Sense::click());
+        if clr_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter().circle_filled(clr_rect.center(), 8.5, pal.well_hover);
+        }
+        let c = clr_rect.center();
+        let xcol = if clr_resp.hovered() { pal.text } else { pal.muted };
+        ui.painter()
+            .line_segment([c + Vec2::new(-3.0, -3.0), c + Vec2::new(3.0, 3.0)], st(1.3, xcol));
+        ui.painter()
+            .line_segment([c + Vec2::new(3.0, -3.0), c + Vec2::new(-3.0, 3.0)], st(1.3, xcol));
+        if clr_resp.clicked() {
+            search_query.clear();
+        }
+    }
+
+    // 2. Right star filter chip
+    let chip_resp = ui
+        .interact(chip_rect, Id::new("nodes_fav_filter_chip"), Sense::click())
+        .on_hover_text(t.fav_filter_tip);
+    if chip_resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if chip_resp.clicked() {
+        *only_favorites = !*only_favorites;
+    }
+
+    let active = *only_favorites;
+    let (chip_bg, chip_bd, star_col, txt_col) = if active {
+        (
+            blend_tint(pal.well, pal.warn, if pal.light > 0.5 { 0.14 } else { 0.18 }),
+            with_alpha(pal.warn, if pal.light > 0.5 { 120 } else { 110 }),
+            pal.warn,
+            pal.warn,
+        )
+    } else if chip_resp.hovered() {
+        (pal.well_hover, pal.border_strong, pal.warn, pal.text)
+    } else {
+        (pal.well, pal.border, pal.muted, pal.sub)
+    };
+
+    let p = ui.painter();
+    p.rect_filled(chip_rect, CornerRadius::same(11), chip_bg);
+    p.rect_stroke(chip_rect, CornerRadius::same(11), st(1.0, chip_bd), StrokeKind::Inside);
+
+    if let Some(cnt_str) = count_str {
+        let gal = p.layout_no_wrap(cnt_str, font_semi(10.5), txt_col);
+        let total_w = 11.0 + 4.0 + gal.size().x;
+        let start_x = chip_rect.center().x - total_w * 0.5;
+        paint_vector_star(
+            p,
+            Pos2::new(start_x + 5.5, chip_rect.center().y),
+            5.2,
+            2.25,
+            active,
+            star_col,
+        );
+        p.galley(
+            Pos2::new(start_x + 14.5, chip_rect.center().y - gal.size().y * 0.5),
+            gal,
+            txt_col,
+        );
+    } else {
+        paint_vector_star(p, chip_rect.center(), 5.5, 2.35, active, star_col);
+    }
+}
+
+/// Crisp vector 5-point favorite star button (`22x22` hit rect) — zero emoji font glitches.
+pub fn draw_star_btn(
+    ui: &mut Ui,
+    id: Id,
+    is_fav: bool,
+    pal: &Palette,
+    tip: &str,
+) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_text(tip);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        let hover_bg = if is_fav {
+            with_alpha(pal.warn, if pal.light > 0.5 { 28 } else { 26 })
+        } else {
+            pal.well_hover
+        };
+        ui.painter().circle_filled(rect.center(), 10.0, hover_bg);
+    }
+    let col = if is_fav || resp.hovered() {
+        pal.warn
+    } else {
+        pal.muted
+    };
+    paint_vector_star(ui.painter(), rect.center(), 6.0, 2.55, is_fav, col);
+    resp
+}
+
+/// Crisp minimalist vector 2x2 QR finder glyph button (`22x22` hit rect).
+pub fn draw_qr_btn(ui: &mut Ui, id: Id, pal: &Palette, tip: &str) -> egui::Response {
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+    let resp = ui.interact(rect, id, Sense::click()).on_hover_text(tip);
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        ui.painter().circle_filled(rect.center(), 10.0, pal.well_hover);
+    }
+    let col = if resp.hovered() { pal.accent } else { pal.muted };
+    let p = ui.painter();
+    let c = rect.center();
+    let finder = 4.4_f32;
+    let gap = 1.6_f32;
+    let half = finder + gap * 0.5;
+    let tl = Pos2::new(c.x - half, c.y - half);
+
+    // Top-left finder
+    let r_tl = Rect::from_min_size(tl, Vec2::splat(finder));
+    p.rect_stroke(r_tl, CornerRadius::same(1), st(1.2, col), StrokeKind::Middle);
+    p.rect_filled(Rect::from_center_size(r_tl.center(), Vec2::splat(1.5)), CornerRadius::ZERO, col);
+
+    // Top-right finder
+    let r_tr = Rect::from_min_size(Pos2::new(tl.x + finder + gap, tl.y), Vec2::splat(finder));
+    p.rect_stroke(r_tr, CornerRadius::same(1), st(1.2, col), StrokeKind::Middle);
+
+    // Bottom-left finder
+    let r_bl = Rect::from_min_size(Pos2::new(tl.x, tl.y + finder + gap), Vec2::splat(finder));
+    p.rect_stroke(r_bl, CornerRadius::same(1), st(1.2, col), StrokeKind::Middle);
+
+    // Bottom-right data modules
+    let br_x = tl.x + finder + gap;
+    let br_y = tl.y + finder + gap;
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(br_x, br_y), Vec2::splat(1.8)),
+        CornerRadius::ZERO,
+        col,
+    );
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(br_x + 2.5, br_y + 2.5), Vec2::splat(1.9)),
+        CornerRadius::ZERO,
+        col,
+    );
+    p.rect_filled(
+        Rect::from_min_size(Pos2::new(br_x + 2.6, br_y), Vec2::splat(1.6)),
+        CornerRadius::ZERO,
+        with_alpha(col, 195),
+    );
+    resp
+}
+
+/// Renders calm server-provided metadata pills (WARP mode, Speed Limit) and admin notice card.
+/// Renders nothing (allocates zero space) when none of these fields are populated.
+pub fn draw_server_meta_badges(
+    ui: &mut Ui,
+    width: f32,
+    info: &SubInfo,
+    pal: &Palette,
+    t: &Strings,
+) {
+    let warp_label = match info.warp_mode.trim().to_ascii_lowercase().as_str() {
+        "domains" => Some(t.server_warp_domains),
+        "all" => Some(t.server_warp_all),
+        _ => None,
+    };
+    let has_speed = info.speed_limit_mbps > 0;
+    let notice = info.notice.trim();
+    let has_notice = !notice.is_empty();
+
+    if warp_label.is_none() && !has_speed && !has_notice {
+        return;
+    }
+
+    let box_w = width.max(120.0);
+
+    if warp_label.is_some() || has_speed {
+        ui.allocate_ui(Vec2::new(box_w, 0.0), |ui| {
+            ui.set_width(box_w);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+
+                if let Some(lbl) = warp_label {
+                    let bg = with_alpha(pal.c1, if pal.light > 0.5 { 30 } else { 24 });
+                    let bd = with_alpha(pal.c1, if pal.light > 0.5 { 95 } else { 75 });
+                    let fg = if pal.light > 0.5 { pal.text } else { pal.c1 };
+                    meta_badge_pill(ui, lbl, Some(pal.c1), bg, bd, fg);
+                }
+
+                if has_speed {
+                    let lbl = format!("{}: {} Mbps", t.server_speed_limit, info.speed_limit_mbps);
+                    let bg = with_alpha(pal.warn, if pal.light > 0.5 { 26 } else { 22 });
+                    let bd = with_alpha(pal.warn, if pal.light > 0.5 { 88 } else { 72 });
+                    meta_badge_pill(ui, &lbl, None, bg, bd, pal.warn);
+                }
+            });
+        });
+    }
+
+    if has_notice {
+        if warp_label.is_some() || has_speed {
+            ui.add_space(6.0);
+        }
+        let inner_w = (box_w - 24.0).max(90.0);
+        let resp = egui::Frame::NONE
+            .fill(pal.well)
+            .stroke(st(1.0, pal.border))
+            .corner_radius(CornerRadius::same(11))
+            .inner_margin(egui::Margin {
+                left: 14,
+                right: 10,
+                top: 8,
+                bottom: 8,
+            })
+            .show(ui, |ui| {
+                ui.set_width(inner_w);
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.spacing_mut().item_spacing.y = 2.5;
+                ui.label(
+                    RichText::new(t.server_notice_label)
+                        .font(font_semi(9.8))
+                        .color(pal.accent),
+                );
+                ui.label(
+                    RichText::new(notice)
+                        .font(font_reg(11.0))
+                        .color(pal.sub),
+                );
+            });
+
+        // Subtle vertical accent bar along the left inner edge
+        let r = resp.response.rect;
+        if r.height() > 14.0 {
+            let bar = Rect::from_min_max(
+                Pos2::new(r.left() + 5.0, r.top() + 7.0),
+                Pos2::new(r.left() + 7.5, r.bottom() - 7.0),
+            );
+            ui.painter().rect_filled(
+                bar,
+                CornerRadius::same(2),
+                with_alpha(pal.accent, if pal.light > 0.5 { 205 } else { 185 }),
+            );
+        }
+    }
+}
+
+/// Compact list of extra subscriptions with masked host/label and `×` remove action.
+/// Renders nothing when `subs` is empty.
+pub fn draw_extra_subs_list(
+    ui: &mut Ui,
+    width: f32,
+    subs: &[Subscription],
+    pal: &Palette,
+    t: &Strings,
+    actions: &mut Vec<DrawerAction>,
+) {
+    if subs.is_empty() {
+        return;
+    }
+
+    let box_w = width.max(120.0);
+    ui.label(
+        RichText::new(format!("{} ({})", t.extra_subs_title, subs.len()))
+            .font(font_semi(10.0))
+            .color(pal.muted),
+    );
+    ui.add_space(4.0);
+
+    for (idx, sub) in subs.iter().enumerate() {
+        let (row_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, 28.0), Sense::hover());
+        let p = ui.painter();
+        p.rect_filled(row_rect, CornerRadius::same(10), pal.well);
+        p.rect_stroke(row_rect, CornerRadius::same(10), st(1.0, pal.border), StrokeKind::Inside);
+
+        // Subtle indicator dot
+        p.circle_filled(
+            Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
+            2.5,
+            with_alpha(pal.accent, 185),
+        );
+
+        let masked = mask_subscription(&sub.url);
+        let display = if !sub.name.trim().is_empty() {
+            format!("{} · {}", sub.name.trim(), masked)
+        } else {
+            masked
+        };
+        let max_txt_w = (row_rect.width() - 46.0).max(40.0);
+        let gal = layout_single_line_ellipsis(
+            p,
+            &display,
+            if !sub.name.trim().is_empty() {
+                font_reg(10.8)
+            } else {
+                font_mono(10.2)
+            },
+            pal.sub,
+            max_txt_w,
+        );
+        p.galley(
+            Pos2::new(row_rect.left() + 18.0, row_rect.center().y - gal.size().y * 0.5),
+            gal,
+            pal.sub,
+        );
+
+        // Right remove button (`×`)
+        let x_rect = Rect::from_min_size(
+            Pos2::new(row_rect.right() - 24.0, row_rect.center().y - 10.0),
+            Vec2::splat(20.0),
+        );
+        let x_resp = ui
+            .interact(x_rect, Id::new(("extra_sub_remove", idx)), Sense::click())
+            .on_hover_text(t.clear_sub);
+        if x_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            ui.painter().circle_filled(x_rect.center(), 9.0, pal.err_bg);
+        }
+        let c = x_rect.center();
+        let xcol = if x_resp.hovered() { pal.err } else { pal.muted };
+        ui.painter()
+            .line_segment([c + Vec2::new(-3.2, -3.2), c + Vec2::new(3.2, 3.2)], st(1.35, xcol));
+        ui.painter()
+            .line_segment([c + Vec2::new(3.2, -3.2), c + Vec2::new(-3.2, 3.2)], st(1.35, xcol));
+        if x_resp.clicked() {
+            actions.push(DrawerAction::RemoveExtraSub(idx));
+        }
+
+        if idx + 1 < subs.len() {
+            ui.add_space(4.0);
+        }
+    }
 }
 
 /// Scrollable Settings tab: Routing, DNS & Privacy, Connection & System, and Network Recovery.
@@ -1110,4 +1533,65 @@ fn log_line_color(line: &str, pal: &Palette) -> Color32 {
     } else {
         pal.sub
     }
+}
+
+fn paint_vector_star(
+    painter: &egui::Painter,
+    center: Pos2,
+    outer_r: f32,
+    inner_r: f32,
+    filled: bool,
+    col: Color32,
+) {
+    let mut pts = Vec::with_capacity(11);
+    for i in 0..10 {
+        let a = -std::f32::consts::FRAC_PI_2 + i as f32 * (std::f32::consts::TAU / 10.0);
+        let r = if i % 2 == 0 { outer_r } else { inner_r };
+        pts.push(Pos2::new(center.x + a.cos() * r, center.y + a.sin() * r));
+    }
+
+    if filled {
+        // Regular 5-point star is strictly star-shaped from center -> exact triangle fan mesh
+        let mut mesh = Mesh::default();
+        mesh.colored_vertex(center, col);
+        for &pt in &pts {
+            mesh.colored_vertex(pt, col);
+        }
+        for i in 0..10u32 {
+            let next = if i == 9 { 1 } else { i + 2 };
+            mesh.add_triangle(0, i + 1, next);
+        }
+        painter.add(Shape::mesh(mesh));
+    }
+
+    pts.push(pts[0]);
+    painter.add(Shape::line(pts, st(if filled { 0.85 } else { 1.25 }, col)));
+}
+
+fn meta_badge_pill(
+    ui: &mut Ui,
+    label: &str,
+    dot_col: Option<Color32>,
+    bg: Color32,
+    border: Color32,
+    fg: Color32,
+) {
+    let gal = ui.painter().layout_no_wrap(label.into(), font_semi(10.2), fg);
+    let dot_pad = if dot_col.is_some() { 10.0 } else { 0.0 };
+    let size = Vec2::new(gal.size().x + 16.0 + dot_pad, 20.0);
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let p = ui.painter();
+    p.rect_filled(rect, CornerRadius::same(10), bg);
+    p.rect_stroke(rect, CornerRadius::same(10), st(1.0, border), StrokeKind::Inside);
+
+    let mut x = rect.left() + 8.0;
+    if let Some(dc) = dot_col {
+        p.circle_filled(Pos2::new(x + 2.6, rect.center().y), 2.6, dc);
+        x += dot_pad;
+    }
+    p.galley(
+        Pos2::new(x, rect.center().y - gal.size().y * 0.5),
+        gal,
+        fg,
+    );
 }

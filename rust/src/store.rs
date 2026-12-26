@@ -119,6 +119,9 @@ pub fn migrate_store(mut store: Store) -> Store {
     if let Some(ref mut sub) = store.subscription {
         sub.url = migrate_subscription_url(&sub.url, DEFAULT_SERVER, LEGACY_SERVERS);
     }
+    for sub in &mut store.extra_subscriptions {
+        sub.url = migrate_subscription_url(&sub.url, DEFAULT_SERVER, LEGACY_SERVERS);
+    }
     if let Some(ref net) = store.network {
         if LEGACY_SERVERS
             .iter()
@@ -127,10 +130,13 @@ pub fn migrate_store(mut store: Store) -> Store {
             store.network = None;
         }
     }
-    let has_sub = store.subscription.is_some();
+    let has_sub = store.subscription.is_some() || !store.extra_subscriptions.is_empty();
     store
         .profiles
         .retain(|p| p.source == "local" || has_sub);
+    store
+        .favorites
+        .retain(|fid| store.profiles.iter().any(|p| &p.id == fid));
     if !matches!(
         store.settings.routing_mode.as_str(),
         "global" | "smart_tr" | "bypass"

@@ -15,7 +15,10 @@ use tokio_rustls::TlsConnector;
 use url::Url;
 use x509_parser::prelude::FromDer;
 
-use crate::links::{is_reality, parse_ip, parse_sub_userinfo, parse_subscription};
+use crate::links::{
+    is_reality, parse_aether_headers, parse_ip, parse_sub_userinfo, parse_subscription,
+    parse_subscription_meta,
+};
 use crate::models::{
     DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, SubInfo, UplinkProxy,
     DEFAULT_SERVER, LEGACY_SERVERS, LOCAL_PORT, SUB_MIRRORS,
@@ -575,38 +578,63 @@ pub fn subscription_candidates(raw_url: &str) -> Result<Vec<String>, String> {
 }
 
 pub fn extract_sub_info(headers: &HashMap<String, String>, body: &str) -> Option<SubInfo> {
-    if let Some(h) = headers.get("subscription-userinfo") {
-        if let Some(info) = parse_sub_userinfo(h) {
-            return Some(info);
+    let mut info = SubInfo::default();
+    let mut has_any = false;
+    let mut has_userinfo_hdr = false;
+
+    if let Some((_, h)) = headers
+        .iter()
+        .find(|(k, _)| k.trim().eq_ignore_ascii_case("subscription-userinfo"))
+    {
+        if let Some(ui) = parse_sub_userinfo(h) {
+            info.upload = ui.upload;
+            info.download = ui.download;
+            info.total = ui.total;
+            info.expire = ui.expire;
+            has_any = true;
+            has_userinfo_hdr = true;
         }
     }
-    if let Ok(j) = serde_json::from_str::<serde_json::Value>(body) {
-        if j.get("quotaGb").is_some() || j.get("usedBytes").is_some() || j.get("expiry").is_some() {
-            let used = j.get("usedBytes").and_then(|v| v.as_u64()).unwrap_or(0);
-            let quota_gb = j.get("quotaGb").and_then(|v| v.as_f64()).unwrap_or(0.0);
-            let total = (quota_gb.max(0.0) * 1024.0 * 1024.0 * 1024.0) as u64;
-            let expire = j
-                .get("expiry")
-                .and_then(|v| v.as_str())
-                .filter(|s| !s.is_empty())
-                .and_then(|d| {
-                    chrono::DateTime::parse_from_rfc3339(d)
-                        .or_else(|_| {
-                            chrono::DateTime::parse_from_rfc3339(&format!("{d}T23:59:59+03:00"))
-                        })
-                        .ok()
-                        .map(|dt| dt.timestamp().max(0) as u64)
-                })
-                .unwrap_or(0);
-            return Some(SubInfo {
-                upload: 0,
-                download: used,
-                total,
-                expire,
-            });
+
+    if let Some(jm) = parse_subscription_meta(body) {
+        if !has_userinfo_hdr {
+            info.upload = jm.upload;
+            info.download = jm.download;
+            info.total = jm.total;
+            info.expire = jm.expire;
         }
+        if jm.speed_limit_mbps > 0 {
+            info.speed_limit_mbps = jm.speed_limit_mbps;
+        }
+        if !jm.warp_mode.is_empty() {
+            info.warp_mode = jm.warp_mode;
+        }
+        if !jm.notice.is_empty() {
+            info.notice = jm.notice;
+        }
+        if !jm.user_name.is_empty() {
+            info.user_name = jm.user_name;
+        }
+        has_any = true;
     }
-    None
+
+    let has_aether_hdr = headers.keys().any(|k| {
+        let low = k.trim().to_ascii_lowercase();
+        matches!(
+            low.as_str(),
+            "x-aether-speedlimit" | "x-aether-warp" | "x-aether-user" | "x-aether-notice"
+        )
+    });
+    if has_aether_hdr {
+        parse_aether_headers(headers, &mut info);
+        has_any = true;
+    }
+
+    if has_any || info != SubInfo::default() {
+        Some(info)
+    } else {
+        None
+    }
 }
 
 pub async fn pull_remote_subscription(
@@ -1341,5 +1369,40 @@ mod tests {
         assert_eq!(g2.ip, "198.51.100.9");
         assert_eq!(g2.country_code, "NL");
         assert_eq!(g2.isp, "DigitalOcean");
+    }
+
+    #[test]
+    fn extract_sub_info_merges_userinfo_aether_headers_and_json() {
+        use base64::engine::general_purpose::STANDARD;
+        use base64::Engine;
+
+        // X-Aether-* headers without Subscription-Userinfo
+        let mut h_only = HashMap::new();
+        h_only.insert("x-aether-speedlimit".into(), "10".into());
+        h_only.insert("x-aether-warp".into(), "all".into());
+        h_only.insert("x-aether-user".into(), STANDARD.encode("Mehmet"));
+        h_only.insert("x-aether-notice".into(), STANDARD.encode("Duyuru testi"));
+        let info = extract_sub_info(&h_only, "plain-body").expect("aether headers create SubInfo");
+        assert_eq!(info.speed_limit_mbps, 10);
+        assert_eq!(info.warp_mode, "all");
+        assert_eq!(info.user_name, "Mehmet");
+        assert_eq!(info.notice, "Duyuru testi");
+
+        // Subscription-Userinfo + JSON fields fallback
+        let mut h_ui = HashMap::new();
+        h_ui.insert(
+            "subscription-userinfo".into(),
+            "upload=10; download=20; total=300; expire=1900000000".into(),
+        );
+        let body = r#"{"user":"Ali","speedLimitMbps":5,"warpMode":"domains","notice":"Planli bakim"}"#;
+        let merged = extract_sub_info(&h_ui, body).expect("merged info");
+        assert_eq!(merged.upload, 10);
+        assert_eq!(merged.download, 20);
+        assert_eq!(merged.total, 300);
+        assert_eq!(merged.expire, 1900000000);
+        assert_eq!(merged.user_name, "Ali");
+        assert_eq!(merged.speed_limit_mbps, 5);
+        assert_eq!(merged.warp_mode, "domains");
+        assert_eq!(merged.notice, "Planli bakim");
     }
 }

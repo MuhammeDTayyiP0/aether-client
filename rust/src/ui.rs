@@ -10,8 +10,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::{app_version, AppEvent, CoreManager};
 use crate::drawer_panels::{
-    draw_drawer_tabs, draw_logs_panel, draw_node_row_ping_badge, draw_nodes_toolbar,
-    draw_settings_panel, DrawerAction, DrawerTab,
+    draw_drawer_tabs, draw_extra_subs_list, draw_logs_panel, draw_node_row_ping_badge,
+    draw_nodes_search_bar, draw_nodes_toolbar, draw_qr_btn, draw_server_meta_badges,
+    draw_settings_panel, draw_star_btn, DrawerAction, DrawerTab,
 };
 use crate::i18n::{mitm_desc, proto_index, proto_shift, strings, PROTO_ORDER};
 use crate::links::{
@@ -20,8 +21,10 @@ use crate::links::{
 };
 use crate::models::{
     DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, StatusPayload, SubInfo,
-    Subscription, SystemProxyInfo, VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
+    Subscription, SystemProxyInfo, UpdateInfo, VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
+    LOCAL_PORT,
 };
+use crate::qr::{draw_qr_modal, profile_to_share_uri, QrModalAction};
 use crate::shader::{GpuShaders, PebbleUniforms, SilkUniforms};
 use crate::spring::{
     blend_tint, exp_smooth, lerp_color, rgb_to_color32, smooth_rgb, with_alpha, Spring,
@@ -40,7 +43,8 @@ use crate::style::{
 use crate::sysproxy::{
     clear_system_proxy_async, is_autostart_enabled, launch_isolated_browser, set_autostart,
 };
-use crate::tray::{spawn_tray, TrayGuard};
+use crate::tray::{spawn_tray, TrayGuard, TraySnapshot};
+use crate::updater::{apply_update, check_for_update};
 
 const HIST_LEN: usize = 36;
 
@@ -59,6 +63,9 @@ enum UiResult {
     DiagDone(DiagnosticReport),
     RepairDone(String),
     AutostartErr(String),
+    UpdateChecked(Option<UpdateInfo>),
+    UpdateApplied(Result<String, String>),
+    ExtraSubRemoved(Vec<Profile>, Vec<Subscription>),
 }
 
 pub struct AetherApp {
@@ -93,6 +100,8 @@ pub struct AetherApp {
     network: Option<NetworkInfo>,
     system_proxy: SystemProxyInfo,
     subscription: String,
+    extra_subscriptions: Vec<Subscription>,
+    favorites: Vec<String>,
     sub_info: Option<SubInfo>,
     remote_at: Option<String>,
     settings: VpnSettings,
@@ -101,9 +110,18 @@ pub struct AetherApp {
     error_need_admin: bool,
     toggle_seq: u64,
 
+    // Auto-updater state (#7)
+    update_info: Option<UpdateInfo>,
+    updating: bool,
+    update_status: Option<(String, Instant)>,
+
     // UI transient state
     drawer_open: bool,
     drawer_tab: DrawerTab,
+    node_search: String,
+    only_favorites: bool,
+    qr_modal: Option<(String, String)>,
+    qr_copied_until: Option<Instant>,
     import_open: bool,
     import_text: String,
     importing: bool,
@@ -248,9 +266,11 @@ impl AetherApp {
         let proto_idx = proto_index(&store.selected_proto) as f32;
         let tun_mode = store.tun_mode;
 
-        // Background startup: reap orphaned cores from prior crashes, clean stale proxy, warm TLS/caps, refresh sub
+        // Background startup: reap orphaned cores from prior crashes, clean stale proxy, warm TLS/caps, refresh sub, check updates
         let mgr_bg = mgr.clone();
-        let has_sub = store.subscription.is_some();
+        let has_sub = store.subscription.is_some() || !store.extra_subscriptions.is_empty();
+        let res_tx_upd = res_tx.clone();
+        let ctx_upd = cc.egui_ctx.clone();
         rt.spawn(async move {
             let mgr_w = mgr_bg.clone();
             let (_, _) = tokio::join!(
@@ -269,6 +289,10 @@ impl AetherApp {
                     Err(e) => mgr_bg.emit(AppEvent::VlistError(e)),
                 }
             }
+            // Quiet background update check (non-blocking)
+            let upd = check_for_update(app_version(), None).await;
+            let _ = res_tx_upd.send(UiResult::UpdateChecked(upd));
+            ctx_upd.request_repaint();
         });
 
         let mut hist_down = VecDeque::with_capacity(HIST_LEN);
@@ -312,6 +336,8 @@ impl AetherApp {
             network: status.network,
             system_proxy: status.system_proxy,
             subscription: status.subscription,
+            extra_subscriptions: store.extra_subscriptions,
+            favorites: store.favorites,
             sub_info: store.sub_info,
             remote_at: store.remote_at,
             settings,
@@ -319,8 +345,15 @@ impl AetherApp {
             error_text: String::new(),
             error_need_admin: false,
             toggle_seq: 0,
+            update_info: None,
+            updating: false,
+            update_status: None,
             drawer_open: false,
             drawer_tab: DrawerTab::Nodes,
+            node_search: String::new(),
+            only_favorites: false,
+            qr_modal: None,
+            qr_copied_until: None,
             import_open: false,
             import_text: String::new(),
             importing: false,
@@ -378,7 +411,28 @@ impl AetherApp {
             pebble_scale: Spring::new(1.0, 560.0, 30.0),
             hover_map: HashMap::with_capacity(64),
         };
+        app.sync_tray();
         Ok(app)
+    }
+
+    fn sync_tray(&self) {
+        let nodes = self
+            .profiles
+            .iter()
+            .map(|p| {
+                let is_fav = self.favorites.iter().any(|f| f == &p.id);
+                (p.id.clone(), p.name.clone(), is_fav)
+            })
+            .collect();
+        self.tray.update_state(TraySnapshot {
+            running: self.running,
+            busy: self.busy,
+            tun_mode: self.tun_mode,
+            exit_ip: self.exit_ip.clone(),
+            down_bps: self.down_bps,
+            active_id: self.active_id.clone(),
+            nodes,
+        });
     }
 
     fn hover_t(&mut self, id: Id, hovered: bool) -> f32 {
@@ -482,6 +536,7 @@ impl AetherApp {
         }
         self.mode_spring
             .set_target(if self.tun_mode { 0.0 } else { 1.0 });
+        self.sync_tray();
     }
 
     fn save_ui_prefs(&self) {
@@ -621,24 +676,50 @@ impl AetherApp {
                 match normalize_subscription(&raw, DEFAULT_SERVER) {
                     Ok(norm) => {
                         let url = migrate_subscription_url(&norm, DEFAULT_SERVER, LEGACY_SERVERS);
-                        let prev = load_store().subscription;
+                        let cur_store = load_store();
+                        let prev_sub = cur_store.subscription.clone();
+                        let prev_extra = cur_store.extra_subscriptions.clone();
                         let save_res = update_store(|st| {
-                            st.subscription = Some(Subscription { url: url.clone() });
+                            if let Some(ref primary) = st.subscription {
+                                if primary.url.eq_ignore_ascii_case(&url) {
+                                    // Same as primary, just refresh
+                                } else if !st
+                                    .extra_subscriptions
+                                    .iter()
+                                    .any(|e| e.url.eq_ignore_ascii_case(&url))
+                                {
+                                    st.extra_subscriptions.push(Subscription {
+                                        url: url.clone(),
+                                        name: String::new(),
+                                    });
+                                }
+                            } else {
+                                st.subscription = Some(Subscription {
+                                    url: url.clone(),
+                                    name: String::new(),
+                                });
+                            }
                         });
                         if let Err(e) = save_res {
                             Err(e)
                         } else {
+                            let primary_masked = load_store()
+                                .subscription
+                                .as_ref()
+                                .map(|s| mask_subscription(&s.url))
+                                .unwrap_or_else(|| mask_subscription(&url));
                             match mgr.pull_subscription().await {
                                 Ok(v) => Ok((
                                     v.profiles,
-                                    mask_subscription(&url),
+                                    primary_masked,
                                     v.sub_info,
                                     v.remote_at,
                                     v.network,
                                 )),
                                 Err(e) => {
                                     let _ = update_store(|rev| {
-                                        rev.subscription = prev;
+                                        rev.subscription = prev_sub;
+                                        rev.extra_subscriptions = prev_extra;
                                     });
                                     Err(e)
                                 }
@@ -656,7 +737,11 @@ impl AetherApp {
                     let mut err = None;
                     for l in link_lines {
                         match parse_link(l) {
-                            Ok((name, ob)) => out.push(make_profile(ob, name, "local", None)),
+                            Ok((name, ob)) => {
+                                let mut prof = make_profile(ob, name, "local", None);
+                                prof.raw_uri = l.trim().to_string();
+                                out.push(prof);
+                            }
                             Err(e) => {
                                 err = Some(e);
                                 break;
@@ -931,6 +1016,63 @@ impl AetherApp {
         });
     }
 
+    fn trigger_toggle_favorite(&mut self, id: String) {
+        if let Some(pos) = self.favorites.iter().position(|x| x == &id) {
+            self.favorites.remove(pos);
+        } else {
+            self.favorites.push(id);
+        }
+        let favs = self.favorites.clone();
+        let _ = update_store_bg(|st| {
+            st.favorites = favs;
+        });
+        self.sync_tray();
+    }
+
+    fn trigger_remove_extra_sub(&mut self, ctx: &egui::Context, idx: usize) {
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let st = update_store(|st| {
+                if idx < st.extra_subscriptions.len() {
+                    st.extra_subscriptions.remove(idx);
+                }
+            })
+            .unwrap_or_else(|_| load_store());
+            let extras = st.extra_subscriptions.clone();
+            let profiles = if st.subscription.is_some() || !extras.is_empty() {
+                match mgr.pull_subscription().await {
+                    Ok(v) => v.profiles,
+                    Err(_) => load_store().profiles,
+                }
+            } else {
+                load_store().profiles
+            };
+            let _ = tx.send(UiResult::ExtraSubRemoved(profiles, extras));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_apply_update(&mut self, ctx: &egui::Context) {
+        if self.updating {
+            return;
+        }
+        let Some(info) = self.update_info.clone() else {
+            return;
+        };
+        self.updating = true;
+        self.clear_error();
+        let proxy_port = if self.running { Some(LOCAL_PORT) } else { None };
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = apply_update(&info, proxy_port).await;
+            let _ = tx.send(UiResult::UpdateApplied(res));
+            c.request_repaint();
+        });
+    }
+
     fn copy_text(&self, ctx: &egui::Context, text: String) {
         // Use egui-winit's persistent clipboard (supports X11, Wayland, and Windows without dropping owner).
         ctx.copy_text(text);
@@ -957,6 +1099,7 @@ impl AetherApp {
                         while self.hist_up.len() > HIST_LEN {
                             self.hist_up.pop_front();
                         }
+                        self.sync_tray();
                     }
                 }
                 AppEvent::Vlist(v) => {
@@ -966,6 +1109,8 @@ impl AetherApp {
                     }
                     self.remote_at = v.remote_at;
                     self.sub_info = v.sub_info;
+                    let latest_store = load_store();
+                    self.extra_subscriptions = latest_store.extra_subscriptions;
                     if !self
                         .selected_id
                         .as_deref()
@@ -974,6 +1119,7 @@ impl AetherApp {
                     {
                         self.selected_id = self.profiles.first().map(|p| p.id.clone());
                     }
+                    self.sync_tray();
                 }
                 AppEvent::VlistError(msg) => self.set_error(&msg),
                 AppEvent::ShowWindow => {
@@ -982,12 +1128,32 @@ impl AetherApp {
                     ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
                     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
                 }
+                AppEvent::ConnectFromTray => {
+                    if !self.running && !self.busy {
+                        self.trigger_toggle(ctx);
+                    }
+                }
                 AppEvent::DisconnectFromTray => {
                     self.toggle_seq += 1;
                     self.busy = false;
                     self.running = false;
                     self.connecting_note.clear();
                     self.reset_traffic();
+                    self.sync_tray();
+                }
+                AppEvent::ToggleTunFromTray => {
+                    let want = !self.tun_mode;
+                    self.trigger_set_tun(ctx, want);
+                }
+                AppEvent::SelectNodeFromTray(nid) => {
+                    if self.profiles.iter().any(|p| p.id == nid) {
+                        self.selected_id = Some(nid.clone());
+                        self.save_ui_prefs();
+                        if !self.busy {
+                            let proto = self.selected_proto.clone();
+                            self.start_connect(ctx, nid, proto);
+                        }
+                    }
                 }
                 AppEvent::QuitApp => {
                     self.allow_quit = true;
@@ -1048,6 +1214,7 @@ impl AetherApp {
                             }
                             self.import_text.clear();
                             self.import_open = false;
+                            self.extra_subscriptions = load_store().extra_subscriptions;
                             if !self
                                 .selected_id
                                 .as_deref()
@@ -1057,6 +1224,7 @@ impl AetherApp {
                                 self.selected_id = self.profiles.first().map(|p| p.id.clone());
                             }
                             self.save_ui_prefs();
+                            self.sync_tray();
                         }
                         Err(e) => self.set_error(&e),
                     }
@@ -1158,6 +1326,41 @@ impl AetherApp {
                 UiResult::AutostartErr(err) => {
                     self.settings.autostart = is_autostart_enabled();
                     self.set_error(&err);
+                }
+                UiResult::UpdateChecked(info) => {
+                    self.update_info = info;
+                }
+                UiResult::UpdateApplied(res) => {
+                    self.updating = false;
+                    match res {
+                        Ok(msg) => {
+                            let will_exit = self
+                                .update_info
+                                .as_ref()
+                                .map(|u| u.can_self_update && cfg!(target_os = "linux"))
+                                .unwrap_or(false);
+                            self.update_status = Some((msg, Instant::now() + Duration::from_secs(5)));
+                            if will_exit {
+                                self.allow_quit = true;
+                                self.mgr.stop_sync();
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                        }
+                        Err(e) => self.set_error(&e),
+                    }
+                }
+                UiResult::ExtraSubRemoved(profiles, extras) => {
+                    self.profiles = profiles;
+                    self.extra_subscriptions = extras;
+                    if !self
+                        .selected_id
+                        .as_deref()
+                        .map(|id| self.profiles.iter().any(|p| p.id == id))
+                        .unwrap_or(false)
+                    {
+                        self.selected_id = self.profiles.first().map(|p| p.id.clone());
+                    }
+                    self.sync_tray();
                 }
             }
         }
@@ -1273,6 +1476,17 @@ impl AetherApp {
         {
             self.browser_feedback = None;
         }
+        if self.qr_copied_until.map(|t| now >= t).unwrap_or(false) {
+            self.qr_copied_until = None;
+        }
+        if self
+            .update_status
+            .as_ref()
+            .map(|(_, t)| now >= *t)
+            .unwrap_or(false)
+        {
+            self.update_status = None;
+        }
     }
 
     fn paint_silk_bg(&self, painter: &egui::Painter, rect: Rect, pal: &Palette) {
@@ -1372,6 +1586,74 @@ impl AetherApp {
                 font_semi(14.5),
                 pal.text,
             );
+        }
+
+        // Optional subtle Auto-Updater pill next to brand when a newer GitHub Release exists (#7)
+        let mut brand_right_bound = jewel_rect.right() + 74.0;
+        if let Some(ref upd) = self.update_info.clone() {
+            let lbl = if self.updating {
+                t.update_busy.to_string()
+            } else if let Some((ref msg, _)) = self.update_status {
+                msg.clone()
+            } else {
+                format!("↑ v{}", upd.latest)
+            };
+            let upd_gal = ui.painter().layout_no_wrap(lbl, font_mono(10.5), pal.accent);
+            let upd_w = (upd_gal.size().x + 16.0).min(130.0);
+            let upd_rect = Rect::from_min_size(
+                Pos2::new(jewel_rect.right() + 68.0, rect.center().y - 11.5),
+                Vec2::new(upd_w, 23.0),
+            );
+            let upd_id = Id::new("topbar_update_pill");
+            let upd_resp = ui.interact(upd_rect, upd_id, sense);
+            let upd_resp = if interactive {
+                upd_resp.on_hover_text(t.update_tip)
+            } else {
+                upd_resp
+            };
+            let uh = self.hover_t(upd_id, interactive && upd_resp.hovered() && !self.updating);
+            if interactive && upd_resp.hovered() && !self.updating {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let p = ui.painter();
+            p.rect_filled(
+                upd_rect,
+                CornerRadius::same(12),
+                with_alpha(pal.accent, (18.0 + uh * 22.0) as u8),
+            );
+            p.rect_stroke(
+                upd_rect,
+                CornerRadius::same(12),
+                st(1.0, with_alpha(pal.accent, (110.0 + uh * 80.0) as u8)),
+                StrokeKind::Inside,
+            );
+            let draw_lbl = if self.updating {
+                t.update_busy.to_string()
+            } else if let Some((ref msg, _)) = self.update_status {
+                msg.clone()
+            } else {
+                format!("↑ v{}", upd.latest)
+            };
+            let draw_gal = layout_single_line_ellipsis(
+                p,
+                &draw_lbl,
+                font_mono(10.5),
+                pal.accent,
+                upd_w - 12.0,
+            );
+            p.galley(
+                Pos2::new(
+                    upd_rect.center().x - draw_gal.size().x * 0.5,
+                    upd_rect.center().y - draw_gal.size().y * 0.5,
+                ),
+                draw_gal,
+                pal.accent,
+            );
+            brand_right_bound = upd_rect.right() + 10.0;
+            if interactive && upd_resp.clicked() && !self.updating {
+                let c = ui.ctx().clone();
+                self.trigger_apply_update(&c);
+            }
         }
 
         // 2. Right Controls: Mood Picker + Theme Toggle + Nodes Pill
@@ -1588,7 +1870,7 @@ impl AetherApp {
             (t.priv_ready.into(), false, false)
         };
 
-        let left_bound = jewel_rect.right() + 74.0;
+        let left_bound = brand_right_bound;
         let right_bound = mood_rect.left() - 12.0;
         let avail_w = (right_bound - left_bound).max(120.0);
 
@@ -3015,6 +3297,24 @@ impl AetherApp {
                             ui.add_space(8.0);
                         }
 
+                        // 2.5 SERVER LIVE META BADGES (WARP / Speed Limit / Admin Notice) (#12)
+                        if let Some(ref info) = self.sub_info.clone() {
+                            draw_server_meta_badges(ui, inner.width(), info, pal, t);
+                        }
+
+                        // 2.6 EXTRA SUBSCRIPTIONS LIST (#9)
+                        if !self.extra_subscriptions.is_empty() {
+                            let extras = self.extra_subscriptions.clone();
+                            draw_extra_subs_list(
+                                ui,
+                                inner.width(),
+                                &extras,
+                                pal,
+                                t,
+                                &mut drawer_actions,
+                            );
+                        }
+
                         // 3. INLINE IMPORT SHEET
                         if self.import_open {
                             egui::Frame::NONE
@@ -3071,7 +3371,7 @@ impl AetherApp {
                             ui.add_space(8.0);
                         }
 
-                        // 3.5 NODES PING / FASTEST / SORT TOOLBAR
+                        // 3.5 NODES PING / FASTEST / SORT TOOLBAR + SEARCH & FAVORITES FILTER (#9)
                         if !self.profiles.is_empty() {
                             let has_any_ping = self.node_pings.values().any(|v| v.is_some());
                             draw_nodes_toolbar(
@@ -3085,10 +3385,25 @@ impl AetherApp {
                                 t,
                                 &mut drawer_actions,
                             );
+                            ui.add_space(6.0);
+                            let fav_count = self
+                                .profiles
+                                .iter()
+                                .filter(|p| self.favorites.iter().any(|f| f == &p.id))
+                                .count();
+                            draw_nodes_search_bar(
+                                ui,
+                                inner.width(),
+                                &mut self.node_search,
+                                &mut self.only_favorites,
+                                fav_count,
+                                pal,
+                                t,
+                            );
                             ui.add_space(8.0);
                         }
 
-                        // 4. SCROLLABLE NODE LIST (optionally sorted by measured latency!)
+                        // 4. SCROLLABLE NODE LIST (favorites pinned top, filtered by search, optional ping sort!)
                         let list_top = ui.cursor().top();
                         let list_h = (inner.bottom() - list_top - footer_h).max(110.0);
                         let sel_id = self
@@ -3097,22 +3412,53 @@ impl AetherApp {
                             .or_else(|| self.profiles.first().map(|p| p.id.clone()))
                             .unwrap_or_default();
 
-                        let mut profiles_snapshot = self.profiles.clone();
-                        if self.sort_by_ping {
-                            let pings = &self.node_pings;
-                            profiles_snapshot.sort_by_key(|p| match pings.get(&p.id) {
-                                Some(Some(ms)) => (0u8, *ms),
-                                None => (1u8, u64::MAX),
-                                Some(None) => (2u8, u64::MAX),
-                            });
-                        }
+                        let q_lower = self.node_search.trim().to_ascii_lowercase();
+                        let favs_ref = &self.favorites;
+                        let mut profiles_snapshot: Vec<Profile> = self
+                            .profiles
+                            .iter()
+                            .filter(|p| {
+                                if self.only_favorites && !favs_ref.iter().any(|f| f == &p.id) {
+                                    return false;
+                                }
+                                if !q_lower.is_empty() {
+                                    let hay = format!(
+                                        "{} {} {} {}",
+                                        p.name, p.domain, p.meta.proto, p.meta.net
+                                    )
+                                    .to_ascii_lowercase();
+                                    return hay.contains(&q_lower);
+                                }
+                                true
+                            })
+                            .cloned()
+                            .collect();
+                        let pings = &self.node_pings;
+                        let sort_ping = self.sort_by_ping;
+                        profiles_snapshot.sort_by_key(|p| {
+                            let fav_rank = if favs_ref.iter().any(|f| f == &p.id) {
+                                0u8
+                            } else {
+                                1u8
+                            };
+                            let (ping_grp, ping_ms) = if sort_ping {
+                                match pings.get(&p.id) {
+                                    Some(Some(ms)) => (0u8, *ms),
+                                    None => (1u8, u64::MAX),
+                                    Some(None) => (2u8, u64::MAX),
+                                }
+                            } else {
+                                (0u8, 0u64)
+                            };
+                            (fav_rank, ping_grp, ping_ms)
+                        });
 
                         egui::ScrollArea::vertical()
                             .id_salt("nodes_scroll")
                             .max_height(list_h)
                             .auto_shrink([false, false])
                             .show(ui, |ui| {
-                                if profiles_snapshot.is_empty() {
+                                if self.profiles.is_empty() {
                                     ui.add_space(24.0);
                                     ui.vertical_centered(|ui| {
                                         ui.label(RichText::new(t.empty).font(font_reg(12.0)).color(pal.sub));
@@ -3121,15 +3467,25 @@ impl AetherApp {
                                             self.import_open = true;
                                         }
                                     });
+                                } else if profiles_snapshot.is_empty() {
+                                    ui.add_space(22.0);
+                                    ui.vertical_centered(|ui| {
+                                        ui.label(
+                                            RichText::new(t.no_search_match)
+                                                .font(font_reg(11.5))
+                                                .color(pal.muted),
+                                        );
+                                    });
                                 } else {
                                     for prof in &profiles_snapshot {
                                         let is_sel = prof.id == sel_id;
+                                        let is_fav = self.favorites.iter().any(|f| f == &prof.id);
                                         let is_conn = self.running
                                             && self.active_id.as_deref() == Some(prof.id.as_str());
                                         let is_local = prof.source == "local";
                                         let row_w = inner.width() - 8.0;
-                                        let del_w = if is_local { 32.0 } else { 0.0 };
-                                        let main_w = (row_w - del_w).max(120.0);
+                                        let actions_w = 50.0 + if is_local { 28.0 } else { 0.0 };
+                                        let main_w = (row_w - actions_w).max(120.0);
 
                                         ui.horizontal(|ui| {
                                             let (rect, resp) =
@@ -3250,6 +3606,29 @@ impl AetherApp {
                                                 drawer_actions.push(DrawerAction::PingOne(prof.id.clone()));
                                             }
 
+                                            // Favorite Star & QR Share icon buttons (#9)
+                                            if draw_star_btn(
+                                                ui,
+                                                Id::new(("fav_node", &prof.id)),
+                                                is_fav,
+                                                pal,
+                                                if is_fav { t.fav_rem_tip } else { t.fav_add_tip },
+                                            )
+                                            .clicked()
+                                            {
+                                                drawer_actions.push(DrawerAction::ToggleFavorite(prof.id.clone()));
+                                            }
+                                            if draw_qr_btn(
+                                                ui,
+                                                Id::new(("qr_node", &prof.id)),
+                                                pal,
+                                                t.qr_tip,
+                                            )
+                                            .clicked()
+                                            {
+                                                drawer_actions.push(DrawerAction::ShowQr(prof.id.clone()));
+                                            }
+
                                             if is_local
                                                 && icon_x_btn(
                                                     ui,
@@ -3367,6 +3746,20 @@ impl AetherApp {
                         DrawerAction::ClearLogs => {
                             self.mgr.clear_logs();
                         }
+                        DrawerAction::ToggleFavorite(fid) => {
+                            self.trigger_toggle_favorite(fid);
+                        }
+                        DrawerAction::ShowQr(qid) => {
+                            if let Some(prof) = self.profiles.iter().find(|p| p.id == qid) {
+                                let uri = profile_to_share_uri(prof);
+                                self.qr_modal = Some((prof.name.clone(), uri));
+                                self.qr_copied_until = None;
+                            }
+                        }
+                        DrawerAction::RemoveExtraSub(idx) => {
+                            let c = ui.ctx().clone();
+                            self.trigger_remove_extra_sub(&c, idx);
+                        }
                     }
                 }
 
@@ -3458,9 +3851,11 @@ impl eframe::App for AetherApp {
             }
         }
 
-        // Keyboard Escape closes import sheet / drawer
+        // Keyboard Escape closes QR modal / import sheet / drawer
         if ctx.input(|i| i.key_pressed(Key::Escape)) {
-            if self.import_open {
+            if self.qr_modal.is_some() {
+                self.qr_modal = None;
+            } else if self.import_open {
                 self.import_open = false;
             } else if self.drawer_open {
                 self.drawer_open = false;
@@ -3551,6 +3946,22 @@ impl eframe::App for AetherApp {
         // Layer 2: Depth Slide-Over Drawer
         self.draw_drawer(ctx, screen, &pal);
 
+        // Layer 3: Centered QR Share Modal (floats cleanly above drawer) (#9)
+        if let Some((title, payload)) = self.qr_modal.clone() {
+            let t = strings(&self.locale);
+            let copied = self.qr_copied_until.is_some();
+            match draw_qr_modal(ctx, screen, &title, &payload, copied, &pal, t) {
+                QrModalAction::Copy => {
+                    self.copy_text(ctx, payload);
+                    self.qr_copied_until = Some(Instant::now() + Duration::from_millis(1400));
+                }
+                QrModalAction::Close => {
+                    self.qr_modal = None;
+                }
+                QrModalAction::None => {}
+            }
+        }
+
         // Adaptive frame pacing: full native monitor VSync (75–240Hz) when focused or actively transitioning;
         // gentle low-power pacing when unfocused in background to save laptop battery & GPU/CPU.
         let focused = ctx.input(|i| i.focused);
@@ -3561,6 +3972,7 @@ impl eframe::App for AetherApp {
             || self.pinging_all
             || self.diag_running
             || self.repairing_net
+            || self.updating
         {
             ctx.request_repaint();
         } else {

@@ -6,6 +6,7 @@ mod i18n;
 mod links;
 mod models;
 mod netprobe;
+mod qr;
 mod shader;
 mod spring;
 mod store;
@@ -13,6 +14,7 @@ mod style;
 mod sysproxy;
 mod tray;
 mod ui;
+mod updater;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};

@@ -26,21 +26,50 @@ pub struct Profile {
     pub outbound: Value,
     pub meta: ProfileMeta,
     pub source: String,
+    #[serde(default)]
+    pub raw_uri: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Subscription {
     pub url: String,
+    #[serde(default)]
+    pub name: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct SubInfo {
+    #[serde(default)]
     pub upload: u64,
+    #[serde(default)]
     pub download: u64,
+    #[serde(default)]
     pub total: u64,
+    #[serde(default)]
     pub expire: u64,
+    #[serde(default)]
+    pub speed_limit_mbps: u64,
+    #[serde(default)]
+    pub warp_mode: String,
+    #[serde(default)]
+    pub notice: String,
+    #[serde(default)]
+    pub user_name: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateInfo {
+    pub current: String,
+    pub latest: String,
+    pub tag: String,
+    pub download_url: String,
+    pub release_url: String,
+    pub asset_name: String,
+    pub notes: String,
+    pub can_self_update: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -165,6 +194,10 @@ pub struct Store {
     #[serde(default)]
     pub subscription: Option<Subscription>,
     #[serde(default)]
+    pub extra_subscriptions: Vec<Subscription>,
+    #[serde(default)]
+    pub favorites: Vec<String>,
+    #[serde(default)]
     pub sub_info: Option<SubInfo>,
     #[serde(default)]
     pub remote_at: Option<String>,
@@ -190,6 +223,8 @@ impl Default for Store {
             selected_id: None,
             selected_proto: default_proto(),
             subscription: None,
+            extra_subscriptions: Vec::new(),
+            favorites: Vec::new(),
             sub_info: None,
             remote_at: None,
             network: None,

@@ -18,12 +18,12 @@ use tokio::time::sleep;
 #[cfg(target_os = "linux")]
 use crate::links::build_tun_install_script;
 use crate::links::{
-    build_core_config, build_pkexec_wrapper, build_xray_config, fallback_candidates, is_reality,
-    needs_xray, pick_profile, xray_pins, CoreConfigOpts, PKEXEC_AUTH_MARKER,
+    build_core_config, build_pkexec_wrapper, build_xray_config, is_reality, needs_xray,
+    pick_profile, smart_auto_candidates, xray_pins, CoreConfigOpts, PKEXEC_AUTH_MARKER,
 };
 use crate::models::{
     DiagnosticReport, ExitGeoInfo, NodePingResult, Profile, StatusPayload, TrafficPayload,
-    UplinkProxy, VlistPayload, VpnSettings, LOCAL_PORT,
+    UplinkProxy, VlistPayload, VpnSettings,
 };
 use crate::netprobe::{
     ping_all_profiles as probe_ping_all, ping_profile as probe_ping_single, probe_exit_geo,
@@ -31,7 +31,8 @@ use crate::netprobe::{
     run_diagnostics_probe, warm_tls_cache,
 };
 use crate::store::{
-    data_path, load_store, mask_subscription, update_store, update_store_bg, write_atomic,
+    data_path, effective_local_port, load_store, mask_subscription, update_store, update_store_bg,
+    write_atomic,
 };
 use crate::sysproxy::{
     apply_system_proxy_async, clear_system_proxy, clear_system_proxy_async, detect_desktop_env,
@@ -346,6 +347,7 @@ pub struct CoreState {
     pub latency_ms: u64,
     pub connected_at: u64,
     pub tun_active: bool,
+    pub kill_switch_active: bool,
     pub connect_seq: u64,
     pub last_profile_id: Option<String>,
     pub last_proto: String,
@@ -374,6 +376,7 @@ impl Default for CoreState {
             latency_ms: 0,
             connected_at: 0,
             tun_active: false,
+            kill_switch_active: false,
             connect_seq: 0,
             last_profile_id: None,
             last_proto: "auto".into(),
@@ -519,7 +522,7 @@ impl CoreManager {
             .map(|st| (st.child.is_some(), st.exit_ip.clone()))
             .unwrap_or((false, String::new()));
         let ipv6_enabled = load_store().settings.ipv6_enabled;
-        run_diagnostics_probe(running, LOCAL_PORT, &exit_ip, ipv6_enabled).await
+        run_diagnostics_probe(running, effective_local_port(), &exit_ip, ipv6_enabled).await
     }
 
     #[allow(dead_code)]
@@ -856,6 +859,7 @@ impl CoreManager {
             latency_ms,
             connected_at,
             tun_armed,
+            kill_switch_active,
             c_elev,
             c_pkexec,
             c_core,
@@ -872,13 +876,27 @@ impl CoreManager {
                     st.latency_ms,
                     st.connected_at,
                     st.tun_active,
+                    st.kill_switch_active,
                     st.cached_elevated,
                     st.cached_has_pkexec,
                     st.cached_core_ok,
                     st.cached_xray_ok,
                 )
             })
-            .unwrap_or((false, None, String::new(), None, 0, 0, false, None, None, None, None));
+            .unwrap_or((
+                false,
+                None,
+                String::new(),
+                None,
+                0,
+                0,
+                false,
+                false,
+                None,
+                None,
+                None,
+                None,
+            ));
 
         let (elevated, has_pkexec, core_ok, xray_ok) = if probe_if_missing {
             let elev = c_elev.unwrap_or_else(Self::is_elevated);
@@ -926,6 +944,7 @@ impl CoreManager {
             tun_armed,
             tun_passwordless: elevated,
             can_install_tun_service: cfg!(target_os = "linux") && !elevated && has_pkexec,
+            kill_switch_active,
             subscription: store
                 .subscription
                 .as_ref()
@@ -959,7 +978,7 @@ impl CoreManager {
         let uplink = if via_local_proxy {
             Some(UplinkProxy {
                 server: "127.0.0.1".into(),
-                server_port: LOCAL_PORT,
+                server_port: effective_local_port(),
             })
         } else {
             tokio::task::spawn_blocking(detect_uplink)
@@ -978,6 +997,14 @@ impl CoreManager {
 
         if let Some(sub) = primary_sub {
             primary_url_seen = Some(sub.url.clone());
+            let sub_label = if !sub.name.trim().is_empty() {
+                sub.name.trim().to_string()
+            } else {
+                url::Url::parse(&sub.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_string()))
+                    .unwrap_or_else(|| mask_subscription(&sub.url))
+            };
             let (remote, p_info, p_net) = pull_remote_subscription(
                 &sub.url,
                 uplink.as_ref(),
@@ -986,7 +1013,8 @@ impl CoreManager {
                 app_version(),
             )
             .await?;
-            for p in remote {
+            for mut p in remote {
+                p.sub_name = sub_label.clone();
                 if seen_ids.insert(p.id.clone()) {
                     merged_remote.push(p);
                 }
@@ -1000,6 +1028,14 @@ impl CoreManager {
             if primary_url_seen.as_deref() == Some(extra.url.as_str()) {
                 continue;
             }
+            let extra_label = if !extra.name.trim().is_empty() {
+                extra.name.trim().to_string()
+            } else {
+                url::Url::parse(&extra.url)
+                    .ok()
+                    .and_then(|u| u.host_str().map(|h| h.to_string()))
+                    .unwrap_or_else(|| mask_subscription(&extra.url))
+            };
             match pull_remote_subscription(
                 &extra.url,
                 uplink.as_ref(),
@@ -1011,7 +1047,8 @@ impl CoreManager {
             {
                 Ok((extra_profiles, e_info, e_net)) => {
                     succeeded_any = true;
-                    for p in extra_profiles {
+                    for mut p in extra_profiles {
+                        p.sub_name = extra_label.clone();
                         if seen_ids.insert(p.id.clone()) {
                             merged_remote.push(p);
                         }
@@ -1077,7 +1114,13 @@ impl CoreManager {
         })
     }
 
-    async fn stop_children_unlocked(&self, bump_seq: bool, emit_status: bool, error_msg: Option<String>) {
+    async fn stop_children_unlocked(
+        &self,
+        bump_seq: bool,
+        emit_status: bool,
+        error_msg: Option<String>,
+        preserve_kill_switch: bool,
+    ) {
         let (mut child, pkexec, mut xray, traffic_task, watchdog_task) = {
             let Ok(mut st) = self.inner.lock() else {
                 return;
@@ -1091,6 +1134,7 @@ impl CoreManager {
             st.latency_ms = 0;
             st.connected_at = 0;
             st.tun_active = false;
+            st.kill_switch_active = preserve_kill_switch;
             (
                 st.child.take(),
                 std::mem::replace(&mut st.child_via_pkexec, false),
@@ -1118,7 +1162,9 @@ impl CoreManager {
         }
         clear_pid_file("core.pid");
         clear_pid_file("xray.pid");
-        clear_system_proxy_async().await;
+        if !preserve_kill_switch {
+            clear_system_proxy_async().await;
+        }
         if emit_status {
             self.emit(AppEvent::Status(self.status_payload(error_msg, Some(String::new()))));
         }
@@ -1129,6 +1175,7 @@ impl CoreManager {
         let reconnect_task = if let Ok(mut st) = self.inner.lock() {
             st.connect_seq += 1;
             st.reconnect_attempts = 0;
+            st.kill_switch_active = false;
             st.reconnect_task.take()
         } else {
             None
@@ -1137,7 +1184,7 @@ impl CoreManager {
             r.abort();
         }
         let _op = self.op_lock.lock().await;
-        self.stop_children_unlocked(false, emit_status, None).await;
+        self.stop_children_unlocked(false, emit_status, None, false).await;
     }
 
     pub fn stop_sync(&self) {
@@ -1152,6 +1199,7 @@ impl CoreManager {
             st.latency_ms = 0;
             st.connected_at = 0;
             st.tun_active = false;
+            st.kill_switch_active = false;
             st.reconnect_attempts = 0;
             (
                 st.child.take(),
@@ -1183,12 +1231,13 @@ impl CoreManager {
     }
 
     fn alloc_port_excluding(exclude: u16) -> Option<u16> {
+        let local_port = effective_local_port();
         for _ in 0..8 {
             let p = TcpListener::bind(("127.0.0.1", 0))
                 .ok()
                 .and_then(|l| l.local_addr().ok())
                 .map(|a| a.port())?;
-            if p != exclude && p != LOCAL_PORT {
+            if p != exclude && p != local_port {
                 return Some(p);
             }
         }
@@ -1297,7 +1346,9 @@ impl CoreManager {
                         None => base_msg,
                     };
                     mgr.push_log("watchdog", &full_msg);
-                    let auto_reconnect = load_store().settings.auto_reconnect;
+                    let st_settings = load_store().settings;
+                    let auto_reconnect = st_settings.auto_reconnect || st_settings.kill_switch;
+                    let ks = st_settings.kill_switch;
                     let target = mgr
                         .inner
                         .lock()
@@ -1309,10 +1360,10 @@ impl CoreManager {
                         if mgr.current_seq() != seq {
                             false
                         } else if auto_reconnect && target.is_some() {
-                            mgr.stop_children_unlocked(true, false, None).await;
+                            mgr.stop_children_unlocked(true, false, None, ks).await;
                             true
                         } else {
-                            mgr.stop_children_unlocked(true, true, Some(full_msg.clone())).await;
+                            mgr.stop_children_unlocked(true, true, Some(full_msg.clone()), ks).await;
                             false
                         }
                     };
@@ -1321,25 +1372,28 @@ impl CoreManager {
                         if let Some((pid, proto)) = target {
                             let r_mgr = mgr.clone();
                             let initial_err = full_msg;
+                            let max_tries: u8 = if ks { 5 } else { 3 };
                             let r_handle = tokio::spawn(async move {
                                 let mut last_err = initial_err;
-                                for attempt in 1..=3u8 {
+                                for attempt in 1..=max_tries {
                                     if let Ok(mut st) = r_mgr.inner.lock() {
                                         st.reconnect_attempts = attempt;
                                     }
                                     r_mgr.push_log(
                                         "watchdog",
-                                        &format!("otomatik yeniden baglanti denemesi {attempt}/3"),
+                                        &format!("otomatik yeniden baglanti denemesi {attempt}/{max_tries}"),
                                     );
                                     r_mgr.emit(AppEvent::Status(r_mgr.status_payload(
                                         Some(last_err.clone()),
-                                        Some(format!("Yeniden bağlanıyor… ({attempt}/3)")),
+                                        Some(format!("Yeniden bağlanıyor… ({attempt}/{max_tries})")),
                                     )));
-                                    sleep(Duration::from_millis(2500 * u64::from(attempt))).await;
+                                    let backoff = if ks { 1500 } else { 2500 };
+                                    sleep(Duration::from_millis(backoff * u64::from(attempt))).await;
                                     match r_mgr.start_core_inner(&pid, &proto, true).await {
                                         Ok(_) => {
                                             if let Ok(mut st) = r_mgr.inner.lock() {
                                                 st.reconnect_attempts = 0;
+                                                st.kill_switch_active = false;
                                             }
                                             return;
                                         }
@@ -1633,9 +1687,14 @@ impl CoreManager {
             self.wait_port_or_exit(xray_port, 6000, seq, true).await?;
         }
 
-        if !Self::is_port_free(LOCAL_PORT) {
+        let local_port = if settings.local_port < 1024 {
+            crate::models::LOCAL_PORT
+        } else {
+            settings.local_port
+        };
+        if !Self::is_port_free(local_port) {
             return Err(format!(
-                "Yerel proxy portu ({LOCAL_PORT}) başka bir uygulama tarafından kullanılıyor."
+                "Yerel proxy portu ({local_port}) başka bir uygulama tarafından kullanılıyor."
             ));
         }
 
@@ -1662,7 +1721,7 @@ impl CoreManager {
                 tun: is_tun,
                 insecure,
                 uplink,
-                local_port: LOCAL_PORT,
+                local_port,
                 xray_port,
                 xray_process: &xray_proc_name,
                 xray_path: &xray_path_str,
@@ -1790,7 +1849,7 @@ impl CoreManager {
             st.tun_active = is_tun;
         }
 
-        self.wait_port_or_exit(LOCAL_PORT, 9000, seq, false).await?;
+        self.wait_port_or_exit(local_port, 9000, seq, false).await?;
 
         let mut exit_res = Err("Tünel zaman aşımı".to_string());
         for i in 0..4 {
@@ -1864,6 +1923,7 @@ impl CoreManager {
             st.latency_ms = final_res.1;
             st.connected_at = now_ms;
             st.active_id = Some(profile.id.clone());
+            st.kill_switch_active = false;
             st.reconnect_attempts = 0;
         }
         self.spawn_traffic_monitor(api_port, api_secret, now_ms, is_tun, seq);
@@ -1874,7 +1934,7 @@ impl CoreManager {
         // Fetch exit GeoIP asynchronously so connection completes instantaneously.
         let geo_mgr = self.clone();
         tokio::spawn(async move {
-            if let Some(geo) = probe_exit_geo(LOCAL_PORT, &exit_ip_for_geo).await {
+            if let Some(geo) = probe_exit_geo(local_port, &exit_ip_for_geo).await {
                 let updated = if let Ok(mut st) = geo_mgr.inner.lock() {
                     if st.connect_seq == seq && st.child.is_some() {
                         st.exit_geo = Some(geo);
@@ -1929,7 +1989,7 @@ impl CoreManager {
         if self.current_seq() != seq {
             return Err("iptal edildi".into());
         }
-        self.stop_children_unlocked(false, false, None).await;
+        self.stop_children_unlocked(false, false, None, from_reconnect && load_store().settings.kill_switch).await;
         if self.current_seq() != seq {
             return Err("iptal edildi".into());
         }
@@ -2025,8 +2085,20 @@ impl CoreManager {
             .flatten();
         let known_mitm = store.network.as_ref().map(|n| n.mitm).unwrap_or(false);
         let max_attempts = if is_tun && use_pkexec { 1 } else { 3 };
-        let candidates: Vec<Profile> = if transport.is_empty() || transport == "auto" {
-            let list = fallback_candidates(&store, id, known_mitm);
+        let candidates: Vec<Profile> = if transport == "exact" {
+            let p = store
+                .profiles
+                .iter()
+                .find(|p| p.id == id)
+                .ok_or_else(|| "Düğüm yok".to_string())?;
+            vec![p.clone()]
+        } else if id == "__auto__" || transport.is_empty() || transport == "auto" {
+            let pref = if id == "__auto__" || id.is_empty() {
+                None
+            } else {
+                Some(id)
+            };
+            let list = smart_auto_candidates(&store, pref, known_mitm);
             if list.is_empty() {
                 return Err("Düğüm yok".into());
             }
@@ -2064,7 +2136,7 @@ impl CoreManager {
                 Err(e) => {
                     // Only tear down if no newer connection sequence took over.
                     if self.current_seq() == seq {
-                        self.stop_children_unlocked(false, false, None).await;
+                        self.stop_children_unlocked(false, false, None, from_reconnect && settings.kill_switch).await;
                     }
                     if e.contains("iptal edildi") || e.contains("yetkilendirmesi") {
                         return Err(e);

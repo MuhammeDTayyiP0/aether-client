@@ -1,182 +1,267 @@
 "use strict";
 
-const MOOD_COLORS = {
-  sage:    { c1: "#5eead4", c2: "#fbbf24", c3: "#86efac", light: "#0d9488" },
-  apricot: { c1: "#fb923c", c2: "#f472b6", c3: "#fde68a", light: "#d95d24" },
-  pearl:   { c1: "#7dd3fc", c2: "#c4b5fd", c3: "#99f6e4", light: "#0284c7" },
-  rose:    { c1: "#fda4af", c2: "#f5c28b", c3: "#d8b4fe", light: "#be123c" },
-};
-
-const PROTO_ORDER = ["auto", "xh", "direct", "upg", "ws", "grpc"];
-const PROTO_SHIFTS = { auto: 0, xh: 18, direct: 42, upg: -16, ws: -32, grpc: 55 };
-
-const CLOSE_SVG = '<svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" aria-hidden="true"><line x1="4" y1="4" x2="12" y2="12"/><line x1="12" y1="4" x2="4" y2="12"/></svg>';
-
 const copy = {
   tr: {
+    navConnect: "Bağlantı",
+    navServers: "Sunucular",
+    navSettings: "Ayarlar",
+    navDiagnostics: "Tanılama",
     go: "Bağlan",
     busy: "Bağlanıyor…",
     up: "Bağlandı",
-    touchConnect: "Bağlanmak için dokun",
-    touchStop: "Kesmek için dokun",
-    touchCancel: "İptal için dokun",
+    disconnect: "Bağlantıyı Kes",
+    cancel: "İptal Et",
+    protected: "Korunuyor",
+    unprotected: "Koruma Kapalı",
+    autoTitle: "Otomatik (En İyi Hat)",
+    autoDesc: "Ağ durumuna göre MEB/Direkt en uygun hattı otomatik seçer",
+    change: "Değiştir ›",
     pick: "Düğüm seçilmedi",
-    nodesPill: "Düğümler",
-    drawerTitle: "Düğümler & Abonelik",
-    refreshTip: "Aboneliği yenile",
-    addTip: "Abonelik veya link ekle",
-    themeTip: "Tema değiştir",
-    langTip: "Dili değiştir",
-    closeTip: "Kapat",
-    ipCopyTip: "IP adresini kopyala",
-    copied: "✓ Kopyalandı",
+    serversTitle: "Sunucular",
+    serversSub: "Sunucu, abonelik ve hat seçimi",
+    settingsTitle: "Ayarlar",
+    settingsSub: "Görünüm, tünel, yönlendirme ve gizlilik",
+    diagTitle: "Tanılama",
+    diagSub: "Bağlantı, DNS/IPv6 sızıntı testi ve canlı loglar",
+    refresh: "Yenile",
+    addBtn: "+ Ekle",
+    fetching: "güncelleniyor…",
     importLabel: "Abonelik kodu veya profil linki",
     importPlaceholder: "Abonelik kodu, https://…/sub/… veya vless:// / trojan:// / vmess:// linkleri",
     importAction: "İçe Aktar",
     cancelBtn: "İptal",
     clearSub: "Aboneliği Kaldır",
-    clearSubConfirm: "Kayıtlı abonelik ve sunucudan gelen düğümler kaldırılsın mı?",
+    clearSubConfirm: "Emin misin? Tekrar tıkla",
     empty: "Henüz düğüm yok. Başlamak için abonelik kodunuzu veya profil linkinizi ekleyin.",
     emptyCta: "Abonelik Kodu Gir",
-    needSub: "Önce abonelik kodunuzu ekleyin (yöneticiden alınır).",
-    noSubYet: "Abonelik eklenmedi",
-    noNode: "Önce listeden bir düğüm seçin.",
-    noCore: "Çekirdek bulunamadı. GitHub Release paketini kullanın.",
-    fetching: "güncelleniyor…",
+    noMatch: "Aramayla eşleşen düğüm bulunamadı.",
+    searchHint: "Düğüm ara…",
+    pingAll: "Ping Testi",
+    pinging: "Ölçülüyor…",
+    fastest: "⚡ En Hızlı",
+    fltAll: "Tümü",
+    fltFav: "Favoriler",
+    fltMeb: "MEB / Şifreli",
+    fltDirect: "Direkt",
+    tunBtn: "Tam VPN (TUN)",
+    proxyBtn: "Sistem Proxy",
+    setupTun: "Şifresiz TUN Kur",
+    browser: "↗ İzole Tarayıcıyı Aç",
+    elevate: "Yönetici Olarak Yeniden Başlat",
+    downLabel: "İNDİRME ↓",
+    upLabel: "YÜKLEME ↑",
+    copied: "✓ Kopyalandı",
     unlimited: "Sınırsız",
     noExpiry: "Süresiz",
     expired: "Süresi doldu",
-    tunBtn: "Tam VPN (TUN)",
-    proxyBtn: "Sistem Proxy",
-    setupTun: "Şifresiz TUN Kur (1 kez)",
-    setupTunBusy: "Yetkilendiriliyor…",
-    switchTun: "Tam VPN'e (TUN) Geç",
-    browser: "↗ İzole Tarayıcıyı Aç",
-    elevate: "Yönetici Olarak Yeniden Başlat",
-    logsBtn: "Log Kopyala",
-    logsCopied: "✓ Kopyalandı",
-    removeNode: "Düğümü kaldır",
-    downLabel: "İNDİRME ↓",
-    upLabel: "YÜKLEME ↑",
-    sessionPrefix: "Oturum",
-    standby: "Beklemede",
-    mitmTitle: "MEB / SSL Denetimi Tespit Edildi",
     mitmDetails: "Detay",
     mitmHide: "Gizle",
     copyPins: "Pin Kopyala",
     switchXh: "XHTTP Seç",
-    privacy: {
-      e2e: "Uçtan Uca Şifreli",
-      e2eMitm: "MEB Ağı · İç Şifreleme Aktif",
-      mitmWarn: "SSL Denetimi · XHTTP Önerilir",
-      direct: "Direkt IP · Reality",
-      tls: "TLS Korumalı",
-      ready: "Bağlanmaya hazır",
-    },
+    privE2e: "Uçtan Uca Şifreli",
+    privDirect: "Direkt IP · Reality",
+    privTls: "TLS Korumalı",
+    privMitmSafe: "MEB Ağı · İç Şifreleme Aktif",
+    privMitmWarn: "SSL Denetimi · XHTTP Önerilir",
+    applyNote: "Değişiklikler aktif tünel için yeniden bağlanınca uygulanır.",
+    reconnectNow: "Şimdi Yeniden Bağlan",
+    secGeneral: "GENEL & GÖRÜNÜM",
+    secTunnel: "TÜNEL & AĞ",
+    secRouting: "YÖNLENDİRME",
+    secDns: "DNS & GİZLİLİK",
+    secRecovery: "ACİL KURTARMA",
+    langLabel: "Dil",
+    themeLabel: "Tema",
+    themeDark: "Koyu",
+    themeLight: "Açık",
+    accentLabel: "Vurgu Rengi",
+    autostartLabel: "Sistem başlangıcında çalıştır",
+    autoconnectLabel: "Açılışta otomatik bağlan",
+    autoreconnectLabel: "Kopmada otomatik yeniden bağlan",
+    killSwitchLabel: "Kill Switch (Sızıntı Koruması)",
+    killSwitchDesc: "Bağlantı koptuğunda yeniden bağlanana kadar sızıntıyı önler",
+    allowLanLabel: "Yerel Ağ Paylaşımı (Allow LAN)",
+    allowLanDesc: "Aynı Wi-Fi'deki cihazların bu PC üzerinden proxy kullanmasına izin verir",
+    routeGlobal: "Global",
+    routeSmartTr: "TR Direkt",
+    routeBypass: "Özel Bypass",
+    routeHintGlobal: "Tüm internet trafiği VPN tünelinden geçer.",
+    routeHintSmartTr: "Türkiye (.tr) ve yerel ağlar direkt, diğerleri VPN ile gider.",
+    routeHintBypass: "Aşağıdaki alan adları ve yerel ağlar VPN'i atlar.",
+    bypassDomainsLabel: "Direkt gidecek alan adları / IP'ler",
+    bypassAppsLabel: "VPN dışı bırakılacak uygulamalar (TUN)",
+    dnsSystem: "Sistem",
+    dnsCustom: "Özel",
+    adblockLabel: "Reklam & İzleyici Engelle",
+    adblockDesc: "Bilinen reklam ve takipçi alan adlarını DNS düzeyinde engeller",
+    ipv6Label: "IPv6 Tüneli",
+    repairDesc: "Takılı kalan sistem proxy veya TUN ayarlarını normal interneti bozmadan temizler.",
+    repairBtn: "Ağı Onar / Sıfırla",
+    diagBtn: "Bağlantı & Sızıntı Testi",
+    diagBusy: "Test Ediliyor…",
+    diagTunnel: "Tünel",
+    diagExit: "Çıkış IP",
+    diagDns: "DNS",
+    diagIpv6: "IPv6",
+    logsEmpty: "Henüz log kaydı yok.",
+    logsFilter: "Loglarda ara…",
+    logsClear: "Temizle",
+    logsCopy: "Log Kopyala",
+    applyBtn: "Uygula",
+    nodeTag: { meb: "MEB", direct: "Direkt", enc: "Şifreli" },
     mitm: (issuer, encrypted, hasPins) => {
       const base = encrypted
-        ? `Bu ağ HTTPS trafiğini denetliyor (${issuer || "bilinmiyor"}). Seçili hat iç şifreleme kullandığı için hedef siteler ve trafik gizli kalır.`
-        : `Bu ağ HTTPS trafiğini denetliyor (${issuer || "bilinmiyor"}). Tam gizlilik için XHTTP (Şifreli) veya VMess seçin.`;
+        ? `Bu ağ HTTPS trafiğini denetliyor (${issuer || "bilinmiyor"}). İç şifreleme sayesinde hedef siteler gizli kalır.`
+        : `Bu ağ HTTPS trafiğini denetliyor (${issuer || "bilinmiyor"}). Tam gizlilik için XHTTP (Şifreli) seçin.`;
       return hasPins ? `${base} Telefonlarda v2rayNG için parmak izini panele girin:` : base;
     },
-    protoShort: { auto: "Otomatik", xh: "XHTTP", direct: "Reality", upg: "Upgrade", ws: "WS", grpc: "gRPC" },
-    protoTag:   { auto: "Akıllı", xh: "MEB", direct: "Maks. Hız", upg: "CDN", ws: "0-RTT", grpc: "H2" },
-    protoDesc: {
-      auto: "Seçili hattan başlar, gerekirse otomatik yedek dener",
-      xh: "ML-KEM-768 iç şifreleme · Okul SSL denetimini aşar",
-      direct: "Cloudflare'i atlayıp doğrudan VPS'e bağlanır",
-      upg: "Düşük gecikmeli Cloudflare TCP tüneli",
-      ws: "0-RTT erken verili evrensel yedek hat",
-      grpc: "Çoklu akışlı HTTP/2 tüneli",
-    },
-    nodeTag: { meb: "MEB", direct: "Direkt", enc: "Şifreli" },
   },
   en: {
+    navConnect: "Connect",
+    navServers: "Servers",
+    navSettings: "Settings",
+    navDiagnostics: "Diagnostics",
     go: "Connect",
     busy: "Connecting…",
     up: "Connected",
-    touchConnect: "Tap to connect",
-    touchStop: "Tap to disconnect",
-    touchCancel: "Tap to cancel",
+    disconnect: "Disconnect",
+    cancel: "Cancel",
+    protected: "Protected",
+    unprotected: "Not Protected",
+    autoTitle: "Automatic (Best Route)",
+    autoDesc: "Automatically picks the best route for your network with fallback",
+    change: "Change ›",
     pick: "No node selected",
-    nodesPill: "Nodes",
-    drawerTitle: "Nodes & Subscription",
-    refreshTip: "Refresh subscription",
-    addTip: "Add subscription or link",
-    themeTip: "Switch theme",
-    langTip: "Switch language",
-    closeTip: "Dismiss",
-    ipCopyTip: "Copy exit IP",
-    copied: "✓ Copied",
+    serversTitle: "Servers",
+    serversSub: "Servers, subscriptions & latency",
+    settingsTitle: "Settings",
+    settingsSub: "Appearance, tunnel, routing & privacy",
+    diagTitle: "Diagnostics",
+    diagSub: "Connection test, DNS/IPv6 leak check & live logs",
+    refresh: "Refresh",
+    addBtn: "+ Add",
+    fetching: "updating…",
     importLabel: "Subscription code or profile links",
     importPlaceholder: "Subscription code, https://…/sub/… or vless:// / trojan:// / vmess:// links",
     importAction: "Import",
     cancelBtn: "Cancel",
     clearSub: "Unlink Subscription",
-    clearSubConfirm: "Remove saved subscription and its remote nodes?",
+    clearSubConfirm: "Sure? Click again",
     empty: "No nodes yet. Add your subscription code or profile link to begin.",
     emptyCta: "Enter Subscription Code",
-    needSub: "Add your subscription code first (provided by admin).",
-    noSubYet: "No subscription linked",
-    noNode: "Select a node first.",
-    noCore: "Core binary not found. Use the GitHub Release build.",
-    fetching: "updating…",
-    unlimited: "Unlimited",
-    noExpiry: "No expiry",
-    expired: "Expired",
+    noMatch: "No nodes match your search.",
+    searchHint: "Search nodes…",
+    pingAll: "Ping All",
+    pinging: "Testing…",
+    fastest: "⚡ Fastest",
+    fltAll: "All",
+    fltFav: "Favorites",
+    fltMeb: "MEB / E2E",
+    fltDirect: "Direct",
     tunBtn: "Full VPN (TUN)",
     proxyBtn: "System Proxy",
     setupTun: "Enable Passwordless TUN",
-    setupTunBusy: "Authorizing…",
-    switchTun: "Switch to Full VPN (TUN)",
     browser: "↗ Open Isolated Browser",
     elevate: "Restart as Administrator",
-    logsBtn: "Copy Logs",
-    logsCopied: "✓ Copied",
-    removeNode: "Remove node",
     downLabel: "DOWNLOAD ↓",
     upLabel: "UPLOAD ↑",
-    sessionPrefix: "Session",
-    standby: "Standby",
-    mitmTitle: "SSL Inspection Detected",
+    copied: "✓ Copied",
+    unlimited: "Unlimited",
+    noExpiry: "No expiry",
+    expired: "Expired",
     mitmDetails: "Details",
     mitmHide: "Hide",
     copyPins: "Copy Pin",
     switchXh: "Use XHTTP",
-    privacy: {
-      e2e: "End-to-End Encrypted",
-      e2eMitm: "SSL Inspected · Inner E2E Active",
-      mitmWarn: "SSL Inspected · Use XHTTP",
-      direct: "Direct IP · Reality",
-      tls: "TLS Protected",
-      ready: "Ready to connect",
-    },
+    privE2e: "End-to-End Encrypted",
+    privDirect: "Direct IP · Reality",
+    privTls: "TLS Protected",
+    privMitmSafe: "SSL Inspected · Inner E2E Active",
+    privMitmWarn: "SSL Inspected · Use XHTTP",
+    applyNote: "Changes apply on reconnect for an active tunnel.",
+    reconnectNow: "Reconnect Now",
+    secGeneral: "GENERAL & APPEARANCE",
+    secTunnel: "TUNNEL & NETWORK",
+    secRouting: "ROUTING",
+    secDns: "DNS & PRIVACY",
+    secRecovery: "NETWORK RECOVERY",
+    langLabel: "Language",
+    themeLabel: "Theme",
+    themeDark: "Dark",
+    themeLight: "Light",
+    accentLabel: "Accent Color",
+    autostartLabel: "Launch at system startup",
+    autoconnectLabel: "Auto-connect on launch",
+    autoreconnectLabel: "Auto-reconnect when dropped",
+    killSwitchLabel: "Kill Switch (Leak Guard)",
+    killSwitchDesc: "Prevents leaks while reconnecting after an unexpected drop",
+    allowLanLabel: "Allow LAN Sharing",
+    allowLanDesc: "Allows devices on the same Wi-Fi to use this PC as a VPN proxy",
+    routeGlobal: "Global",
+    routeSmartTr: "Smart TR",
+    routeBypass: "Custom Bypass",
+    routeHintGlobal: "All internet traffic routes through the VPN tunnel.",
+    routeHintSmartTr: "Turkish (.tr) & local networks go direct; everything else uses VPN.",
+    routeHintBypass: "Listed domains and local networks bypass the VPN tunnel.",
+    bypassDomainsLabel: "Bypass domains / IPs",
+    bypassAppsLabel: "Bypass apps (TUN process names)",
+    dnsSystem: "System",
+    dnsCustom: "Custom",
+    adblockLabel: "Block Ads & Trackers",
+    adblockDesc: "Blocks known ad and tracker domains at the DNS layer",
+    ipv6Label: "IPv6 Tunnel",
+    repairDesc: "Clears stuck system proxy or TUN state without disrupting normal internet.",
+    repairBtn: "Repair / Reset Network",
+    diagBtn: "Connection & Leak Test",
+    diagBusy: "Testing…",
+    diagTunnel: "Tunnel",
+    diagExit: "Exit IP",
+    diagDns: "DNS",
+    diagIpv6: "IPv6",
+    logsEmpty: "No log entries yet.",
+    logsFilter: "Filter logs…",
+    logsClear: "Clear",
+    logsCopy: "Copy Logs",
+    applyBtn: "Apply",
+    nodeTag: { meb: "MEB", direct: "Direct", enc: "Encrypted" },
     mitm: (issuer, encrypted, hasPins) => {
       const base = encrypted
-        ? `This network inspects HTTPS (${issuer || "unknown"}). Inner encryption hides targets and traffic from the network.`
-        : `This network inspects HTTPS (${issuer || "unknown"}). Switch to XHTTP (Encrypted) or VMess for full privacy.`;
+        ? `This network inspects HTTPS (${issuer || "unknown"}). Inner encryption keeps targets private.`
+        : `This network inspects HTTPS (${issuer || "unknown"}). Switch to XHTTP (Encrypted) for full privacy.`;
       return hasPins ? `${base} For v2rayNG on phones, enter this fingerprint in the panel:` : base;
     },
-    protoShort: { auto: "Auto", xh: "XHTTP", direct: "Reality", upg: "Upgrade", ws: "WS", grpc: "gRPC" },
-    protoTag:   { auto: "Smart", xh: "MEB", direct: "Fastest", upg: "CDN", ws: "0-RTT", grpc: "H2" },
-    protoDesc: {
-      auto: "Starts with selected node and auto-falls back if blocked",
-      xh: "ML-KEM-768 inner encryption · bypasses SSL inspection",
-      direct: "Bypasses Cloudflare for direct VPS Reality speed",
-      upg: "Low-latency Cloudflare TCP tunnel",
-      ws: "Universal fallback with 0-RTT early data",
-      grpc: "Multiplexed HTTP/2 stream tunnel",
-    },
-    nodeTag: { meb: "MEB", direct: "Direct", enc: "Encrypted" },
   },
 };
 
+const $ = (id) => document.getElementById(id);
+const L = () => copy[locale];
+
+let page = "connect";
 let locale = "tr";
 let theme = "dark";
 let mood = "sage";
 let profiles = [];
-let selected = null;
+let autoNode = true;
+let selectedId = null;
 let activeId = null;
+let favorites = [];
+let settings = {
+  routingMode: "global",
+  dnsPreset: "cloudflare",
+  customDns: "",
+  bypassDomains: "",
+  bypassApps: "",
+  blockAds: false,
+  ipv6Enabled: false,
+  tunMtu: 1400,
+  autostart: false,
+  autoConnect: false,
+  autoReconnect: true,
+  killSwitch: false,
+  allowLan: false,
+};
+let settingsDirtyWhileRunning = false;
+
 let running = false;
 let busy = false;
 let exitIp = "";
@@ -186,19 +271,23 @@ let tunMode = false;
 let tunArmed = false;
 let tunPasswordless = false;
 let canInstallTunService = false;
-let selectedProto = "auto";
 let network = null;
-let systemProxy = null;
 let subscription = "";
 let subInfo = null;
 let remoteAt = null;
 let connectingNote = "";
 let mitmExpanded = false;
-let drawerOpen = false;
 let ipCopied = false;
 let toggleSeq = 0;
+let confirmClearAt = 0;
 
-// Live traffic telemetry state
+let nodeSearch = "";
+let serverFilter = "all";
+let sortByPing = false;
+let pingingAll = false;
+const nodePings = new Map();
+let cachedLogs = [];
+
 let downBps = 0;
 let upBps = 0;
 let totalDown = 0;
@@ -207,38 +296,8 @@ const HIST_LEN = 36;
 const histDown = new Array(HIST_LEN).fill(0);
 const histUp = new Array(HIST_LEN).fill(0);
 
-// Canvas interaction state
-let targetMouseX = 0.5;
-let targetMouseY = 0.44;
-let mouseX = 0.5;
-let mouseY = 0.44;
-const MOTES = Array.from({ length: 24 }, (_, idx) => ({
-  x: Math.random(),
-  y: Math.random(),
-  r: 0.9 + Math.random() * 1.5,
-  vx: (Math.random() - 0.5) * 0.00032,
-  vy: -0.00015 - Math.random() * 0.0003,
-  bright: idx % 2 === 0,
-}));
-
-const _elCache = Object.create(null);
-const $ = (id) => _elCache[id] || (_elCache[id] = document.getElementById(id));
-const L = () => copy[locale];
-const moodDots = Array.from(document.querySelectorAll("#moodPicker .mood-dot"));
-const protoBtns = Array.from(document.querySelectorAll("#protoRibbon .proto-btn"));
-let lastPaintedLocale = "";
-let lastNodesSig = "";
-let chartDirty = true;
-let chartCtx = null;
-let chartW = 0;
-let chartH = 0;
-let chartDpr = 1;
-let silkW = 0;
-let silkH = 0;
-let rootRect = { left: 0, top: 0, width: 880, height: 620 };
-
 function selectedProfile() {
-  return profiles.find((p) => p.id === selected) || profiles[0] || null;
+  return profiles.find((p) => p.id === selectedId) || profiles[0] || null;
 }
 
 function activeProfile() {
@@ -253,7 +312,7 @@ function fmtSpeed(bps) {
   return mbps >= 100 ? `${mbps.toFixed(0)} Mbps` : `${mbps.toFixed(1)} Mbps`;
 }
 
-function fmtSessionBytes(bytes) {
+function fmtBytes(bytes) {
   const v = Math.max(0, Number(bytes) || 0);
   if (v < 1024 * 1024) return `${Math.round(v / 1024)} KB`;
   const mb = v / (1024 * 1024);
@@ -261,11 +320,10 @@ function fmtSessionBytes(bytes) {
   return `${(mb / 1024).toFixed(2)} GB`;
 }
 
-function fmtQuotaBytes(n) {
+function fmtQuota(n) {
   const v = Math.max(0, Number(n) || 0);
-  const GB = 1024 * 1024 * 1024;
   if (v === 0) return "0 GB";
-  const gb = v / GB;
+  const gb = v / (1024 * 1024 * 1024);
   if (gb < 0.01) return `${(v / (1024 * 1024)).toFixed(1)} MB`;
   return gb >= 100 ? `${gb.toFixed(0)} GB` : `${gb.toFixed(1)} GB`;
 }
@@ -279,47 +337,27 @@ function fmtDuration(startMs) {
   return `${h}:${m}:${s}`;
 }
 
-function formatSyncTime(iso) {
-  if (!iso) return "";
-  try {
-    return new Date(iso).toLocaleTimeString(locale === "en" ? "en-GB" : "tr-TR", { hour: "2-digit", minute: "2-digit" });
-  } catch {
-    return "";
-  }
+function setPage(next) {
+  page = next;
+  $("appShell").dataset.page = page;
+  document.querySelectorAll(".nav-btn").forEach((btn) => {
+    const act = btn.dataset.page === page;
+    btn.classList.toggle("active", act);
+    btn.setAttribute("aria-selected", String(act));
+  });
+  ["connect", "servers", "settings", "diagnostics"].forEach((p) => {
+    $(`page-${p}`).hidden = p !== page;
+  });
+  if (page === "diagnostics") loadLogs();
 }
 
-function resetTraffic() {
-  downBps = 0;
-  upBps = 0;
-  totalDown = 0;
-  totalUp = 0;
-  histDown.fill(0);
-  histUp.fill(0);
-  chartDirty = true;
-  paintTrafficNumbers();
-}
-
-function paintTrafficNumbers() {
-  const T = L();
-  $("downSpeed").textContent = fmtSpeed(downBps);
-  $("upSpeed").textContent = fmtSpeed(upBps);
-  $("downSession").textContent = running ? `${T.sessionPrefix}: ${fmtSessionBytes(totalDown)}` : T.standby;
-  $("upSession").textContent = running ? `${T.sessionPrefix}: ${fmtSessionBytes(totalUp)}` : "—";
-  $("sessionTimer").textContent = fmtDuration(connectedAt);
-}
-
-function setDrawerOpen(open, focusImport = false) {
-  drawerOpen = Boolean(open);
-  $("solsticeRoot").classList.toggle("drawer-open", drawerOpen);
-  $("drawerBackdrop").setAttribute("aria-hidden", String(!drawerOpen));
-  if (drawerOpen && focusImport) setImportOpen(true);
-}
-
-function setImportOpen(open) {
-  const show = Boolean(open);
-  $("manual").hidden = !show;
-  $("manualToggle").setAttribute("aria-expanded", String(show));
-  if (show) $("paste").focus();
+function showErr(msg) {
+  const raw = String(msg || "");
+  const needAdmin = raw.includes("NEED_ADMIN:");
+  const text = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, "").replace("NEED_ADMIN:", "");
+  $("errBox").hidden = !text;
+  $("err").textContent = text;
+  $("elevateBtn").hidden = !(needAdmin && document.documentElement.dataset.os === "win32");
 }
 
 function nodeTagInfo(n, T) {
@@ -332,272 +370,479 @@ function nodeTagInfo(n, T) {
   return { text: map[net] || net.toUpperCase() || "TCP", accent: false };
 }
 
+function drawSparkline() {
+  const canvas = $("speedChart");
+  if (!canvas || !running) return;
+  const rect = canvas.getBoundingClientRect();
+  if (rect.width <= 1 || rect.height <= 1) return;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  const w = Math.round(rect.width * dpr);
+  const h = Math.round(rect.height * dpr);
+  if (canvas.width !== w || canvas.height !== h) {
+    canvas.width = w;
+    canvas.height = h;
+  }
+  const ctx = canvas.getContext("2d");
+  ctx.clearRect(0, 0, w, h);
+
+  const cs = getComputedStyle(document.documentElement);
+  const c1 = cs.getPropertyValue("--c1").trim() || "#5eead4";
+  const c2 = cs.getPropertyValue("--c2").trim() || "#fbbf24";
+  const maxVal = Math.max(256 * 1024, ...histDown, ...histUp) * 1.15;
+
+  const plot = (arr, color, lw) => {
+    const step = w / (arr.length - 1);
+    ctx.beginPath();
+    arr.forEach((val, i) => {
+      const x = i * step;
+      const y = h - 3 * dpr - (val / maxVal) * (h - 8 * dpr);
+      if (i === 0) ctx.moveTo(x, y);
+      else ctx.lineTo(x, y);
+    });
+    ctx.strokeStyle = color;
+    ctx.lineWidth = lw * dpr;
+    ctx.stroke();
+  };
+  plot(histUp, c2, 1.3);
+  plot(histDown, c1, 1.8);
+}
+
 function renderQuota(T) {
-  const pill = $("quotaPill");
-  const card = $("subQuotaBar");
-  if (!subscription || !subInfo) {
-    pill.hidden = true;
-    card.hidden = true;
+  const sq = $("sidebarQuota");
+  const strip = $("subStrip");
+  if (!subscription) {
+    sq.hidden = true;
+    strip.hidden = true;
+    return;
+  }
+  strip.hidden = false;
+  if (!subInfo) {
+    sq.hidden = true;
+    $("subStripInfo").textContent = `${subscription} · ${profiles.length}`;
     return;
   }
   const used = (subInfo.upload || 0) + (subInfo.download || 0);
   const total = subInfo.total || 0;
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
-  const quotaStr = total > 0 ? `${fmtQuotaBytes(used)} / ${fmtQuotaBytes(total)}` : `${fmtQuotaBytes(used)} / ${T.unlimited}`;
-  let expStr = T.noExpiry;
+  const qStr = total > 0 ? `${fmtQuota(used)} / ${fmtQuota(total)}` : `${fmtQuota(used)} / ${T.unlimited}`;
+  let eStr = T.noExpiry;
   if (subInfo.expire > 0) {
     const ms = subInfo.expire * 1000;
-    const days = Math.ceil((ms - Date.now()) / 86400000);
-    expStr = days < 0 ? T.expired : new Date(ms).toLocaleDateString(locale === "en" ? "en-GB" : "tr-TR");
+    eStr = ms < Date.now() ? T.expired : new Date(ms).toLocaleDateString(locale === "en" ? "en-GB" : "tr-TR");
   }
-  $("quotaPillText").textContent = quotaStr;
-  $("quotaPillExpire").textContent = expStr;
-  $("quotaMiniTrack").hidden = total <= 0;
-  $("quotaMiniFill").style.width = `${pct}%`;
-  pill.hidden = false;
+  sq.hidden = false;
+  $("sqText").textContent = qStr;
+  $("sqExpire").textContent = eStr;
+  $("sqTrack").hidden = total <= 0;
+  $("sqFill").style.width = `${pct}%`;
+  $("subStripInfo").textContent = `${qStr}  ·  ${eStr}`;
+}
 
-  $("subQuotaText").textContent = quotaStr;
-  $("subExpireText").textContent = expStr;
-  $("subQuotaTrack").hidden = total <= 0;
-  const fill = $("subQuotaFill");
-  fill.style.width = `${pct}%`;
-  fill.className = `sub-quota-fill${pct >= 90 ? " danger" : pct >= 75 ? " warn" : ""}`;
-  card.hidden = false;
+function renderServers(T) {
+  const ul = $("nodes");
+  ul.innerHTML = "";
+
+  if (!profiles.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.innerHTML = `<p>${T.empty}</p><button type="button" class="btn-accent-sm">${T.emptyCta}</button>`;
+    empty.querySelector("button").addEventListener("click", () => {
+      $("manual").hidden = false;
+      $("paste").focus();
+    });
+    ul.appendChild(empty);
+    return;
+  }
+
+  const q = nodeSearch.trim().toLowerCase();
+  const favSet = new Set(favorites);
+
+  // Pinned top AUTO card when All filter & empty search
+  if (serverFilter === "all" && !q) {
+    const li = document.createElement("li");
+    li.className = `node-row${autoNode ? " selected" : ""}${autoNode && running ? " connected" : ""}`;
+    li.innerHTML = `
+      <button type="button" class="node-main">
+        <span class="node-left">
+          <span class="node-dot"></span>
+          <span class="node-copy">
+            <span class="node-name"></span>
+            <span class="node-sub"></span>
+          </span>
+        </span>
+        <span class="node-right"><span class="node-tag accent mono">AUTO</span></span>
+      </button>`;
+    li.querySelector(".node-name").textContent = T.autoTitle;
+    li.querySelector(".node-sub").textContent = T.autoDesc;
+    li.querySelector(".node-main").addEventListener("click", async () => {
+      if (busy) return;
+      autoNode = true;
+      await window.aether.setSelection(selectedId, true);
+      setPage("connect");
+      paint();
+      if (running) await connectCurrent();
+    });
+    ul.appendChild(li);
+  }
+
+  let list = profiles.filter((p) => {
+    if (serverFilter === "fav" && !favSet.has(p.id)) return false;
+    if (serverFilter === "meb" && !((p.meta && p.meta.net === "xhttp") || (p.meta && p.meta.encrypted))) return false;
+    if (serverFilter === "direct" && !(p.meta && p.meta.net === "reality")) return false;
+    if (q) {
+      const hay = `${p.name} ${p.domain} ${(p.meta && p.meta.proto) || ""} ${(p.meta && p.meta.net) || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+
+  list = list.slice().sort((a, b) => {
+    const af = favSet.has(a.id) ? 0 : 1;
+    const bf = favSet.has(b.id) ? 0 : 1;
+    if (af !== bf) return af - bf;
+    if (sortByPing) {
+      const ap = nodePings.has(a.id) ? (nodePings.get(a.id) ?? 999999) : 888888;
+      const bp = nodePings.has(b.id) ? (nodePings.get(b.id) ?? 999999) : 888888;
+      return ap - bp;
+    }
+    return 0;
+  });
+
+  if (!list.length) {
+    const empty = document.createElement("div");
+    empty.className = "empty-state";
+    empty.textContent = T.noMatch;
+    ul.appendChild(empty);
+    return;
+  }
+
+  const sel = selectedId || (profiles[0] && profiles[0].id);
+  for (const n of list) {
+    const isSel = !autoNode && n.id === sel;
+    const isConn = running && n.id === activeId;
+    const isFav = favSet.has(n.id);
+    const tag = nodeTagInfo(n, T);
+    const li = document.createElement("li");
+    li.className = `node-row${isSel ? " selected" : ""}${isConn ? " connected" : ""}`;
+
+    const mainBtn = document.createElement("button");
+    mainBtn.type = "button";
+    mainBtn.className = "node-main";
+
+    let pingHtml = "";
+    if (nodePings.has(n.id)) {
+      const ms = nodePings.get(n.id);
+      if (ms == null) pingHtml = `<span class="ping-pill err mono">×</span>`;
+      else {
+        const cls = ms < 90 ? "ok" : (ms < 200 ? "warn" : "err");
+        pingHtml = `<span class="ping-pill ${cls} mono">${ms}ms</span>`;
+      }
+    } else if (pingingAll) {
+      pingHtml = `<span class="ping-pill mono">…</span>`;
+    }
+
+    mainBtn.innerHTML = `
+      <span class="node-left">
+        <span class="node-dot"></span>
+        <span class="node-copy">
+          <span class="node-name"></span>
+          <span class="node-sub mono"></span>
+        </span>
+      </span>
+      <span class="node-right">
+        ${pingHtml}
+        <span class="node-tag${tag.accent ? " accent" : ""} mono"></span>
+      </span>`;
+    mainBtn.querySelector(".node-name").textContent = n.name;
+    mainBtn.querySelector(".node-sub").textContent = `${(n.meta && n.meta.proto) || ""} · ${n.domain}`;
+    mainBtn.querySelector(".node-tag").textContent = tag.text;
+
+    mainBtn.addEventListener("click", async () => {
+      if (busy) return;
+      autoNode = false;
+      selectedId = n.id;
+      await window.aether.setSelection(selectedId, false);
+      setPage("connect");
+      paint();
+      if (running && n.id !== activeId) {
+        await connectNow(n.id, "exact");
+      }
+    });
+    mainBtn.addEventListener("contextmenu", async (ev) => {
+      ev.preventDefault();
+      const r = await window.aether.pingOne(n.id);
+      if (r) nodePings.set(r.profileId, r.latencyMs);
+      renderServers(L());
+    });
+    li.appendChild(mainBtn);
+
+    const favBtn = document.createElement("button");
+    favBtn.type = "button";
+    favBtn.className = `node-action${isFav ? " fav" : ""}`;
+    favBtn.textContent = isFav ? "★" : "☆";
+    favBtn.addEventListener("click", async () => {
+      favorites = await window.aether.toggleFavorite(n.id);
+      paint();
+    });
+    li.appendChild(favBtn);
+
+    if (n.source === "local") {
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "node-action del";
+      delBtn.textContent = "×";
+      delBtn.addEventListener("click", async () => {
+        profiles = await window.aether.removeProfile(n.id);
+        if (selectedId === n.id) selectedId = profiles[0] ? profiles[0].id : null;
+        await window.aether.setSelection(selectedId, autoNode);
+        paint();
+      });
+      li.appendChild(delBtn);
+    }
+
+    ul.appendChild(li);
+  }
+}
+
+function paintSettings(T) {
+  $("settingsTitle").textContent = T.settingsTitle;
+  $("settingsSub").textContent = T.settingsSub;
+  $("settingsApplyNote").textContent = T.applyNote;
+  $("reconnectNowBtn").textContent = T.reconnectNow;
+  $("reconnectBar").hidden = !(running && settingsDirtyWhileRunning);
+  $("settingsDirtyDot").hidden = !(running && settingsDirtyWhileRunning);
+
+  $("secGeneral").textContent = T.secGeneral;
+  $("secTunnel").textContent = T.secTunnel;
+  $("secRouting").textContent = T.secRouting;
+  $("secDns").textContent = T.secDns;
+  $("secRecovery").textContent = T.secRecovery;
+
+  $("langLabel").textContent = T.langLabel;
+  $("themeLabel").textContent = T.themeLabel;
+  $("themeDark").textContent = T.themeDark;
+  $("themeLight").textContent = T.themeLight;
+  $("accentLabel").textContent = T.accentLabel;
+  $("autostartLabel").textContent = T.autostartLabel;
+  $("autoconnectLabel").textContent = T.autoconnectLabel;
+  $("autoreconnectLabel").textContent = T.autoreconnectLabel;
+  $("killSwitchLabel").textContent = T.killSwitchLabel;
+  $("killSwitchDesc").textContent = T.killSwitchDesc;
+  $("allowLanLabel").textContent = T.allowLanLabel;
+  $("allowLanDesc").textContent = T.allowLanDesc;
+  $("routeGlobal").textContent = T.routeGlobal;
+  $("routeSmartTr").textContent = T.routeSmartTr;
+  $("routeBypass").textContent = T.routeBypass;
+  $("bypassDomainsLabel").textContent = T.bypassDomainsLabel;
+  $("bypassAppsLabel").textContent = T.bypassAppsLabel;
+  $("dnsSystem").textContent = T.dnsSystem;
+  $("dnsCustom").textContent = T.dnsCustom;
+  $("adblockLabel").textContent = T.adblockLabel;
+  $("adblockDesc").textContent = T.adblockDesc;
+  $("ipv6Label").textContent = T.ipv6Label;
+  $("repairDesc").textContent = T.repairDesc;
+  $("repairBtn").textContent = T.repairBtn;
+  $("applyRoutingBtn").textContent = T.applyBtn;
+  $("applyDnsBtn").textContent = T.applyBtn;
+
+  $("langTr").classList.toggle("active", locale !== "en");
+  $("langEn").classList.toggle("active", locale === "en");
+  $("themeDark").classList.toggle("active", theme !== "light");
+  $("themeLight").classList.toggle("active", theme === "light");
+  document.querySelectorAll("#moodPicker .swatch").forEach((s) => s.classList.toggle("active", s.dataset.mood === mood));
+
+  $("setAutostart").checked = Boolean(settings.autostart);
+  $("setAutoConnect").checked = Boolean(settings.autoConnect);
+  $("setAutoReconnect").checked = settings.autoReconnect !== false;
+  $("setKillSwitch").checked = Boolean(settings.killSwitch);
+  $("setAllowLan").checked = Boolean(settings.allowLan);
+  $("setBlockAds").checked = Boolean(settings.blockAds);
+  $("setIpv6").checked = Boolean(settings.ipv6Enabled);
+
+  document.querySelectorAll("#mtuGroup .seg-chip").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.mtu) === Number(settings.tunMtu || 1400));
+  });
+  document.querySelectorAll("#routingGroup .seg-bar-btn").forEach((b) => {
+    b.classList.toggle("active", b.dataset.route === (settings.routingMode || "global"));
+  });
+  $("routeHint").textContent = settings.routingMode === "smart_tr"
+    ? T.routeHintSmartTr
+    : (settings.routingMode === "bypass" ? T.routeHintBypass : T.routeHintGlobal);
+  $("bypassDomainsWrap").hidden = !(settings.routingMode === "smart_tr" || settings.routingMode === "bypass");
+  if (document.activeElement !== $("setBypassDomains")) $("setBypassDomains").value = settings.bypassDomains || "";
+  if (document.activeElement !== $("setBypassApps")) $("setBypassApps").value = settings.bypassApps || "";
+
+  document.querySelectorAll("#dnsGroup .seg-chip").forEach((b) => {
+    b.classList.toggle("active", b.dataset.dns === (settings.dnsPreset || "cloudflare"));
+  });
+  $("customDnsWrap").hidden = settings.dnsPreset !== "custom";
+  if (document.activeElement !== $("setCustomDns")) $("setCustomDns").value = settings.customDns || "";
+}
+
+function paintTraffic() {
+  $("downSpeed").textContent = fmtSpeed(downBps);
+  $("upSpeed").textContent = fmtSpeed(upBps);
+  $("downSession").textContent = fmtBytes(totalDown);
+  $("upSession").textContent = fmtBytes(totalUp);
+  drawSparkline();
 }
 
 function paint() {
   const T = L();
-  const p = activeProfile();
+  const ap = activeProfile();
   const state = busy ? "busy" : (running ? "up" : "down");
 
   document.documentElement.lang = locale;
   document.documentElement.dataset.theme = theme;
   document.documentElement.dataset.mood = mood;
-  $("solsticeRoot").dataset.state = state;
+  $("appShell").dataset.state = state;
 
-  // Mood active dot (cached NodeList)
-  for (let i = 0; i < moodDots.length; i += 1) {
-    moodDots[i].classList.toggle("active", moodDots[i].dataset.mood === mood);
-  }
-
-  // Static locale labels & tooltips — only write DOM when locale changes!
-  if (locale !== lastPaintedLocale) {
-    lastPaintedLocale = locale;
-    $("themeToggle").title = T.themeTip;
-    $("themeToggle").setAttribute("aria-label", T.themeTip);
-    $("nodesPillLabel").textContent = T.nodesPill;
-    $("drawerTitle").textContent = T.drawerTitle;
-    $("reload").title = T.refreshTip;
-    $("manualToggle").title = T.addTip;
-    $("closeDrawerBtn").title = T.closeTip;
-    $("errClose").title = T.closeTip;
-    $("ipBadge").title = T.ipCopyTip;
-    $("lang").textContent = locale.toUpperCase();
-    $("lang").title = T.langTip;
-    $("importLabel").textContent = T.importLabel;
-    $("paste").placeholder = T.importPlaceholder;
-    $("cancelImport").textContent = T.cancelBtn;
-    $("add").textContent = T.importAction;
-    $("clearSubBtn").textContent = T.clearSub;
-    $("elevateBtn").textContent = T.elevate;
-    $("copyLogsText").textContent = T.logsBtn;
-    $("downLabel").textContent = T.downLabel;
-    $("upLabel").textContent = T.upLabel;
-    $("modeTun").textContent = T.tunBtn;
-    $("modeProxy").textContent = T.proxyBtn;
-    $("setupTunText").textContent = T.setupTun;
-    $("launchBrowserText").textContent = T.browser;
-    $("emptyHeroCta").textContent = T.emptyCta;
-    const protoIds = {
-      auto: ["pNameAuto", "pTagAuto"],
-      xh: ["pNameXh", "pTagXh"],
-      direct: ["pNameDirect", "pTagDirect"],
-      upg: ["pNameUpg", "pTagUpg"],
-      ws: ["pNameWs", "pTagWs"],
-      grpc: ["pNameGrpc", "pTagGrpc"],
-    };
-    for (let i = 0; i < PROTO_ORDER.length; i += 1) {
-      const id = PROTO_ORDER[i];
-      $(protoIds[id][0]).textContent = T.protoShort[id];
-      $(protoIds[id][1]).textContent = T.protoTag[id];
-    }
-  }
+  // Sidebar labels & counts
+  $("navConnect").textContent = T.navConnect;
+  $("navServers").textContent = T.navServers;
+  $("navSettings").textContent = T.navSettings;
+  $("navDiagnostics").textContent = T.navDiagnostics;
   $("serverCount").textContent = String(profiles.length);
-  $("clearSubBtn").hidden = !subscription;
+  $("serverCount").hidden = profiles.length === 0;
+  $("sidebarStatusTxt").textContent = busy ? T.busy : (running ? T.protected : T.unprotected);
 
-  // Encryption / MITM Context Capsule
+  // MITM notice
   const mitm = Boolean(network && network.mitm);
-  const isEnc = Boolean(p && p.meta && p.meta.encrypted);
-  const isReal = Boolean(p && p.meta && p.meta.net === "reality");
-  let privText = T.privacy.ready;
-  let privTone = "neutral";
-  if (busy) {
-    privText = connectingNote || T.busy;
-  } else if (mitm) {
-    privText = isEnc ? T.privacy.e2eMitm : T.privacy.mitmWarn;
-    privTone = isEnc ? "safe" : "warn";
-  } else if (running) {
-    privText = isReal ? T.privacy.direct : (isEnc ? T.privacy.e2e : T.privacy.tls);
-    privTone = "safe";
-  }
-  $("privacyBadge").dataset.tone = privTone;
-  $("privacyText").textContent = privText;
-  $("timerSep").hidden = !running;
-  $("sessionTimer").hidden = !running;
-  $("netNoticeToggle").hidden = !mitm;
+  const isEnc = Boolean(ap && ap.meta && ap.meta.encrypted);
+  $("netNotice").hidden = !mitm;
   if (mitm) {
+    const pins = (network && network.pins) || [];
+    $("mitmSummary").textContent = isEnc ? T.privMitmSafe : T.privMitmWarn;
     $("netNoticeToggle").textContent = mitmExpanded ? T.mitmHide : T.mitmDetails;
-    $("netNoticeToggle").setAttribute("aria-expanded", String(mitmExpanded));
-  }
-
-  // Expandable MITM details panel
-  const notice = $("netNotice");
-  const pins = (network && network.pins) || [];
-  notice.hidden = !(mitm && mitmExpanded);
-  if (mitm) {
-    notice.classList.toggle("safe", isEnc);
-    $("mitmTitle").textContent = T.mitmTitle;
-    $("mitmIssuer").textContent = network.issuer ? `· ${network.issuer}` : "";
+    $("mitmDetails").hidden = !mitmExpanded;
     $("netNoticeText").textContent = T.mitm(network.issuer, isEnc, pins.length > 0);
+    $("mitmPinRow").hidden = !pins.length;
     $("netPins").textContent = pins.join("\n");
-    $("netPins").hidden = !pins.length;
-    $("copyPins").hidden = !pins.length;
     $("copyPins").textContent = T.copyPins;
     $("switchXhBtn").hidden = isEnc || !profiles.some((x) => x.meta && x.meta.net === "xhttp");
     $("switchXhBtn").textContent = T.switchXh;
   }
 
-  // Living Organic Pebble & Hero
+  // Page 1: Connect
+  let statusLine = T.unprotected;
+  if (busy) statusLine = connectingNote || T.busy;
+  else if (running) {
+    const isReal = Boolean(ap && ap.meta && ap.meta.net === "reality");
+    const enc = isReal ? T.privDirect : (isEnc ? T.privE2e : T.privTls);
+    statusLine = `${T.protected} · ${enc} · ${fmtDuration(connectedAt)}`;
+  }
+  $("statusPillText").textContent = statusLine;
   $("statusWord").textContent = busy ? T.busy : (running ? T.up : T.go);
-  $("pebbleSub").textContent = busy ? T.touchCancel : (running ? T.touchStop : T.touchConnect);
-  $("activeNode").textContent = p ? p.name : T.pick;
+  $("powerSub").hidden = !busy;
+  $("powerSub").textContent = T.cancel;
 
-  const showLiveMeta = running && Boolean(exitIp);
-  $("ipBadge").hidden = !showLiveMeta;
-  if (showLiveMeta) $("ipValue").textContent = ipCopied ? T.copied : exitIp;
-  $("pingBadge").hidden = !(running && latencyMs > 0);
-  if (running && latencyMs > 0) $("pingValue").textContent = `${latencyMs} ms`;
-  $("heroHint").hidden = showLiveMeta || !profiles.length;
-  $("heroHint").textContent = busy ? (connectingNote || T.busy) : (T.protoDesc[selectedProto] || "");
-  $("emptyHeroCta").hidden = profiles.length > 0;
+  const hasProfiles = profiles.length > 0;
+  $("activeServerCard").hidden = !hasProfiles;
+  $("emptyHeroCta").hidden = hasProfiles;
+  $("emptyHeroCta").textContent = T.emptyCta;
+  $("changeServerLabel").textContent = T.change;
 
-  paintTrafficNumbers();
-
-  // Liquid Spring-Sliding 6-Protocol Ribbon (cached NodeList)
-  const pIdx = Math.max(0, PROTO_ORDER.indexOf(selectedProto));
-  $("protoSlider").style.transform = `translate3d(${pIdx * 100}%, 0, 0)`;
-  for (let i = 0; i < protoBtns.length; i += 1) {
-    const btn = protoBtns[i];
-    const act = btn.dataset.proto === selectedProto;
-    btn.classList.toggle("active", act);
-    btn.setAttribute("aria-checked", String(act));
+  if (hasProfiles) {
+    if (autoNode) {
+      $("activeNode").textContent = T.autoTitle;
+      $("activeNodeSub").textContent = running && ap ? `${ap.name} · ${ap.meta.proto}` : T.autoDesc;
+      $("activeNodeBadge").textContent = "AUTO";
+    } else {
+      const sp = selectedProfile();
+      $("activeNode").textContent = sp ? sp.name : T.pick;
+      $("activeNodeSub").textContent = sp ? `${sp.meta.proto} · ${sp.domain}` : "";
+      const ms = sp && nodePings.get(sp.id);
+      $("activeNodeBadge").textContent = ms ? `${ms}ms` : (sp ? nodeTagInfo(sp, T).text : "");
+    }
   }
 
-  // Tunnel Mode Switch + Contextual Assistant Buttons
-  $("modeSwitch").dataset.active = tunMode ? "tun" : "proxy";
+  $("modeTun").textContent = T.tunBtn;
+  $("modeProxy").textContent = T.proxyBtn;
   $("modeTun").classList.toggle("on", tunMode);
   $("modeProxy").classList.toggle("on", !tunMode);
-  $("modeTun").setAttribute("aria-pressed", String(tunMode));
-  $("modeProxy").setAttribute("aria-pressed", String(!tunMode));
+  $("setupTunBtn").hidden = !(canInstallTunService && !tunPasswordless);
+  $("setupTunBtn").textContent = T.setupTun;
+  $("launchBrowserBtn").hidden = !(!tunMode && running);
+  $("launchBrowserBtn").textContent = T.browser;
 
-  const showInstall = canInstallTunService && !tunPasswordless;
-  const showProxyBrowser = !tunMode && (running || Boolean(systemProxy && !systemProxy.supported));
-  const setupBtn = $("setupTunBtn");
-  setupBtn.hidden = !showInstall;
-  setupBtn.disabled = busy;
-
-  const browserBtn = $("launchBrowserBtn");
-  browserBtn.hidden = !showProxyBrowser;
-
-  // Subscription & Quota
-  $("fetchHint").textContent = subscription || T.noSubYet;
-  const syncT = formatSyncTime(remoteAt);
-  $("remoteTime").textContent = subscription && syncT ? `· ${syncT}` : "";
-  renderQuota(T);
-  chartDirty = true;
-
-  // Nodes List inside Drawer (memoized + DocumentFragment — zero DOM rebuild on unchanged state)
-  const selId = selected || (p && p.id) || "";
-  const sig = `${locale}|${running ? 1 : 0}|${activeId || ""}|${selId}|${profiles.map((x) => `${x.id}:${x.name}:${x.source}`).join(",")}`;
-  if (sig === lastNodesSig) return;
-  lastNodesSig = sig;
-
-  const ul = $("nodes");
-  if (!profiles.length) {
-    ul.innerHTML = "";
-    const empty = document.createElement("div");
-    empty.className = "empty-state";
-    empty.innerHTML = `<p>${T.empty}</p><button type="button" class="btn-accent-sm" id="emptyDrawerCta">${T.emptyCta}</button>`;
-    empty.querySelector("#emptyDrawerCta").addEventListener("click", () => setImportOpen(true));
-    ul.appendChild(empty);
-    return;
+  // Connected telemetry (ONLY visible while running!)
+  $("telemetryCard").hidden = !running;
+  if (running) {
+    $("ipValue").textContent = ipCopied ? T.copied : (exitIp || "—");
+    $("pingValue").textContent = latencyMs > 0 ? `${latencyMs} ms` : "—";
+    $("downLabel").textContent = T.downLabel;
+    $("upLabel").textContent = T.upLabel;
+    paintTraffic();
   }
 
-  const frag = document.createDocumentFragment();
-  profiles.forEach((n) => {
-    const li = document.createElement("li");
-    li.className = "node-row";
-    if (n.id === selId) li.classList.add("selected");
-    if (running && n.id === activeId) li.classList.add("connected");
-
-    const tag = nodeTagInfo(n, T);
-    const btn = document.createElement("button");
-    btn.type = "button";
-    btn.className = "node-main";
-    btn.innerHTML = `
-      <span class="node-left">
-        <span class="node-dot" aria-hidden="true"></span>
-        <span class="node-copy">
-          <span class="node-name"></span>
-          <span class="node-sub"></span>
-        </span>
-      </span>
-      <span class="node-tag${tag.accent ? " accent" : ""}"></span>`;
-    btn.querySelector(".node-name").textContent = n.name;
-    btn.querySelector(".node-sub").textContent = `${(n.meta && n.meta.proto) || ""} · ${n.domain}`;
-    btn.querySelector(".node-tag").textContent = tag.text;
-
-    btn.addEventListener("click", async () => {
-      if (busy) return;
-      selected = n.id;
-      window.aether.setSelection(selected, selectedProto);
-      setDrawerOpen(false);
-      paint();
-      if (running && n.id !== activeId) {
-        await connectNow(n.id, selectedProto);
-      }
-    });
-    li.appendChild(btn);
-
-    if (n.source === "local") {
-      const del = document.createElement("button");
-      del.type = "button";
-      del.className = "node-delete";
-      del.title = T.removeNode;
-      del.setAttribute("aria-label", T.removeNode);
-      del.innerHTML = CLOSE_SVG;
-      del.addEventListener("click", async (ev) => {
-        ev.stopPropagation();
-        profiles = await window.aether.removeProfile(n.id);
-        if (selected === n.id) selected = profiles[0] ? profiles[0].id : null;
-        window.aether.setSelection(selected, selectedProto);
-        paint();
-      });
-      li.appendChild(del);
-    }
-
-    frag.appendChild(li);
+  // Page 2: Servers
+  $("serversTitle").textContent = T.serversTitle;
+  $("fetchHint").textContent = subscription || T.serversSub;
+  $("reload").textContent = T.refresh;
+  $("manualToggle").textContent = T.addBtn;
+  $("importLabel").textContent = T.importLabel;
+  $("paste").placeholder = T.importPlaceholder;
+  $("cancelImport").textContent = T.cancelBtn;
+  $("add").textContent = T.importAction;
+  $("clearSubBtn").textContent = Date.now() < confirmClearAt ? T.clearSubConfirm : T.clearSub;
+  $("nodeSearch").placeholder = T.searchHint;
+  $("pingAllBtn").textContent = pingingAll ? T.pinging : T.pingAll;
+  $("fastestBtn").textContent = T.fastest;
+  $("sortPingBtn").classList.toggle("active", sortByPing);
+  $("fltAll").textContent = T.fltAll;
+  $("fltFav").textContent = favorites.length ? `${T.fltFav} (${favorites.length})` : T.fltFav;
+  $("fltMeb").textContent = T.fltMeb;
+  $("fltDirect").textContent = T.fltDirect;
+  document.querySelectorAll("#filterRow .seg-chip").forEach((b) => {
+    b.classList.toggle("active", b.dataset.filter === serverFilter);
   });
-  ul.replaceChildren(frag);
+  $("serversControls").hidden = !hasProfiles;
+
+  renderQuota(T);
+  renderServers(T);
+  paintSettings(T);
+
+  // Page 4: Diagnostics
+  $("diagTitle").textContent = T.diagTitle;
+  $("diagSub").textContent = T.diagSub;
+  $("runDiagBtn").textContent = T.diagBtn;
+  $("diagTunnelLbl").textContent = T.diagTunnel;
+  $("diagExitLbl").textContent = T.diagExit;
+  $("diagDnsLbl").textContent = T.diagDns;
+  $("diagIpv6Lbl").textContent = T.diagIpv6;
+  $("logFilter").placeholder = T.logsFilter;
+  $("clearLogsBtn").textContent = T.logsClear;
+  $("copyLogsBtn").textContent = T.logsCopy;
 }
 
-function showErr(msg) {
-  const raw = String(msg || "");
-  const needAdmin = raw.includes("NEED_ADMIN:");
-  const text = raw.replace(/^Error invoking remote method '[^']+': (Error: )?/, "").replace("NEED_ADMIN:", "");
-  $("errBox").hidden = !text;
-  $("err").textContent = text;
-  $("elevateBtn").hidden = !(needAdmin && document.documentElement.dataset.os === "win32");
+function renderLogs() {
+  const box = $("logsBox");
+  const q = $("logFilter").value.trim().toLowerCase();
+  const lines = q ? cachedLogs.filter((l) => l.toLowerCase().includes(q)) : cachedLogs;
+  box.innerHTML = "";
+  if (!lines.length) {
+    box.textContent = L().logsEmpty;
+    return;
+  }
+  const frag = document.createDocumentFragment();
+  for (const line of lines.slice(-300)) {
+    const div = document.createElement("div");
+    const low = line.toLowerCase();
+    div.className = `log-line${/error|fatal|failed|err\]/.test(low) ? " err" : (/warn|timeout|retry/.test(low) ? " warn" : "")}`;
+    div.textContent = line;
+    frag.appendChild(div);
+  }
+  box.appendChild(frag);
+  box.scrollTop = box.scrollHeight;
+}
+
+async function loadLogs() {
+  try {
+    cachedLogs = await window.aether.getLogs();
+  } catch {
+    cachedLogs = [];
+  }
+  renderLogs();
 }
 
 function applyState(s) {
@@ -613,13 +858,73 @@ function applyState(s) {
   if (typeof s.tunPasswordless !== "undefined") tunPasswordless = Boolean(s.tunPasswordless);
   if (typeof s.canInstallTunService !== "undefined") canInstallTunService = Boolean(s.canInstallTunService);
   if (s.network !== undefined) network = s.network;
-  if (s.systemProxy !== undefined) systemProxy = s.systemProxy;
   if (s.subscription !== undefined) subscription = s.subscription;
   if (s.subInfo !== undefined) subInfo = s.subInfo;
   if (s.remoteAt !== undefined) remoteAt = s.remoteAt;
   if (s.connectingNote !== undefined) connectingNote = s.connectingNote || "";
-  if (s.activeId) selected = s.activeId;
-  if (wasRunning && !running) resetTraffic();
+  if (running) settingsDirtyWhileRunning = false;
+  if (wasRunning && !running) {
+    downBps = 0; upBps = 0; totalDown = 0; totalUp = 0;
+    histDown.fill(0); histUp.fill(0);
+  }
+}
+
+async function connectNow(targetId, mode) {
+  const mySeq = ++toggleSeq;
+  showErr(null);
+  connectingNote = "";
+  busy = true;
+  settingsDirtyWhileRunning = false;
+  paint();
+  try {
+    const res = await window.aether.connect(targetId, mode);
+    if (mySeq !== toggleSeq) return;
+    applyState(res);
+  } catch (e) {
+    if (mySeq !== toggleSeq) return;
+    if (!String(e.message || "").includes("iptal edildi")) showErr(e.message || String(e));
+    running = false;
+  } finally {
+    if (mySeq === toggleSeq) {
+      busy = false;
+      connectingNote = "";
+      paint();
+    }
+  }
+}
+
+async function connectCurrent() {
+  if (!profiles.length) {
+    setPage("servers");
+    $("manual").hidden = false;
+    return;
+  }
+  if (autoNode) {
+    await connectNow("__auto__", "auto");
+  } else {
+    const sp = selectedProfile();
+    await connectNow(sp ? sp.id : "__auto__", sp ? "exact" : "auto");
+  }
+}
+
+async function toggleConnect() {
+  showErr(null);
+  if (busy || running) {
+    toggleSeq += 1;
+    busy = false;
+    running = false;
+    paint();
+    try { applyState(await window.aether.disconnect()); } catch { /* ok */ }
+    paint();
+    return;
+  }
+  await connectCurrent();
+}
+
+async function updateSettings(patch, affectsCore = true) {
+  settings = await window.aether.saveSettings(Object.assign({}, settings, patch));
+  if (running && affectsCore) settingsDirtyWhileRunning = true;
+  paint();
 }
 
 async function refresh() {
@@ -628,635 +933,267 @@ async function refresh() {
   theme = s.theme || theme;
   mood = s.mood || mood;
   profiles = s.profiles || [];
-  if (s.selectedId && profiles.some((p) => p.id === s.selectedId)) selected = s.selectedId;
-  if (s.selectedProto) selectedProto = s.selectedProto;
+  autoNode = s.autoNode !== false;
+  favorites = Array.isArray(s.favorites) ? s.favorites : [];
+  if (s.settings) settings = Object.assign({}, settings, s.settings);
+  if (s.selectedId && profiles.some((p) => p.id === s.selectedId)) selectedId = s.selectedId;
+  else if (!selectedId && profiles[0]) selectedId = profiles[0].id;
   applyState(s);
   if (s.platform) document.documentElement.dataset.os = s.platform;
   $("versionTag").textContent = s.version ? `v${s.version}` : "";
-  if (!selected && profiles[0]) selected = profiles[0].id;
-  if (!s.coreOk) showErr(L().noCore);
   paint();
 }
 
-async function connectNow(targetId, proto) {
-  const mySeq = ++toggleSeq;
-  showErr(null);
-  connectingNote = "";
-  busy = true;
-  paint();
-  let hadErr = false;
-  try {
-    const res = await window.aether.connect(targetId, proto);
-    if (mySeq !== toggleSeq) return;
-    applyState(res);
-  } catch (e) {
-    if (mySeq !== toggleSeq) return;
-    hadErr = true;
-    if (!String(e.message || "").includes("iptal edildi")) showErr(e.message || String(e));
-    running = false;
-  } finally {
-    if (mySeq !== toggleSeq) return;
-    busy = false;
-    connectingNote = "";
-    if (hadErr) {
-      try {
-        const s = await window.aether.state();
-        if (mySeq !== toggleSeq) return;
-        applyState(s);
-      } catch { /* yoksay */ }
-    }
-    paint();
-  }
-}
+// Navigation
+document.querySelectorAll(".nav-btn").forEach((btn) => {
+  btn.addEventListener("click", () => setPage(btn.dataset.page));
+});
 
-async function toggle() {
-  showErr(null);
-  if (busy || running) {
-    toggleSeq += 1;
-    busy = false;
-    connectingNote = "";
-    paint();
-    try { applyState(await window.aether.disconnect()); } catch { /* kapali */ }
-    running = false;
-    resetTraffic();
-    paint();
-    return;
-  }
-  const p = selectedProfile();
-  if (!p) {
-    setDrawerOpen(true, true);
-    return showErr(L().noNode);
-  }
-  await connectNow(p.id, selectedProto);
-}
-
-async function setTun(on) {
+// Connect page bindings
+$("go").addEventListener("click", toggleConnect);
+$("activeServerCard").addEventListener("click", () => setPage("servers"));
+$("emptyHeroCta").addEventListener("click", () => {
+  setPage("servers");
+  $("manual").hidden = false;
+  $("paste").focus();
+});
+$("modeTun").addEventListener("click", async () => {
   if (busy) return;
-  const want = Boolean(on);
-  if (want === tunMode && (!running || want === tunArmed)) return;
-  const mySeq = ++toggleSeq;
-  showErr(null);
-  if (running) {
-    busy = true;
-    paint();
-  }
-  try {
-    const res = await window.aether.setTun(want);
-    if (mySeq !== toggleSeq) return;
-    applyState(res);
-  } catch (e) {
-    if (mySeq !== toggleSeq) return;
-    showErr(e.message || String(e));
-    const s = await window.aether.state();
-    applyState(s);
-  } finally {
-    if (mySeq === toggleSeq) {
-      busy = false;
-      paint();
-    }
-  }
-}
-
-async function submitImport() {
-  showErr(null);
-  const btn = $("add");
-  if (btn.disabled) return;
-  btn.disabled = true;
-  $("fetchHint").textContent = L().fetching;
-  try {
-    profiles = await window.aether.addProfile($("paste").value);
-    $("paste").value = "";
-    setImportOpen(false);
-    const s = await window.aether.state();
-    applyState(s);
-    if (!profiles.some((x) => x.id === selected)) selected = profiles[0] ? profiles[0].id : null;
-    window.aether.setSelection(selected, selectedProto);
-  } catch (e) {
-    showErr(e.message || String(e));
-  } finally {
-    btn.disabled = false;
-    paint();
-  }
-}
-
-// ============================================================================
-// 60FPS LIVING ATMOSPHERIC SILK CANVAS + EVENT-DRIVEN DUAL-CURVE SPARKLINE
-// Pre-baked 128x128 orb sprites, 0.5x internal resolution, batched motes,
-// zero per-frame allocations, and true 0%-CPU sleep when hidden/minimized.
-// ============================================================================
-
-const ORB_SIZE = 128;
-let orbCacheKey = "";
-const orbSprites = [null, null, null];
-
-function makeOrbSprite(hex) {
-  const oc = document.createElement("canvas");
-  oc.width = ORB_SIZE;
-  oc.height = ORB_SIZE;
-  const octx = oc.getContext("2d");
-  const half = ORB_SIZE * 0.5;
-  const g = octx.createRadialGradient(half, half, 0, half, half, half);
-  g.addColorStop(0, hex);
-  g.addColorStop(0.52, `${hex}44`);
-  g.addColorStop(1, `${hex}00`);
-  octx.fillStyle = g;
-  octx.fillRect(0, 0, ORB_SIZE, ORB_SIZE);
-  return oc;
-}
-
-function ensureOrbSprites(mc) {
-  const key = `${mood}|${theme}`;
-  if (key === orbCacheKey && orbSprites[0]) return;
-  orbCacheKey = key;
-  orbSprites[0] = makeOrbSprite(mc.c1);
-  orbSprites[1] = makeOrbSprite(mc.c2);
-  orbSprites[2] = makeOrbSprite(mc.c3);
-}
-
-function drawSpeedChart() {
-  const sc = $("speedChart");
-  if (!sc || chartW <= 1 || chartH <= 1) return;
-  if (!chartCtx) chartCtx = sc.getContext("2d");
-  const ctx = chartCtx;
-  const w = chartW;
-  const h = chartH;
-  const dpr = chartDpr;
-  ctx.clearRect(0, 0, w, h);
-
-  const mc = MOOD_COLORS[mood] || MOOD_COLORS.sage;
-  let maxPeak = 256 * 1024;
-  for (let i = 0; i < histDown.length; i += 1) {
-    if (histDown[i] > maxPeak) maxPeak = histDown[i];
-    if (histUp[i] > maxPeak) maxPeak = histUp[i];
-  }
-  const maxVal = maxPeak * 1.18;
-  const mutedLine = theme === "light" ? "rgba(28,25,22,0.14)" : "rgba(255,255,255,0.14)";
-
-  function plot(arr, strokeCol, fillAlpha, lw) {
-    if (arr.length < 2) return;
-    const step = w / (arr.length - 1);
-    const pad = 4 * dpr;
-    const span = h - pad * 2.4;
-    ctx.beginPath();
-    for (let i = 0; i < arr.length; i += 1) {
-      const x = i * step;
-      const y = h - pad - (running ? (arr[i] / maxVal) * span : 0);
-      if (i === 0) {
-        ctx.moveTo(x, y);
-      } else {
-        const px = (i - 1) * step;
-        const py = h - pad - (running ? (arr[i - 1] / maxVal) * span : 0);
-        ctx.quadraticCurveTo(px, py, (px + x) * 0.5, (py + y) * 0.5);
-      }
-    }
-    const lastY = h - pad - (running ? (arr[arr.length - 1] / maxVal) * span : 0);
-    ctx.lineTo(w, lastY);
-    ctx.strokeStyle = running ? strokeCol : mutedLine;
-    ctx.lineWidth = lw * dpr;
-    ctx.lineCap = "round";
-    ctx.stroke();
-
-    if (running && fillAlpha > 0) {
-      ctx.lineTo(w, h);
-      ctx.lineTo(0, h);
-      ctx.closePath();
-      const g = ctx.createLinearGradient(0, 0, 0, h);
-      g.addColorStop(0, strokeCol + Math.round(fillAlpha * 255).toString(16).padStart(2, "0"));
-      g.addColorStop(1, `${strokeCol}00`);
-      ctx.fillStyle = g;
-      ctx.fill();
-    }
-  }
-
-  plot(histUp, mc.c2, 0.14, 1.4);
-  plot(histDown, mc.c1, 0.22, 2.0);
-}
-
-function startSilkEngine() {
-  const c = $("silkCanvas");
-  const sc = $("speedChart");
-  const root = $("solsticeRoot");
-  const pebble = $("go");
-  const pebbleWrap = pebble ? pebble.parentElement : null;
-  if (!c || !root) return;
-  const ctx = c.getContext("2d", { alpha: true, desynchronized: true }) || c.getContext("2d");
-  const SILK_SCALE = 0.5;
-  const TWO_PI = Math.PI * 2;
-
-  function syncCanvasSizes() {
-    rootRect = root.getBoundingClientRect();
-    // Soft atmospheric aurora renders at 0.5x CSS pixels (4x fewer pixels -> <0.3ms/frame!)
-    const nw = Math.max(1, Math.floor((c.clientWidth || rootRect.width || 880) * SILK_SCALE));
-    const nh = Math.max(1, Math.floor((c.clientHeight || rootRect.height || 620) * SILK_SCALE));
-    if (nw !== silkW || nh !== silkH) {
-      silkW = c.width = nw;
-      silkH = c.height = nh;
-      ctx.imageSmoothingEnabled = true;
-    }
-    if (sc) {
-      chartDpr = Math.min(window.devicePixelRatio || 1, 2);
-      const cw = Math.max(1, Math.floor((sc.clientWidth || 300) * chartDpr));
-      const ch = Math.max(1, Math.floor((sc.clientHeight || 42) * chartDpr));
-      if (cw !== chartW || ch !== chartH) {
-        chartW = sc.width = cw;
-        chartH = sc.height = ch;
-        chartDirty = true;
-      }
-    }
-  }
-
-  syncCanvasSizes();
-  if (typeof ResizeObserver === "function") {
-    const ro = new ResizeObserver(syncCanvasSizes);
-    ro.observe(root);
-    if (sc) ro.observe(sc);
-  }
-  window.addEventListener("resize", syncCanvasSizes, { passive: true });
-
-  root.addEventListener("mousemove", (e) => {
-    targetMouseX = (e.clientX - rootRect.left) / Math.max(1, rootRect.width);
-    targetMouseY = (e.clientY - rootRect.top) / Math.max(1, rootRect.height);
-  }, { passive: true });
-  root.addEventListener("mouseleave", () => {
-    targetMouseX = 0.5;
-    targetMouseY = 0.44;
-  }, { passive: true });
-
-  let t = 0;
-  let lastTs = performance.now();
-  let smoothEnergy = 0.28;
-  let smoothIntensity = 0.14;
-  let smoothShift = 0;
-  let lastPx = 0;
-  let lastPy = 0;
-  let rafId = 0;
-
-  function frame(now) {
-    rafId = 0;
-    if (document.hidden) return;
-    rafId = requestAnimationFrame(frame);
-    if (silkW <= 1 || silkH <= 1) {
-      lastTs = now;
-      return;
-    }
-
-    const dt = Math.min(0.05, Math.max(0.001, (now - lastTs) / 1000));
-    lastTs = now;
-    const step60 = dt * 60;
-    const lerp = Math.min(1, 0.16 * step60);
-    const mouseLerp = Math.min(1, 0.28 * step60);
-
-    // Smooth responsive mouse parallax in rAF
-    mouseX += (targetMouseX - mouseX) * mouseLerp;
-    mouseY += (targetMouseY - mouseY) * mouseLerp;
-    if (pebbleWrap) {
-      const wantX = (busy || drawerOpen) ? 0 : (mouseX - 0.5) * 9;
-      const wantY = (busy || drawerOpen) ? 0 : (mouseY - 0.42) * 9;
-      if (Math.abs(wantX - lastPx) > 0.08 || Math.abs(wantY - lastPy) > 0.08) {
-        lastPx = wantX;
-        lastPy = wantY;
-        pebbleWrap.style.transform = `translate3d(${wantX.toFixed(1)}px, ${wantY.toFixed(1)}px, 0)`;
-      }
-    }
-
-    const w = silkW;
-    const h = silkH;
-    ctx.clearRect(0, 0, w, h);
-
-    const mc = MOOD_COLORS[mood] || MOOD_COLORS.sage;
-    ensureOrbSprites(mc);
-    const isLight = theme === "light";
-    const mbps = (downBps * 8) / 1000000;
-    const targetEnergy = running ? Math.min(2.2, 0.78 + mbps / 55) : (busy ? 1.15 : 0.28);
-    const targetIntensity = running
-      ? (isLight ? 0.36 : 0.29)
-      : (busy ? (isLight ? 0.25 : 0.20) : (isLight ? 0.16 : 0.13));
-    const targetShift = (PROTO_SHIFTS[selectedProto] || 0) * 0.03;
-
-    smoothEnergy += (targetEnergy - smoothEnergy) * lerp;
-    smoothIntensity += (targetIntensity - smoothIntensity) * lerp;
-    smoothShift += (targetShift - smoothShift) * lerp;
-    t += 0.0085 * smoothEnergy * step60;
-
-    const cx = w * (0.5 + (mouseX - 0.5) * 0.07);
-    const cy = h * (0.39 + (mouseY - 0.42) * 0.07);
-
-    // Blit 3 pre-baked 128x128 radial orb sprites (20x faster than per-frame createRadialGradient)
-    ctx.globalCompositeOperation = isLight ? "source-over" : "lighter";
-    ctx.globalAlpha = smoothIntensity;
-
-    const r0 = w * 0.44;
-    const x0 = cx + Math.cos(t + smoothShift) * w * 0.14;
-    const y0 = cy + Math.sin(t * 0.9) * h * 0.10;
-    ctx.drawImage(orbSprites[0], x0 - r0, y0 - r0, r0 * 2, r0 * 2);
-
-    const r1 = w * 0.38;
-    const x1 = cx + Math.cos(t * 0.7 + 2.2) * w * 0.18;
-    const y1 = cy + Math.sin(t * 0.8 + 1.1) * h * 0.12;
-    ctx.drawImage(orbSprites[1], x1 - r1, y1 - r1, r1 * 2, r1 * 2);
-
-    const r2 = w * 0.34;
-    const x2 = cx + Math.sin(t * 1.1 + 4.1) * w * 0.12;
-    const y2 = cy + Math.cos(t * 0.6) * h * 0.11;
-    ctx.drawImage(orbSprites[2], x2 - r2, y2 - r2, r2 * 2, r2 * 2);
-
-    ctx.globalCompositeOperation = "source-over";
-
-    // Living silk waves when busy or connected
-    if (running || busy) {
-      const waveAlpha = running ? (isLight ? 0.26 : 0.19) : (isLight ? 0.15 : 0.11);
-      ctx.globalAlpha = waveAlpha;
-      ctx.lineWidth = 1.0;
-      const amp = (14 + Math.min(26, mbps * 0.26)) * SILK_SCALE;
-      const stepX = Math.max(10, w / 28);
-      for (let k = 0; k < 2; k += 1) {
-        ctx.beginPath();
-        const base = h * (0.41 + k * 0.06);
-        const phase = t * 1.35 + k * 1.6;
-        for (let x = 0; x <= w + stepX; x += stepX) {
-          const sx = x > w ? w : x;
-          const nx = sx / w;
-          const y = base + Math.sin(nx * 3.8 + phase) * amp * Math.sin(nx * Math.PI);
-          if (x === 0) ctx.moveTo(sx, y);
-          else ctx.lineTo(sx, y);
-        }
-        ctx.strokeStyle = k === 0 ? mc.c1 : mc.c2;
-        ctx.stroke();
-      }
-    }
-
-    // Batched ambient motes: 2 draw calls instead of 26!
-    ctx.fillStyle = isLight ? mc.light : mc.c1;
-    const moteBoost = running ? 0.42 : (busy ? 0.28 : 0.15);
-    for (let pass = 0; pass < 2; pass += 1) {
-      const wantBright = pass === 1;
-      ctx.globalAlpha = (wantBright ? 0.65 : 0.32) * moteBoost;
-      ctx.beginPath();
-      for (let i = 0; i < MOTES.length; i += 1) {
-        const mt = MOTES[i];
-        if (pass === 0) {
-          mt.x = (mt.x + mt.vx * smoothEnergy * step60 + 1) % 1;
-          mt.y = (mt.y + mt.vy * smoothEnergy * step60 + 1) % 1;
-        }
-        if (mt.bright !== wantBright) continue;
-        const mx = mt.x * w;
-        const my = mt.y * h;
-        const mr = mt.r * SILK_SCALE;
-        ctx.moveTo(mx + mr, my);
-        ctx.arc(mx, my, mr, 0, TWO_PI);
-      }
-      ctx.fill();
-    }
-    ctx.globalAlpha = 1;
-
-    if (chartDirty) {
-      chartDirty = false;
-      drawSpeedChart();
-    }
-  }
-
-  function kickLoop() {
-    if (!document.hidden && !rafId) {
-      lastTs = performance.now();
-      rafId = requestAnimationFrame(frame);
-    }
-  }
-
-  document.addEventListener("visibilitychange", () => {
-    if (document.hidden) {
-      if (rafId) {
-        cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-    } else {
-      kickLoop();
-    }
-  });
-
-  kickLoop();
-}
-
-// ============================================================================
-// EVENT LISTENERS
-// ============================================================================
-
-$("go").addEventListener("click", toggle);
-$("modeTun").addEventListener("click", () => setTun(true));
-$("modeProxy").addEventListener("click", () => setTun(false));
-
-moodDots.forEach((btn) => {
-  btn.addEventListener("click", () => {
-    mood = btn.dataset.mood;
-    paint();
-    window.aether.setMood(mood);
-  });
-});
-
-$("themeToggle").addEventListener("click", () => {
-  theme = theme === "dark" ? "light" : "dark";
+  try { applyState(await window.aether.setTun(true)); } catch (e) { showErr(e.message); }
   paint();
-  window.aether.setTheme(theme);
 });
-
-$("lang").addEventListener("click", () => {
-  locale = locale === "tr" ? "en" : "tr";
+$("modeProxy").addEventListener("click", async () => {
+  if (busy) return;
+  try { applyState(await window.aether.setTun(false)); } catch (e) { showErr(e.message); }
   paint();
-  window.aether.setLocale(locale);
 });
-
-protoBtns.forEach((btn) => {
-  btn.addEventListener("click", async () => {
-    const next = btn.dataset.proto;
-    if (next === selectedProto) return;
-    selectedProto = next;
-    paint();
-    window.aether.setSelection(selected, selectedProto);
-    if (running && selectedProfile()) {
-      await connectNow(selectedProfile().id, selectedProto);
-    }
-  });
+$("setupTunBtn").addEventListener("click", async () => {
+  try { applyState(await window.aether.installTunService()); } catch (e) { showErr(e.message); }
+  paint();
 });
-
-$("openDrawerBtn").addEventListener("click", () => setDrawerOpen(true));
-$("quotaPill").addEventListener("click", () => setDrawerOpen(true));
-$("emptyHeroCta").addEventListener("click", () => setDrawerOpen(true, true));
-$("closeDrawerBtn").addEventListener("click", () => setDrawerOpen(false));
-$("drawerBackdrop").addEventListener("click", (e) => {
-  if (e.target === $("drawerBackdrop")) setDrawerOpen(false);
+$("launchBrowserBtn").addEventListener("click", async () => {
+  const r = await window.aether.launchBrowser();
+  if (r && !r.ok && r.error) showErr(r.error);
 });
-
-document.addEventListener("keydown", (e) => {
-  if (e.key === "Escape") {
-    if (!$("manual").hidden) setImportOpen(false);
-    else if (drawerOpen) setDrawerOpen(false);
-  }
-});
-
 $("ipBadge").addEventListener("click", async () => {
-  if (!running || !exitIp) return;
+  if (!exitIp) return;
   await window.aether.copy(exitIp);
   ipCopied = true;
   paint();
-  setTimeout(() => { ipCopied = false; paint(); }, 1400);
+  setTimeout(() => { ipCopied = false; paint(); }, 1300);
+});
+$("sidebarQuota").addEventListener("click", () => setPage("servers"));
+
+// Banners
+$("errClose").addEventListener("click", () => showErr(null));
+$("elevateBtn").addEventListener("click", () => window.aether.relaunchAdmin());
+$("netNoticeToggle").addEventListener("click", () => { mitmExpanded = !mitmExpanded; paint(); });
+$("copyPins").addEventListener("click", () => {
+  if (network && network.pins) window.aether.copy(network.pins.join("\n"));
+});
+$("switchXhBtn").addEventListener("click", async () => {
+  const xh = profiles.find((p) => p.meta && p.meta.net === "xhttp");
+  if (!xh || busy) return;
+  autoNode = false;
+  selectedId = xh.id;
+  await window.aether.setSelection(selectedId, false);
+  paint();
+  if (running) await connectNow(xh.id, "exact");
 });
 
-$("setupTunBtn").addEventListener("click", async () => {
-  if (busy) return;
+// Servers page bindings
+$("manualToggle").addEventListener("click", () => {
+  $("manual").hidden = !$("manual").hidden;
+  if (!$("manual").hidden) $("paste").focus();
+});
+$("cancelImport").addEventListener("click", () => { $("manual").hidden = true; });
+$("add").addEventListener("click", async () => {
   showErr(null);
-  busy = true;
-  $("setupTunText").textContent = L().setupTunBusy;
-  $("setupTunBtn").disabled = true;
   try {
-    await window.aether.installTunService();
-    const s = await window.aether.state();
-    applyState(s);
+    profiles = await window.aether.addProfile($("paste").value);
+    $("paste").value = "";
+    $("manual").hidden = true;
+    await refresh();
   } catch (e) {
     showErr(e.message || String(e));
-    busy = false;
-    $("setupTunText").textContent = L().setupTun;
-    paint();
-    return;
-  }
-  busy = false;
-  $("setupTunText").textContent = L().setupTun;
-  paint();
-  if (running && tunPasswordless) await setTun(true);
-});
-
-$("launchBrowserBtn").addEventListener("click", async () => {
-  const label = $("launchBrowserText");
-  try {
-    const r = await window.aether.launchBrowser();
-    label.textContent = r.ok ? `${r.browser} ✓` : (r.error || "—");
-  } catch {
-    label.textContent = "—";
-  }
-  setTimeout(() => { $("launchBrowserText").textContent = L().browser; }, 1800);
-});
-
-$("netNoticeToggle").addEventListener("click", () => {
-  mitmExpanded = !mitmExpanded;
-  paint();
-});
-
-$("copyPins").addEventListener("click", async () => {
-  await window.aether.copy(((network && network.pins) || []).join("\n"));
-  $("copyPins").textContent = L().copied;
-  setTimeout(paint, 1400);
-});
-
-$("switchXhBtn").addEventListener("click", async () => {
-  selectedProto = "xh";
-  window.aether.setSelection(selected, selectedProto);
-  paint();
-  if (running && selectedProfile()) await connectNow(selectedProfile().id, "xh");
-});
-
-$("errClose").addEventListener("click", () => showErr(null));
-
-$("elevateBtn").addEventListener("click", async () => {
-  const ok = await window.aether.relaunchAdmin();
-  if (!ok) showErr(locale === "en" ? "Administrator permission denied." : "Yönetici izni verilmedi.");
-});
-
-$("copyLogsBtn").addEventListener("click", async () => {
-  await window.aether.copyLogs();
-  $("copyLogsText").textContent = L().logsCopied;
-  setTimeout(() => { $("copyLogsText").textContent = L().logsBtn; }, 1400);
-});
-
-$("manualToggle").addEventListener("click", () => setImportOpen($("manual").hidden));
-$("cancelImport").addEventListener("click", () => setImportOpen(false));
-$("add").addEventListener("click", submitImport);
-$("paste").addEventListener("keydown", (ev) => {
-  if ((ev.metaKey || ev.ctrlKey) && ev.key === "Enter") {
-    ev.preventDefault();
-    submitImport();
   }
 });
-
-$("clearSubBtn").addEventListener("click", async () => {
-  if (!confirm(L().clearSubConfirm)) return;
-  const r = await window.aether.clearSubscription();
-  profiles = r.profiles || [];
-  subscription = r.subscription || "";
-  subInfo = null;
-  remoteAt = null;
-  if (!profiles.some((x) => x.id === selected)) selected = profiles[0] ? profiles[0].id : null;
-  window.aether.setSelection(selected, selectedProto);
-  paint();
-});
-
 $("reload").addEventListener("click", async () => {
-  if (!subscription) {
-    setImportOpen(true);
-    return showErr(L().needSub);
-  }
-  const btn = $("reload");
-  if (btn.disabled) return;
-  btn.disabled = true;
-  btn.classList.add("spinning");
-  $("fetchHint").textContent = L().fetching;
   showErr(null);
   try {
     const r = await window.aether.refreshVlist();
-    profiles = r.profiles || [];
-    if (r.network !== undefined) network = r.network;
-    if (r.remoteAt !== undefined) remoteAt = r.remoteAt;
-    if (r.subInfo !== undefined) subInfo = r.subInfo;
-    if (!profiles.some((x) => x.id === selected)) selected = profiles[0] ? profiles[0].id : null;
-    window.aether.setSelection(selected, selectedProto);
+    if (r && r.profiles) profiles = r.profiles;
+    await refresh();
   } catch (e) {
     showErr(e.message || String(e));
+  }
+});
+$("clearSubBtn").addEventListener("click", async () => {
+  if (Date.now() >= confirmClearAt) {
+    confirmClearAt = Date.now() + 3000;
+    paint();
+    return;
+  }
+  confirmClearAt = 0;
+  const r = await window.aether.clearSubscription();
+  profiles = r.profiles || [];
+  subscription = "";
+  subInfo = null;
+  paint();
+});
+$("nodeSearch").addEventListener("input", (e) => { nodeSearch = e.target.value; renderServers(L()); });
+$("pingAllBtn").addEventListener("click", async () => {
+  if (pingingAll || !profiles.length) return;
+  pingingAll = true;
+  paint();
+  try {
+    const res = await window.aether.pingAll();
+    for (const r of res || []) nodePings.set(r.profileId, r.latencyMs);
   } finally {
-    btn.disabled = false;
-    btn.classList.remove("spinning");
+    pingingAll = false;
     paint();
   }
 });
-
-// ============================================================================
-// MAIN PROCESS PUSH EVENTS & 1-SECOND SESSION TIMER
-// ============================================================================
-
-window.aether.onStatus((s) => {
-  applyState(s);
-  if (s.lastError) showErr(s.lastError);
-  paint();
+$("fastestBtn").addEventListener("click", async () => {
+  if (!profiles.length || busy) return;
+  if (nodePings.size === 0) {
+    pingingAll = true;
+    paint();
+    const res = await window.aether.pingAll();
+    for (const r of res || []) nodePings.set(r.profileId, r.latencyMs);
+    pingingAll = false;
+  }
+  let best = null;
+  for (const p of profiles) {
+    const ms = nodePings.get(p.id);
+    if (ms != null && (!best || ms < best.ms)) best = { id: p.id, ms };
+  }
+  if (best) {
+    autoNode = false;
+    selectedId = best.id;
+    await window.aether.setSelection(selectedId, false);
+    setPage("connect");
+    paint();
+    await connectNow(best.id, "exact");
+  }
+});
+$("sortPingBtn").addEventListener("click", () => { sortByPing = !sortByPing; paint(); });
+document.querySelectorAll("#filterRow .seg-chip").forEach((b) => {
+  b.addEventListener("click", () => { serverFilter = b.dataset.filter; paint(); });
 });
 
+// Settings page bindings
+$("reconnectNowBtn").addEventListener("click", () => { if (running && !busy) connectCurrent(); });
+$("langTr").addEventListener("click", async () => { locale = await window.aether.setLocale("tr"); paint(); });
+$("langEn").addEventListener("click", async () => { locale = await window.aether.setLocale("en"); paint(); });
+$("themeDark").addEventListener("click", async () => { theme = await window.aether.setTheme("dark"); paint(); });
+$("themeLight").addEventListener("click", async () => { theme = await window.aether.setTheme("light"); paint(); });
+document.querySelectorAll("#moodPicker .swatch").forEach((sw) => {
+  sw.addEventListener("click", async () => { mood = await window.aether.setMood(sw.dataset.mood); paint(); });
+});
+$("setAutostart").addEventListener("change", (e) => updateSettings({ autostart: e.target.checked }, false));
+$("setAutoConnect").addEventListener("change", (e) => updateSettings({ autoConnect: e.target.checked }, false));
+$("setAutoReconnect").addEventListener("change", (e) => updateSettings({ autoReconnect: e.target.checked }, false));
+$("setKillSwitch").addEventListener("change", (e) => updateSettings({ killSwitch: e.target.checked }, false));
+$("setAllowLan").addEventListener("change", (e) => updateSettings({ allowLan: e.target.checked }, true));
+$("setBlockAds").addEventListener("change", (e) => updateSettings({ blockAds: e.target.checked }, true));
+$("setIpv6").addEventListener("change", (e) => updateSettings({ ipv6Enabled: e.target.checked }, true));
+document.querySelectorAll("#mtuGroup .seg-chip").forEach((b) => {
+  b.addEventListener("click", () => updateSettings({ tunMtu: Number(b.dataset.mtu) }, true));
+});
+document.querySelectorAll("#routingGroup .seg-bar-btn").forEach((b) => {
+  b.addEventListener("click", () => updateSettings({ routingMode: b.dataset.route }, true));
+});
+$("applyRoutingBtn").addEventListener("click", () => {
+  updateSettings({ bypassDomains: $("setBypassDomains").value, bypassApps: $("setBypassApps").value }, true);
+});
+document.querySelectorAll("#dnsGroup .seg-chip").forEach((b) => {
+  b.addEventListener("click", () => updateSettings({ dnsPreset: b.dataset.dns }, true));
+});
+$("applyDnsBtn").addEventListener("click", () => {
+  updateSettings({ customDns: $("setCustomDns").value }, true);
+});
+$("repairBtn").addEventListener("click", async () => {
+  $("repairMsg").textContent = "…";
+  const msg = await window.aether.repairNetwork();
+  $("repairMsg").textContent = msg || "";
+  await refresh();
+});
+
+// Diagnostics page bindings
+$("runDiagBtn").addEventListener("click", async () => {
+  const btn = $("runDiagBtn");
+  btn.textContent = L().diagBusy;
+  btn.disabled = true;
+  try {
+    const rep = await window.aether.runDiagnostics();
+    $("diagGrid").hidden = false;
+    $("diagTunnelVal").textContent = rep.tunnelOk ? `OK · ${rep.latencyMs || 0} ms` : "Kapalı";
+    $("diagTunnelVal").className = `diag-v mono ${rep.tunnelOk ? "ok" : "err"}`;
+    $("diagExitVal").textContent = rep.exitIp || "—";
+    $("diagDnsVal").textContent = rep.dnsOk ? `OK · ${rep.dnsResolver}` : "Hata";
+    $("diagDnsVal").className = `diag-v mono ${rep.dnsOk ? "ok" : "err"}`;
+    $("diagIpv6Val").textContent = rep.ipv6Leak ? "Sızıntı" : "Güvenli";
+    $("diagIpv6Val").className = `diag-v mono ${rep.ipv6Leak ? "warn" : "ok"}`;
+  } finally {
+    btn.disabled = false;
+    btn.textContent = L().diagBtn;
+  }
+});
+$("logFilter").addEventListener("input", renderLogs);
+$("clearLogsBtn").addEventListener("click", async () => {
+  await window.aether.clearLogs();
+  cachedLogs = [];
+  renderLogs();
+});
+$("copyLogsBtn").addEventListener("click", async () => {
+  await window.aether.copyLogs();
+  $("copyLogsBtn").textContent = L().copied;
+  setTimeout(() => { $("copyLogsBtn").textContent = L().logsCopy; }, 1300);
+});
+
+// Keyboard shortcuts
+document.addEventListener("keydown", (e) => {
+  if (e.ctrlKey || e.metaKey) {
+    if (e.key === "1") { e.preventDefault(); setPage("connect"); }
+    else if (e.key === "2") { e.preventDefault(); setPage("servers"); }
+    else if (e.key === "3" || e.key === ",") { e.preventDefault(); setPage("settings"); }
+    else if (e.key === "4") { e.preventDefault(); setPage("diagnostics"); }
+    else if (e.key.toLowerCase() === "k") { e.preventDefault(); setPage("servers"); $("nodeSearch").focus(); }
+  }
+});
+
+// Events from main process
+window.aether.onStatus((s) => { applyState(s); paint(); });
 window.aether.onTraffic((t) => {
-  if (!running || !t) return;
-  downBps = Math.max(0, Number(t.downBps) || 0);
-  upBps = Math.max(0, Number(t.upBps) || 0);
-  totalDown = Math.max(0, Number(t.totalDown) || 0);
-  totalUp = Math.max(0, Number(t.totalUp) || 0);
+  if (!running) return;
+  downBps = t.downBps || 0;
+  upBps = t.upBps || 0;
+  totalDown = t.totalDown || 0;
+  totalUp = t.totalUp || 0;
   if (t.connectedAt) connectedAt = t.connectedAt;
-  histDown.push(downBps);
-  if (histDown.length > HIST_LEN) histDown.shift();
-  histUp.push(upBps);
-  if (histUp.length > HIST_LEN) histUp.shift();
-  chartDirty = true;
-  paintTrafficNumbers();
+  histDown.push(downBps); if (histDown.length > HIST_LEN) histDown.shift();
+  histUp.push(upBps); if (histUp.length > HIST_LEN) histUp.shift();
+  paintTraffic();
 });
-
-window.aether.onVlist((r) => {
-  profiles = r.profiles || [];
-  if (r.network !== undefined) network = r.network;
-  if (r.remoteAt !== undefined) remoteAt = r.remoteAt;
-  if (r.subInfo !== undefined) subInfo = r.subInfo;
-  if (!profiles.some((x) => x.id === selected)) selected = profiles[0] ? profiles[0].id : null;
-  showErr(null);
+window.aether.onVlist((v) => {
+  if (v && v.profiles) profiles = v.profiles;
+  if (v && v.subInfo !== undefined) subInfo = v.subInfo;
+  if (v && v.remoteAt !== undefined) remoteAt = v.remoteAt;
+  if (v && v.network !== undefined) network = v.network;
   paint();
 });
-
-window.aether.onVlistError((e) => showErr(e.message));
+window.aether.onVlistError((e) => { if (e && e.message) showErr(e.message); });
 
 setInterval(() => {
-  if (running && connectedAt) {
-    $("sessionTimer").textContent = fmtDuration(connectedAt);
+  if (running && page === "connect") {
+    const T = L();
+    const ap = activeProfile();
+    const isEnc = Boolean(ap && ap.meta && ap.meta.encrypted);
+    const isReal = Boolean(ap && ap.meta && ap.meta.net === "reality");
+    const enc = isReal ? T.privDirect : (isEnc ? T.privE2e : T.privTls);
+    $("statusPillText").textContent = `${T.protected} · ${enc} · ${fmtDuration(connectedAt)}`;
   }
 }, 1000);
 
-startSilkEngine();
 refresh();

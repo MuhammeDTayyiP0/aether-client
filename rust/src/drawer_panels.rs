@@ -4,24 +4,33 @@ use egui::{
 };
 
 use crate::i18n::Strings;
-use crate::models::{DiagnosticReport, SubInfo, Subscription, VpnSettings};
-use crate::spring::{blend_tint, lerp_color, with_alpha};
+use crate::models::{DiagnosticReport, SubInfo, Subscription, UpdateInfo, VpnSettings, LOCAL_PORT};
+use crate::spring::{blend_tint, lerp_color, rgb_to_color32, with_alpha};
 use crate::store::mask_subscription;
 use crate::style::{
-    font_mono, font_reg, font_semi, ghost_btn, layout_single_line_ellipsis, paint_top_specular,
-    pill_btn, seg_btn, st, toggle_switch, Palette,
+    draw_gradient_circle, font_mono, font_reg, font_semi, ghost_btn, layout_single_line_ellipsis,
+    mood_def, paint_top_specular, pill_btn, seg_btn, st, toggle_switch, Palette, MOOD_IDS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrawerTab {
-    Nodes,
+pub enum AppPage {
+    Connect,
+    Servers,
     Settings,
-    Logs,
+    Diagnostics,
 }
 
-#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ServerFilter {
+    All,
+    Favorites,
+    Meb,
+    Direct,
+}
+
 #[derive(Debug, Clone)]
-pub enum DrawerAction {
+pub enum PageAction {
+    SelectAutoNode,
     SelectNode(String),
     DeleteNode(String),
     PingAll,
@@ -29,121 +38,20 @@ pub enum DrawerAction {
     ConnectFastest,
     ToggleSortByPing,
     SaveSettings(VpnSettings),
+    ReconnectNow,
+    SetLocale(String),
+    SetTheme(String),
+    SetMood(String),
+    InstallTun,
     RepairNetwork,
+    CheckUpdate,
+    ApplyUpdate,
     RunDiagnostics,
     CopyLogs,
     ClearLogs,
     ToggleFavorite(String),
     ShowQr(String),
     RemoveExtraSub(usize),
-}
-
-/// Clean 3-column matte-velvet segmented tab bar (`Nodes (N)` | `Settings` | `Logs`).
-pub fn draw_drawer_tabs(
-    ui: &mut Ui,
-    width: f32,
-    active: &mut DrawerTab,
-    node_count: usize,
-    pal: &Palette,
-    t: &Strings,
-) {
-    let bar_h = 34.0;
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(width.max(120.0), bar_h), Sense::hover());
-
-    {
-        let p = ui.painter();
-        p.rect_filled(track_rect, CornerRadius::same(13), pal.well);
-        p.rect_stroke(
-            track_rect,
-            CornerRadius::same(13),
-            st(1.0, pal.border),
-            StrokeKind::Inside,
-        );
-    }
-
-    let inner = track_rect.shrink2(Vec2::new(3.0, 3.0));
-    let gap = 3.0;
-    let avail_w = (inner.width() - gap * 2.0).max(60.0);
-
-    // Slightly wider first tab so `"Düğümler (99)"` never crowds on narrow drawers.
-    let w0 = (avail_w * 0.39).floor();
-    let w1 = (avail_w * 0.31).floor();
-    let w2 = (avail_w - w0 - w1).max(20.0);
-
-    let nodes_lbl = if node_count > 0 {
-        format!("{} ({})", t.tab_nodes, node_count)
-    } else {
-        t.tab_nodes.to_string()
-    };
-
-    let tabs: [(DrawerTab, &str, f32, f32); 3] = [
-        (DrawerTab::Nodes, nodes_lbl.as_str(), inner.left(), w0),
-        (DrawerTab::Settings, t.tab_settings, inner.left() + w0 + gap, w1),
-        (DrawerTab::Logs, t.tab_logs, inner.left() + w0 + w1 + gap * 2.0, w2),
-    ];
-
-    for (tab, label, x, w) in tabs {
-        let r = Rect::from_min_size(Pos2::new(x, inner.top()), Vec2::new(w, inner.height()));
-        let id = Id::new(("drawer_tab", tab as u8));
-        let resp = ui.interact(r, id, Sense::click());
-        let is_active = *active == tab;
-
-        if resp.hovered() {
-            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        }
-
-        let p = ui.painter();
-        if is_active {
-            let fill = blend_tint(
-                pal.well_hover,
-                pal.accent,
-                if pal.light > 0.5 { 0.14 } else { 0.18 },
-            );
-            p.rect_filled(r, CornerRadius::same(10), fill);
-            paint_top_specular(
-                p,
-                r,
-                10.0,
-                with_alpha(Color32::WHITE, if pal.light > 0.5 { 170 } else { 32 }),
-            );
-            p.rect_stroke(
-                r,
-                CornerRadius::same(10),
-                st(
-                    1.0,
-                    with_alpha(pal.accent, if pal.light > 0.5 { 115 } else { 105 }),
-                ),
-                StrokeKind::Inside,
-            );
-        } else if resp.hovered() {
-            p.rect_filled(r, CornerRadius::same(10), pal.well_hover);
-        }
-
-        let fg = if is_active || resp.hovered() {
-            pal.text
-        } else {
-            pal.sub
-        };
-        let gal = layout_single_line_ellipsis(
-            p,
-            label,
-            if is_active { font_semi(11.5) } else { font_reg(11.5) },
-            fg,
-            (r.width() - 10.0).max(16.0),
-        );
-        p.galley(
-            Pos2::new(
-                r.center().x - gal.size().x * 0.5,
-                r.center().y - gal.size().y * 0.5,
-            ),
-            gal,
-            fg,
-        );
-
-        if resp.clicked() {
-            *active = tab;
-        }
-    }
 }
 
 /// Compact node-list action toolbar: `Ping All`, `⚡ Fastest`, and `↕ ms` sort toggle chip.
@@ -157,7 +65,7 @@ pub fn draw_nodes_toolbar(
     has_any_ping: bool,
     pal: &Palette,
     t: &Strings,
-    actions: &mut Vec<DrawerAction>,
+    actions: &mut Vec<PageAction>,
 ) {
     let row_w = width.max(120.0);
     let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, 28.0), Sense::hover());
@@ -181,9 +89,17 @@ pub fn draw_nodes_toolbar(
     } else {
         (pal.well, pal.text, Some(pal.border_strong))
     };
-    let ping_resp = toolbar_chip(&mut row_ui, ping_lbl, ping_bg, ping_fg, ping_bd, has_profiles && !pinging, pal);
+    let ping_resp = toolbar_chip(
+        &mut row_ui,
+        ping_lbl,
+        ping_bg,
+        ping_fg,
+        ping_bd,
+        has_profiles && !pinging,
+        pal,
+    );
     if ping_resp.clicked() && has_profiles && !pinging {
-        actions.push(DrawerAction::PingAll);
+        actions.push(PageAction::PingAll);
     }
 
     // 2. Fastest button
@@ -208,7 +124,7 @@ pub fn draw_nodes_toolbar(
         pal,
     );
     if fast_resp.clicked() && has_profiles {
-        actions.push(DrawerAction::ConnectFastest);
+        actions.push(PageAction::ConnectFastest);
     }
 
     // 3. Right-aligned Sort-by-ping toggle chip
@@ -225,13 +141,12 @@ pub fn draw_nodes_toolbar(
         let sort_resp = toolbar_chip(ui, t.sort_ping, sort_bg, sort_fg, sort_bd, true, pal)
             .on_hover_text(t.ping_tip);
         if sort_resp.clicked() {
-            actions.push(DrawerAction::ToggleSortByPing);
+            actions.push(PageAction::ToggleSortByPing);
         }
     });
 }
 
 /// Draws a crisp, color-coded latency pill right-aligned to `right_x` and centered on `center_y`.
-/// Returns total horizontal width consumed (pill width + 6px left margin), or `0.0` when hidden.
 pub fn draw_node_row_ping_badge(
     painter: &egui::Painter,
     right_x: f32,
@@ -264,27 +179,22 @@ pub fn draw_node_row_ping_badge(
             pal.err_bg,
             with_alpha(pal.err_border, 155),
         ),
-        None if pinging => (
-            "…".to_string(),
-            pal.muted,
-            pal.well,
-            pal.border,
-        ),
+        None if pinging => ("…".to_string(), pal.muted, pal.well, pal.border),
         None => return 0.0,
     };
 
     let gal = painter.layout_no_wrap(label, font_mono(10.0), fg);
-    let pill_w = (gal.size().x + 12.0).max(24.0);
-    let pill_h = 19.0;
+    let pill_w = (gal.size().x + 12.0).max(26.0);
+    let pill_h = 20.0;
     let rect = Rect::from_min_size(
         Pos2::new(right_x - pill_w, center_y - pill_h * 0.5),
         Vec2::new(pill_w, pill_h),
     );
 
-    painter.rect_filled(rect, CornerRadius::same(9), bg);
+    painter.rect_filled(rect, CornerRadius::same(10), bg);
     painter.rect_stroke(
         rect,
-        CornerRadius::same(9),
+        CornerRadius::same(10),
         st(1.0, border),
         StrokeKind::Inside,
     );
@@ -300,63 +210,48 @@ pub fn draw_node_row_ping_badge(
     pill_w + 6.0
 }
 
-/// Sleek compact search bar (`28px` height) with clear `×` button and favorites-only star filter chip.
-#[allow(clippy::too_many_arguments)]
+/// Sleek search input (`30px` height) with clear `×` button.
 pub fn draw_nodes_search_bar(
     ui: &mut Ui,
     width: f32,
     search_query: &mut String,
-    only_favorites: &mut bool,
-    fav_count: usize,
+    focus_requested: bool,
     pal: &Palette,
     t: &Strings,
 ) {
     let row_w = width.max(140.0);
-    let row_h = 28.0;
-    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
+    let row_h = 30.0;
+    let (input_rect, _) = ui.allocate_exact_size(Vec2::new(row_w, row_h), Sense::hover());
 
-    // Compute right-aligned star filter chip width
-    let count_str = if fav_count > 0 {
-        Some(fav_count.to_string())
-    } else {
-        None
-    };
-    let count_gal = count_str
-        .as_ref()
-        .map(|s| ui.painter().layout_no_wrap(s.clone(), font_semi(10.5), pal.text));
-    let chip_w = match &count_gal {
-        Some(g) => (26.0 + g.size().x + 6.0).max(40.0),
-        None => 30.0,
-    };
-    let gap = 6.0;
-    let input_w = (row_w - chip_w - gap).max(80.0);
-
-    let input_rect = Rect::from_min_size(bar_rect.min, Vec2::new(input_w, row_h));
-    let chip_rect = Rect::from_min_size(
-        Pos2::new(input_rect.right() + gap, bar_rect.top()),
-        Vec2::new(chip_w, row_h),
-    );
-
-    // 1. Search input shell + frameless TextEdit + clear button
-    let clear_w = if search_query.is_empty() { 0.0 } else { 22.0 };
-    let icon_pad = 24.0;
+    let clear_w = if search_query.is_empty() { 0.0 } else { 24.0 };
+    let icon_pad = 28.0;
     let te_rect = Rect::from_min_max(
         Pos2::new(input_rect.left() + icon_pad, input_rect.top() + 3.0),
-        Pos2::new((input_rect.right() - clear_w - 6.0).max(input_rect.left() + icon_pad + 20.0), input_rect.bottom() - 3.0),
+        Pos2::new(
+            (input_rect.right() - clear_w - 6.0).max(input_rect.left() + icon_pad + 20.0),
+            input_rect.bottom() - 3.0,
+        ),
     );
 
-    // Paint search box background before TextEdit so text sits crisply on top
     {
         let p = ui.painter();
-        p.rect_filled(input_rect, CornerRadius::same(11), pal.well);
-        p.rect_stroke(input_rect, CornerRadius::same(11), st(1.0, pal.border), StrokeKind::Inside);
+        p.rect_filled(input_rect, CornerRadius::same(10), pal.card_bg);
+        p.rect_stroke(
+            input_rect,
+            CornerRadius::same(10),
+            st(1.0, pal.border),
+            StrokeKind::Inside,
+        );
 
-        // Minimalist vector magnifying glass on the left
-        let lc = Pos2::new(input_rect.left() + 12.0, input_rect.center().y - 0.8);
-        let glass_col = if search_query.is_empty() { pal.muted } else { pal.sub };
-        p.circle_stroke(lc, 3.8, st(1.25, glass_col));
+        let lc = Pos2::new(input_rect.left() + 14.0, input_rect.center().y - 0.8);
+        let glass_col = if search_query.is_empty() {
+            pal.muted
+        } else {
+            pal.sub
+        };
+        p.circle_stroke(lc, 4.0, st(1.25, glass_col));
         p.line_segment(
-            [lc + Vec2::new(2.7, 2.7), lc + Vec2::new(5.4, 5.4)],
+            [lc + Vec2::new(2.8, 2.8), lc + Vec2::new(5.8, 5.8)],
             st(1.35, glass_col),
         );
     }
@@ -371,96 +266,61 @@ pub fn draw_nodes_search_bar(
             .id(Id::new("nodes_search_input"))
             .frame(false)
             .desired_width(te_rect.width())
-            .font(font_reg(11.2))
+            .font(font_reg(11.8))
             .text_color(pal.text)
             .hint_text(
                 RichText::new(t.search_nodes_hint)
-                    .font(font_reg(11.0))
+                    .font(font_reg(11.5))
                     .color(pal.muted),
             ),
     );
+    if focus_requested {
+        te_resp.request_focus();
+    }
     if te_resp.has_focus() {
         ui.painter().rect_stroke(
             input_rect,
-            CornerRadius::same(11),
-            st(1.0, with_alpha(pal.accent, if pal.light > 0.5 { 135 } else { 120 })),
+            CornerRadius::same(10),
+            st(
+                1.0,
+                with_alpha(pal.accent, if pal.light > 0.5 { 145 } else { 130 }),
+            ),
             StrokeKind::Inside,
         );
     }
 
     if !search_query.is_empty() {
         let clr_rect = Rect::from_min_size(
-            Pos2::new(input_rect.right() - 22.0, input_rect.center().y - 10.0),
+            Pos2::new(input_rect.right() - 24.0, input_rect.center().y - 10.0),
             Vec2::splat(20.0),
         );
         let clr_resp = ui.interact(clr_rect, Id::new("nodes_search_clear_btn"), Sense::click());
         if clr_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter().circle_filled(clr_rect.center(), 8.5, pal.well_hover);
+            ui.painter()
+                .circle_filled(clr_rect.center(), 8.5, pal.well_hover);
         }
         let c = clr_rect.center();
-        let xcol = if clr_resp.hovered() { pal.text } else { pal.muted };
-        ui.painter()
-            .line_segment([c + Vec2::new(-3.0, -3.0), c + Vec2::new(3.0, 3.0)], st(1.3, xcol));
-        ui.painter()
-            .line_segment([c + Vec2::new(3.0, -3.0), c + Vec2::new(-3.0, 3.0)], st(1.3, xcol));
+        let xcol = if clr_resp.hovered() {
+            pal.text
+        } else {
+            pal.muted
+        };
+        ui.painter().line_segment(
+            [c + Vec2::new(-3.0, -3.0), c + Vec2::new(3.0, 3.0)],
+            st(1.3, xcol),
+        );
+        ui.painter().line_segment(
+            [c + Vec2::new(3.0, -3.0), c + Vec2::new(-3.0, 3.0)],
+            st(1.3, xcol),
+        );
         if clr_resp.clicked() {
             search_query.clear();
         }
     }
-
-    // 2. Right star filter chip
-    let chip_resp = ui
-        .interact(chip_rect, Id::new("nodes_fav_filter_chip"), Sense::click())
-        .on_hover_text(t.fav_filter_tip);
-    if chip_resp.hovered() {
-        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-    }
-    if chip_resp.clicked() {
-        *only_favorites = !*only_favorites;
-    }
-
-    let active = *only_favorites;
-    let (chip_bg, chip_bd, star_col, txt_col) = if active {
-        (
-            blend_tint(pal.well, pal.warn, if pal.light > 0.5 { 0.14 } else { 0.18 }),
-            with_alpha(pal.warn, if pal.light > 0.5 { 120 } else { 110 }),
-            pal.warn,
-            pal.warn,
-        )
-    } else if chip_resp.hovered() {
-        (pal.well_hover, pal.border_strong, pal.warn, pal.text)
-    } else {
-        (pal.well, pal.border, pal.muted, pal.sub)
-    };
-
-    let p = ui.painter();
-    p.rect_filled(chip_rect, CornerRadius::same(11), chip_bg);
-    p.rect_stroke(chip_rect, CornerRadius::same(11), st(1.0, chip_bd), StrokeKind::Inside);
-
-    if let Some(cnt_str) = count_str {
-        let gal = p.layout_no_wrap(cnt_str, font_semi(10.5), txt_col);
-        let total_w = 11.0 + 4.0 + gal.size().x;
-        let start_x = chip_rect.center().x - total_w * 0.5;
-        paint_vector_star(
-            p,
-            Pos2::new(start_x + 5.5, chip_rect.center().y),
-            5.2,
-            2.25,
-            active,
-            star_col,
-        );
-        p.galley(
-            Pos2::new(start_x + 14.5, chip_rect.center().y - gal.size().y * 0.5),
-            gal,
-            txt_col,
-        );
-    } else {
-        paint_vector_star(p, chip_rect.center(), 5.5, 2.35, active, star_col);
-    }
 }
 
-/// Crisp vector 5-point favorite star button (`22x22` hit rect) — zero emoji font glitches.
+/// Crisp vector 5-point favorite star button (`24x24` hit rect).
 pub fn draw_star_btn(
     ui: &mut Ui,
     id: Id,
@@ -468,7 +328,7 @@ pub fn draw_star_btn(
     pal: &Palette,
     tip: &str,
 ) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
     let resp = ui.interact(rect, id, Sense::click()).on_hover_text(tip);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -477,26 +337,31 @@ pub fn draw_star_btn(
         } else {
             pal.well_hover
         };
-        ui.painter().circle_filled(rect.center(), 10.0, hover_bg);
+        ui.painter().circle_filled(rect.center(), 11.0, hover_bg);
     }
     let col = if is_fav || resp.hovered() {
         pal.warn
     } else {
         pal.muted
     };
-    paint_vector_star(ui.painter(), rect.center(), 6.0, 2.55, is_fav, col);
+    paint_vector_star(ui.painter(), rect.center(), 6.2, 2.65, is_fav, col);
     resp
 }
 
-/// Crisp minimalist vector 2x2 QR finder glyph button (`22x22` hit rect).
+/// Crisp minimalist vector 2x2 QR finder glyph button (`24x24` hit rect).
 pub fn draw_qr_btn(ui: &mut Ui, id: Id, pal: &Palette, tip: &str) -> egui::Response {
-    let (rect, _) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::hover());
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(24.0), Sense::hover());
     let resp = ui.interact(rect, id, Sense::click()).on_hover_text(tip);
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-        ui.painter().circle_filled(rect.center(), 10.0, pal.well_hover);
+        ui.painter()
+            .circle_filled(rect.center(), 11.0, pal.well_hover);
     }
-    let col = if resp.hovered() { pal.accent } else { pal.muted };
+    let col = if resp.hovered() {
+        pal.accent
+    } else {
+        pal.muted
+    };
     let p = ui.painter();
     let c = rect.center();
     let finder = 4.4_f32;
@@ -504,20 +369,20 @@ pub fn draw_qr_btn(ui: &mut Ui, id: Id, pal: &Palette, tip: &str) -> egui::Respo
     let half = finder + gap * 0.5;
     let tl = Pos2::new(c.x - half, c.y - half);
 
-    // Top-left finder
     let r_tl = Rect::from_min_size(tl, Vec2::splat(finder));
     p.rect_stroke(r_tl, CornerRadius::same(1), st(1.2, col), StrokeKind::Middle);
-    p.rect_filled(Rect::from_center_size(r_tl.center(), Vec2::splat(1.5)), CornerRadius::ZERO, col);
+    p.rect_filled(
+        Rect::from_center_size(r_tl.center(), Vec2::splat(1.5)),
+        CornerRadius::ZERO,
+        col,
+    );
 
-    // Top-right finder
     let r_tr = Rect::from_min_size(Pos2::new(tl.x + finder + gap, tl.y), Vec2::splat(finder));
     p.rect_stroke(r_tr, CornerRadius::same(1), st(1.2, col), StrokeKind::Middle);
 
-    // Bottom-left finder
     let r_bl = Rect::from_min_size(Pos2::new(tl.x, tl.y + finder + gap), Vec2::splat(finder));
     p.rect_stroke(r_bl, CornerRadius::same(1), st(1.2, col), StrokeKind::Middle);
 
-    // Bottom-right data modules
     let br_x = tl.x + finder + gap;
     let br_y = tl.y + finder + gap;
     p.rect_filled(
@@ -539,7 +404,6 @@ pub fn draw_qr_btn(ui: &mut Ui, id: Id, pal: &Palette, tip: &str) -> egui::Respo
 }
 
 /// Renders calm server-provided metadata pills (WARP mode, Speed Limit) and admin notice card.
-/// Renders nothing (allocates zero space) when none of these fields are populated.
 pub fn draw_server_meta_badges(
     ui: &mut Ui,
     width: f32,
@@ -591,9 +455,9 @@ pub fn draw_server_meta_badges(
         }
         let inner_w = (box_w - 24.0).max(90.0);
         let resp = egui::Frame::NONE
-            .fill(pal.well)
+            .fill(pal.card_bg)
             .stroke(st(1.0, pal.border))
-            .corner_radius(CornerRadius::same(11))
+            .corner_radius(CornerRadius::same(10))
             .inner_margin(egui::Margin {
                 left: 14,
                 right: 10,
@@ -609,14 +473,9 @@ pub fn draw_server_meta_badges(
                         .font(font_semi(9.8))
                         .color(pal.accent),
                 );
-                ui.label(
-                    RichText::new(notice)
-                        .font(font_reg(11.0))
-                        .color(pal.sub),
-                );
+                ui.label(RichText::new(notice).font(font_reg(11.2)).color(pal.sub));
             });
 
-        // Subtle vertical accent bar along the left inner edge
         let r = resp.response.rect;
         if r.height() > 14.0 {
             let bar = Rect::from_min_max(
@@ -630,17 +489,17 @@ pub fn draw_server_meta_badges(
             );
         }
     }
+    ui.add_space(6.0);
 }
 
 /// Compact list of extra subscriptions with masked host/label and `×` remove action.
-/// Renders nothing when `subs` is empty.
 pub fn draw_extra_subs_list(
     ui: &mut Ui,
     width: f32,
     subs: &[Subscription],
     pal: &Palette,
     t: &Strings,
-    actions: &mut Vec<DrawerAction>,
+    actions: &mut Vec<PageAction>,
 ) {
     if subs.is_empty() {
         return;
@@ -657,10 +516,14 @@ pub fn draw_extra_subs_list(
     for (idx, sub) in subs.iter().enumerate() {
         let (row_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, 28.0), Sense::hover());
         let p = ui.painter();
-        p.rect_filled(row_rect, CornerRadius::same(10), pal.well);
-        p.rect_stroke(row_rect, CornerRadius::same(10), st(1.0, pal.border), StrokeKind::Inside);
+        p.rect_filled(row_rect, CornerRadius::same(9), pal.card_bg);
+        p.rect_stroke(
+            row_rect,
+            CornerRadius::same(9),
+            st(1.0, pal.border),
+            StrokeKind::Inside,
+        );
 
-        // Subtle indicator dot
         p.circle_filled(
             Pos2::new(row_rect.left() + 10.0, row_rect.center().y),
             2.5,
@@ -678,20 +541,22 @@ pub fn draw_extra_subs_list(
             p,
             &display,
             if !sub.name.trim().is_empty() {
-                font_reg(10.8)
+                font_reg(11.0)
             } else {
-                font_mono(10.2)
+                font_mono(10.4)
             },
             pal.sub,
             max_txt_w,
         );
         p.galley(
-            Pos2::new(row_rect.left() + 18.0, row_rect.center().y - gal.size().y * 0.5),
+            Pos2::new(
+                row_rect.left() + 18.0,
+                row_rect.center().y - gal.size().y * 0.5,
+            ),
             gal,
             pal.sub,
         );
 
-        // Right remove button (`×`)
         let x_rect = Rect::from_min_size(
             Pos2::new(row_rect.right() - 24.0, row_rect.center().y - 10.0),
             Vec2::splat(20.0),
@@ -701,70 +566,379 @@ pub fn draw_extra_subs_list(
             .on_hover_text(t.clear_sub);
         if x_resp.hovered() {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            ui.painter().circle_filled(x_rect.center(), 9.0, pal.err_bg);
+            ui.painter()
+                .circle_filled(x_rect.center(), 9.0, pal.err_bg);
         }
         let c = x_rect.center();
         let xcol = if x_resp.hovered() { pal.err } else { pal.muted };
-        ui.painter()
-            .line_segment([c + Vec2::new(-3.2, -3.2), c + Vec2::new(3.2, 3.2)], st(1.35, xcol));
-        ui.painter()
-            .line_segment([c + Vec2::new(3.2, -3.2), c + Vec2::new(-3.2, 3.2)], st(1.35, xcol));
+        ui.painter().line_segment(
+            [c + Vec2::new(-3.2, -3.2), c + Vec2::new(3.2, 3.2)],
+            st(1.35, xcol),
+        );
+        ui.painter().line_segment(
+            [c + Vec2::new(3.2, -3.2), c + Vec2::new(-3.2, 3.2)],
+            st(1.35, xcol),
+        );
         if x_resp.clicked() {
-            actions.push(DrawerAction::RemoveExtraSub(idx));
+            actions.push(PageAction::RemoveExtraSub(idx));
         }
 
         if idx + 1 < subs.len() {
             ui.add_space(4.0);
         }
     }
+    ui.add_space(6.0);
 }
 
-/// Scrollable Settings tab: Routing, DNS & Privacy, Connection & System, and Network Recovery.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_settings_panel(
+pub struct SettingsViewState<'a> {
+    pub locale: &'a str,
+    pub theme: &'a str,
+    pub mood: &'a str,
+    pub settings: &'a mut VpnSettings,
+    pub port_input: &'a mut String,
+    pub running: bool,
+    pub settings_dirty_while_running: bool,
+    pub can_install_tun_service: bool,
+    pub tun_passwordless: bool,
+    pub installing_tun: bool,
+    pub repairing: bool,
+    pub repair_msg: Option<&'a str>,
+    pub app_version: &'a str,
+    pub update_info: Option<&'a UpdateInfo>,
+    pub updating: bool,
+    pub update_status: Option<&'a str>,
+}
+
+/// Full-page categorized Settings view: General & Appearance, Tunnel & Network,
+/// Routing & Split Tunneling, DNS & Privacy, and Updates & Recovery.
+pub fn draw_settings_page(
     ui: &mut Ui,
     width: f32,
     height: f32,
-    settings: &mut VpnSettings,
-    running: bool,
-    repairing: bool,
-    repair_msg: Option<&str>,
+    state: SettingsViewState<'_>,
     pal: &Palette,
     t: &Strings,
-    actions: &mut Vec<DrawerAction>,
+    actions: &mut Vec<PageAction>,
 ) {
-    let card_w = (width - 8.0).max(160.0);
+    let card_w = (width - 14.0).min(660.0).max(240.0);
     let mut dirty = false;
 
+    // Live Reconnect Action Bar when user modified settings during an active VPN tunnel
+    if state.running && state.settings_dirty_while_running {
+        egui::Frame::NONE
+            .fill(blend_tint(
+                pal.card_bg,
+                pal.accent,
+                if pal.light > 0.5 { 0.08 } else { 0.14 },
+            ))
+            .stroke(st(
+                1.0,
+                with_alpha(pal.accent, if pal.light > 0.5 { 115 } else { 110 }),
+            ))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(egui::Margin::symmetric(14, 9))
+            .show(ui, |ui| {
+                ui.set_width((card_w - 28.0).max(160.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t.settings_apply_note)
+                            .font(font_reg(11.5))
+                            .color(pal.text),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if pill_btn(ui, t.reconnect_now_btn, pal.accent, pal.on_accent, None)
+                            .clicked()
+                        {
+                            actions.push(PageAction::ReconnectNow);
+                        }
+                    });
+                });
+            });
+        ui.add_space(10.0);
+    }
+
+    let scroll_h = (height - if state.running && state.settings_dirty_while_running { 54.0 } else { 0.0 }).max(140.0);
+
     egui::ScrollArea::vertical()
-        .id_salt("drawer_settings_scroll")
-        .max_height(height.max(120.0))
+        .id_salt("page_settings_scroll")
+        .max_height(scroll_h)
         .auto_shrink([false, false])
         .show(ui, |ui| {
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
 
-            if running {
-                egui::Frame::NONE
-                    .fill(blend_tint(
-                        pal.well,
-                        pal.accent,
-                        if pal.light > 0.5 { 0.08 } else { 0.11 },
-                    ))
-                    .stroke(st(1.0, with_alpha(pal.accent, if pal.light > 0.5 { 75 } else { 65 })))
-                    .corner_radius(CornerRadius::same(11))
-                    .inner_margin(egui::Margin::symmetric(11, 7))
-                    .show(ui, |ui| {
-                        ui.set_width((card_w - 22.0).max(120.0));
-                        ui.label(
-                            RichText::new(t.settings_apply_note)
-                                .font(font_reg(10.8))
-                                .color(pal.sub),
-                        );
-                    });
-                ui.add_space(9.0);
-            }
+            // ================================================================
+            // 1. GENERAL & APPEARANCE
+            // ================================================================
+            settings_card(ui, card_w, t.sec_general, pal, |ui, inner_w| {
+                // Language row
+                settings_row_lr(ui, inner_w, t.lang_label, None, pal, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if seg_btn(ui, "EN", state.locale == "en", pal).clicked() && state.locale != "en"
+                    {
+                        actions.push(PageAction::SetLocale("en".into()));
+                    }
+                    if seg_btn(ui, "TR", state.locale != "en", pal).clicked() && state.locale == "en"
+                    {
+                        actions.push(PageAction::SetLocale("tr".into()));
+                    }
+                });
 
-            // 1. ROUTING CARD
+                card_divider(ui, inner_w, pal);
+
+                // Theme row
+                settings_row_lr(ui, inner_w, t.theme_label, None, pal, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if seg_btn(ui, t.theme_light, state.theme == "light", pal).clicked()
+                        && state.theme != "light"
+                    {
+                        actions.push(PageAction::SetTheme("light".into()));
+                    }
+                    if seg_btn(ui, t.theme_dark, state.theme != "light", pal).clicked()
+                        && state.theme == "light"
+                    {
+                        actions.push(PageAction::SetTheme("dark".into()));
+                    }
+                });
+
+                card_divider(ui, inner_w, pal);
+
+                // Accent color swatches
+                settings_row_lr(ui, inner_w, t.accent_label, None, pal, |ui| {
+                    ui.spacing_mut().item_spacing.x = 8.0;
+                    for (idx, mid) in MOOD_IDS.iter().enumerate().rev() {
+                        let (r, resp) = ui.allocate_exact_size(Vec2::splat(22.0), Sense::click());
+                        let resp = resp.on_hover_text(t.mood_names[idx]);
+                        if resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let active = state.mood == *mid;
+                        let md = mood_def(mid);
+                        let p = ui.painter();
+                        if active {
+                            p.circle_stroke(
+                                r.center(),
+                                9.5,
+                                st(1.6, with_alpha(pal.text, 220)),
+                            );
+                        } else if resp.hovered() {
+                            p.circle_stroke(
+                                r.center(),
+                                9.2,
+                                st(1.1, with_alpha(pal.text, 110)),
+                            );
+                        }
+                        draw_gradient_circle(
+                            p,
+                            r.center(),
+                            6.5,
+                            rgb_to_color32(md.c1, 255),
+                            rgb_to_color32(md.c2, 255),
+                        );
+                        if resp.clicked() && !active {
+                            actions.push(PageAction::SetMood((*mid).to_string()));
+                        }
+                    }
+                });
+
+                card_divider(ui, inner_w, pal);
+
+                // Optional Ambient GPU Shader toggle (off by default for calm minimal VPN feel)
+                if settings_toggle_row(
+                    ui,
+                    inner_w,
+                    Id::new("set_ambient_bg"),
+                    t.ambient_bg_label,
+                    Some(t.ambient_bg_desc),
+                    &mut state.settings.ambient_bg,
+                    pal,
+                ) {
+                    dirty = true;
+                }
+
+                card_divider(ui, inner_w, pal);
+
+                if settings_toggle_row(
+                    ui,
+                    inner_w,
+                    Id::new("set_autostart"),
+                    t.autostart_label,
+                    None,
+                    &mut state.settings.autostart,
+                    pal,
+                ) {
+                    dirty = true;
+                }
+                ui.add_space(9.0);
+                if settings_toggle_row(
+                    ui,
+                    inner_w,
+                    Id::new("set_autoconnect"),
+                    t.autoconnect_label,
+                    None,
+                    &mut state.settings.auto_connect,
+                    pal,
+                ) {
+                    dirty = true;
+                }
+
+                card_divider(ui, inner_w, pal);
+
+                // Auto-refresh subscription interval
+                settings_row_lr(ui, inner_w, t.sub_refresh_label, None, pal, |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for &(hrs, lbl) in &[
+                        (24u16, "24h"),
+                        (12u16, "12h"),
+                        (6u16, "6h"),
+                        (0u16, t.sub_refresh_off),
+                    ] {
+                        let active = state.settings.sub_refresh_hours == hrs;
+                        if seg_btn(ui, lbl, active, pal).clicked() && !active {
+                            state.settings.sub_refresh_hours = hrs;
+                            dirty = true;
+                        }
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // ================================================================
+            // 2. TUNNEL & NETWORK
+            // ================================================================
+            settings_card(ui, card_w, t.sec_tunnel, pal, |ui, inner_w| {
+                if settings_toggle_row(
+                    ui,
+                    inner_w,
+                    Id::new("set_autoreconnect"),
+                    t.autoreconnect_label,
+                    None,
+                    &mut state.settings.auto_reconnect,
+                    pal,
+                ) {
+                    dirty = true;
+                }
+
+                ui.add_space(9.0);
+
+                if settings_toggle_row(
+                    ui,
+                    inner_w,
+                    Id::new("set_kill_switch"),
+                    t.kill_switch_label,
+                    Some(t.kill_switch_desc),
+                    &mut state.settings.kill_switch,
+                    pal,
+                ) {
+                    dirty = true;
+                }
+
+                card_divider(ui, inner_w, pal);
+
+                settings_row_lr(ui, inner_w, t.mtu_label, None, pal, |ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for &mtu in &[1500u16, 1400u16, 1280u16] {
+                        let active = state.settings.tun_mtu == mtu;
+                        let lbl = mtu.to_string();
+                        if seg_btn(ui, &lbl, active, pal).clicked() && !active {
+                            state.settings.tun_mtu = mtu;
+                            dirty = true;
+                        }
+                    }
+                });
+
+                card_divider(ui, inner_w, pal);
+
+                if settings_toggle_row(
+                    ui,
+                    inner_w,
+                    Id::new("set_allow_lan"),
+                    t.allow_lan_label,
+                    Some(t.allow_lan_desc),
+                    &mut state.settings.allow_lan,
+                    pal,
+                ) {
+                    dirty = true;
+                }
+
+                ui.add_space(9.0);
+
+                // Local Proxy Port row
+                settings_row_lr(ui, inner_w, t.local_port_label, None, pal, |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if pill_btn(
+                        ui,
+                        t.apply_btn,
+                        blend_tint(
+                            pal.well_hover,
+                            pal.accent,
+                            if pal.light > 0.5 { 0.14 } else { 0.18 },
+                        ),
+                        pal.text,
+                        Some(with_alpha(
+                            pal.accent,
+                            if pal.light > 0.5 { 115 } else { 105 },
+                        )),
+                    )
+                    .clicked()
+                    {
+                        if let Ok(p) = state.port_input.trim().parse::<u16>() {
+                            if p >= 1024 {
+                                state.settings.local_port = p;
+                                dirty = true;
+                            } else {
+                                *state.port_input = LOCAL_PORT.to_string();
+                            }
+                        } else {
+                            *state.port_input = state.settings.local_port.to_string();
+                        }
+                    }
+                    let te = ui.add(
+                        TextEdit::singleline(state.port_input)
+                            .desired_width(74.0)
+                            .font(font_mono(11.2)),
+                    );
+                    if te.lost_focus()
+                        || (te.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        if let Ok(p) = state.port_input.trim().parse::<u16>() {
+                            if p >= 1024 && p != state.settings.local_port {
+                                state.settings.local_port = p;
+                                dirty = true;
+                            }
+                        } else {
+                            *state.port_input = state.settings.local_port.to_string();
+                        }
+                    }
+                });
+
+                if state.can_install_tun_service && !state.tun_passwordless {
+                    card_divider(ui, inner_w, pal);
+                    let lbl = if state.installing_tun {
+                        t.setup_tun_busy
+                    } else {
+                        t.setup_tun
+                    };
+                    if pill_btn(
+                        ui,
+                        lbl,
+                        pal.well_hover,
+                        pal.text,
+                        Some(pal.border_strong),
+                    )
+                    .clicked()
+                        && !state.installing_tun
+                    {
+                        actions.push(PageAction::InstallTun);
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // ================================================================
+            // 3. ROUTING & SPLIT TUNNELING
+            // ================================================================
             settings_card(ui, card_w, t.sec_routing, pal, |ui, inner_w| {
                 let modes: [(&str, &str); 3] = [
                     ("global", t.route_global),
@@ -776,12 +950,12 @@ pub fn draw_settings_panel(
                     inner_w,
                     Id::new("route_mode_bar"),
                     &modes,
-                    settings.routing_mode.as_str(),
+                    state.settings.routing_mode.as_str(),
                     pal,
                 )
                 .map(|picked| {
-                    if settings.routing_mode != picked {
-                        settings.routing_mode = picked.to_string();
+                    if state.settings.routing_mode != picked {
+                        state.settings.routing_mode = picked.to_string();
                         true
                     } else {
                         false
@@ -793,15 +967,17 @@ pub fn draw_settings_panel(
                 }
 
                 ui.add_space(7.0);
-                let hint = match settings.routing_mode.as_str() {
+                let hint = match state.settings.routing_mode.as_str() {
                     "smart_tr" => t.route_hint_smart_tr,
                     "bypass" => t.route_hint_bypass,
                     _ => t.route_hint_global,
                 };
-                ui.label(RichText::new(hint).font(font_reg(11.0)).color(pal.sub));
+                ui.label(RichText::new(hint).font(font_reg(11.2)).color(pal.sub));
 
-                if settings.routing_mode == "bypass" || settings.routing_mode == "smart_tr" {
-                    ui.add_space(8.0);
+                if state.settings.routing_mode == "bypass"
+                    || state.settings.routing_mode == "smart_tr"
+                {
+                    ui.add_space(9.0);
                     ui.label(
                         RichText::new(t.bypass_label)
                             .font(font_semi(10.8))
@@ -809,8 +985,8 @@ pub fn draw_settings_panel(
                     );
                     ui.add_space(4.0);
                     let te = ui.add(
-                        TextEdit::multiline(&mut settings.bypass_domains)
-                            .desired_rows(3)
+                        TextEdit::multiline(&mut state.settings.bypass_domains)
+                            .desired_rows(2)
                             .desired_width(inner_w)
                             .font(font_mono(10.8))
                             .hint_text(t.bypass_hint),
@@ -832,7 +1008,10 @@ pub fn draw_settings_panel(
                                     if pal.light > 0.5 { 0.14 } else { 0.18 },
                                 ),
                                 pal.text,
-                                Some(with_alpha(pal.accent, if pal.light > 0.5 { 115 } else { 105 })),
+                                Some(with_alpha(
+                                    pal.accent,
+                                    if pal.light > 0.5 { 115 } else { 105 },
+                                )),
                             )
                             .clicked()
                             {
@@ -841,11 +1020,57 @@ pub fn draw_settings_panel(
                         },
                     );
                 }
+
+                card_divider(ui, inner_w, pal);
+
+                // Per-App Split Tunneling (process_name bypass)
+                ui.label(
+                    RichText::new(t.bypass_apps_label)
+                        .font(font_semi(11.2))
+                        .color(pal.text),
+                );
+                ui.add_space(4.0);
+                let btn_reserve = 78.0;
+                let te_w = (inner_w - btn_reserve).max(120.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let te = ui.add(
+                        TextEdit::singleline(&mut state.settings.bypass_apps)
+                            .desired_width(te_w)
+                            .font(font_mono(10.8))
+                            .hint_text(t.bypass_apps_hint),
+                    );
+                    if te.lost_focus()
+                        || (te.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
+                    {
+                        dirty = true;
+                    }
+                    if pill_btn(
+                        ui,
+                        t.apply_btn,
+                        blend_tint(
+                            pal.well_hover,
+                            pal.accent,
+                            if pal.light > 0.5 { 0.14 } else { 0.18 },
+                        ),
+                        pal.text,
+                        Some(with_alpha(
+                            pal.accent,
+                            if pal.light > 0.5 { 115 } else { 105 },
+                        )),
+                    )
+                    .clicked()
+                    {
+                        dirty = true;
+                    }
+                });
             });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // 2. DNS & PRIVACY CARD
+            // ================================================================
+            // 4. DNS & PRIVACY
+            // ================================================================
             settings_card(ui, card_w, t.sec_dns, pal, |ui, inner_w| {
                 let presets: [(&str, &str); 5] = [
                     ("cloudflare", t.dns_cloudflare),
@@ -855,24 +1080,24 @@ pub fn draw_settings_panel(
                     ("custom", t.dns_custom),
                 ];
                 ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                     for (key, lbl) in presets {
-                        let active = settings.dns_preset == key;
+                        let active = state.settings.dns_preset == key;
                         if seg_btn(ui, lbl, active, pal).clicked() && !active {
-                            settings.dns_preset = key.to_string();
+                            state.settings.dns_preset = key.to_string();
                             dirty = true;
                         }
                     }
                 });
 
-                if settings.dns_preset == "custom" {
-                    ui.add_space(7.0);
-                    let btn_reserve = 74.0;
-                    let te_w = (inner_w - btn_reserve).max(90.0);
+                if state.settings.dns_preset == "custom" {
+                    ui.add_space(8.0);
+                    let btn_reserve = 78.0;
+                    let te_w = (inner_w - btn_reserve).max(120.0);
                     ui.horizontal(|ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
                         let te = ui.add(
-                            TextEdit::singleline(&mut settings.custom_dns)
+                            TextEdit::singleline(&mut state.settings.custom_dns)
                                 .desired_width(te_w)
                                 .font(font_mono(10.8))
                                 .hint_text(t.custom_dns_hint),
@@ -891,7 +1116,10 @@ pub fn draw_settings_panel(
                                 if pal.light > 0.5 { 0.14 } else { 0.18 },
                             ),
                             pal.text,
-                            Some(with_alpha(pal.accent, if pal.light > 0.5 { 115 } else { 105 })),
+                            Some(with_alpha(
+                                pal.accent,
+                                if pal.light > 0.5 { 115 } else { 105 },
+                            )),
                         )
                         .clicked()
                         {
@@ -908,13 +1136,13 @@ pub fn draw_settings_panel(
                     Id::new("set_block_ads"),
                     t.adblock_label,
                     Some(t.adblock_desc),
-                    &mut settings.block_ads,
+                    &mut state.settings.block_ads,
                     pal,
                 ) {
                     dirty = true;
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(9.0);
 
                 if settings_toggle_row(
                     ui,
@@ -922,110 +1150,81 @@ pub fn draw_settings_panel(
                     Id::new("set_ipv6_enabled"),
                     t.ipv6_label,
                     None,
-                    &mut settings.ipv6_enabled,
+                    &mut state.settings.ipv6_enabled,
                     pal,
                 ) {
                     dirty = true;
                 }
             });
 
-            ui.add_space(10.0);
+            ui.add_space(12.0);
 
-            // 3. CONNECTION & SYSTEM CARD
-            settings_card(ui, card_w, t.sec_connection, pal, |ui, inner_w| {
-                if settings_toggle_row(
-                    ui,
-                    inner_w,
-                    Id::new("set_autostart"),
-                    t.autostart_label,
-                    None,
-                    &mut settings.autostart,
-                    pal,
-                ) {
-                    dirty = true;
-                }
-                ui.add_space(8.0);
-                if settings_toggle_row(
-                    ui,
-                    inner_w,
-                    Id::new("set_autoconnect"),
-                    t.autoconnect_label,
-                    None,
-                    &mut settings.auto_connect,
-                    pal,
-                ) {
-                    dirty = true;
-                }
-                ui.add_space(8.0);
-                if settings_toggle_row(
-                    ui,
-                    inner_w,
-                    Id::new("set_autoreconnect"),
-                    t.autoreconnect_label,
-                    None,
-                    &mut settings.auto_reconnect,
-                    pal,
-                ) {
-                    dirty = true;
-                }
+            // ================================================================
+            // 5. UPDATES & NETWORK RECOVERY
+            // ================================================================
+            settings_card(ui, card_w, t.sec_update, pal, |ui, inner_w| {
+                let ver_text = format!("{}: v{}", t.update_current, state.app_version);
+                let sub_text = if let Some(msg) = state.update_status {
+                    msg.to_string()
+                } else if let Some(upd) = state.update_info {
+                    format!("v{} → v{}", upd.current, upd.latest)
+                } else {
+                    t.update_latest_ok.to_string()
+                };
+                settings_row_lr(ui, inner_w, &ver_text, Some(&sub_text), pal, |ui| {
+                    if state.update_info.is_some() {
+                        let lbl = if state.updating {
+                            t.update_busy
+                        } else {
+                            t.update_available_btn
+                        };
+                        if pill_btn(ui, lbl, pal.accent, pal.on_accent, None).clicked()
+                            && !state.updating
+                        {
+                            actions.push(PageAction::ApplyUpdate);
+                        }
+                    } else if pill_btn(
+                        ui,
+                        t.check_update_btn,
+                        pal.well_hover,
+                        pal.text,
+                        Some(pal.border_strong),
+                    )
+                    .clicked()
+                    {
+                        actions.push(PageAction::CheckUpdate);
+                    }
+                });
 
                 card_divider(ui, inner_w, pal);
 
-                ui.allocate_ui_with_layout(
-                    Vec2::new(inner_w, 26.0),
-                    Layout::left_to_right(Align::Center),
-                    |ui| {
-                        ui.label(
-                            RichText::new(t.mtu_label)
-                                .font(font_semi(11.8))
-                                .color(pal.text),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            ui.spacing_mut().item_spacing.x = 5.0;
-                            for &mtu in &[1500u16, 1400u16, 1280u16] {
-                                let active = settings.tun_mtu == mtu;
-                                let lbl = mtu.to_string();
-                                if seg_btn(ui, &lbl, active, pal).clicked() && !active {
-                                    settings.tun_mtu = mtu;
-                                    dirty = true;
-                                }
-                            }
-                        });
-                    },
+                ui.label(
+                    RichText::new(t.sec_recovery)
+                        .font(font_semi(10.0))
+                        .color(pal.muted),
                 );
-
-                #[cfg(target_os = "linux")]
-                {
-                    ui.add_space(7.0);
-                    ui.label(
-                        RichText::new(t.proxy_linux_hint)
-                            .font(font_reg(10.5))
-                            .color(pal.muted),
-                    );
-                }
-            });
-
-            ui.add_space(10.0);
-
-            // 4. NETWORK RECOVERY CARD
-            settings_card(ui, card_w, t.sec_recovery, pal, |ui, inner_w| {
+                ui.add_space(4.0);
                 ui.label(
                     RichText::new(t.repair_desc)
-                        .font(font_reg(11.0))
+                        .font(font_reg(11.2))
                         .color(pal.sub),
                 );
                 ui.add_space(8.0);
-                let btn_lbl = if repairing { t.repair_busy } else { t.repair_btn };
-                let (bg, fg, bd) = if repairing {
+                let btn_lbl = if state.repairing {
+                    t.repair_busy
+                } else {
+                    t.repair_btn
+                };
+                let (bg, fg, bd) = if state.repairing {
                     (pal.well, pal.muted, Some(pal.border))
                 } else {
                     (pal.well_hover, pal.text, Some(pal.border_strong))
                 };
-                if pill_btn(ui, btn_lbl, bg, fg, bd).clicked() && !repairing {
-                    actions.push(DrawerAction::RepairNetwork);
+                if pill_btn(ui, btn_lbl, bg, fg, bd).clicked() && !state.repairing {
+                    actions.push(PageAction::RepairNetwork);
                 }
 
-                if let Some(msg) = repair_msg {
+                if let Some(msg) = state.repair_msg {
                     if !msg.trim().is_empty() {
                         ui.add_space(6.0);
                         let lower = msg.to_ascii_lowercase();
@@ -1035,7 +1234,7 @@ pub fn draw_settings_panel(
                         ui.allocate_ui(Vec2::new(inner_w, 0.0), |ui| {
                             ui.label(
                                 RichText::new(msg)
-                                    .font(font_mono(10.5))
+                                    .font(font_mono(10.6))
                                     .color(if is_err { pal.err } else { pal.ok }),
                             );
                         });
@@ -1043,40 +1242,41 @@ pub fn draw_settings_panel(
                 }
             });
 
-            ui.add_space(14.0);
+            ui.add_space(18.0);
         });
 
     if dirty {
-        actions.push(DrawerAction::SaveSettings(settings.clone()));
+        actions.push(PageAction::SaveSettings(state.settings.clone()));
     }
 }
 
-/// Logs & Diagnostics tab: compact leak/connectivity diagnostics card + filterable live log viewer.
+/// Full-width Diagnostics & Live Logs page.
 #[allow(clippy::too_many_arguments)]
-pub fn draw_logs_panel(
+pub fn draw_diagnostics_page(
     ui: &mut Ui,
     width: f32,
     height: f32,
     logs: &[String],
     filter: &mut String,
+    logs_copied: bool,
     diag_running: bool,
     diag_report: Option<&DiagnosticReport>,
     pal: &Palette,
     t: &Strings,
-    actions: &mut Vec<DrawerAction>,
+    actions: &mut Vec<PageAction>,
 ) {
     let start_y = ui.cursor().top();
-    let card_w = (width - 6.0).max(160.0);
+    let card_w = (width - 8.0).max(200.0);
 
-    // 1. TOP DIAGNOSTICS CARD
+    // 1. TOP DIAGNOSTICS CARD (4-column grid when report is present)
     settings_card(ui, card_w, "", pal, |ui, inner_w| {
         ui.allocate_ui_with_layout(
-            Vec2::new(inner_w, 26.0),
+            Vec2::new(inner_w, 28.0),
             Layout::left_to_right(Align::Center),
             |ui| {
                 ui.label(
                     RichText::new(t.diag_title)
-                        .font(font_semi(10.0))
+                        .font(font_semi(10.5))
                         .color(pal.muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1087,7 +1287,7 @@ pub fn draw_logs_panel(
                         (pal.accent, pal.on_accent, None)
                     };
                     if pill_btn(ui, lbl, bg, fg, bd).clicked() && !diag_running {
-                        actions.push(DrawerAction::RunDiagnostics);
+                        actions.push(PageAction::RunDiagnostics);
                     }
                 });
             },
@@ -1096,7 +1296,10 @@ pub fn draw_logs_panel(
         if let Some(rep) = diag_report {
             card_divider(ui, inner_w, pal);
 
-            // Row 1: Tunnel status + latency
+            // Responsive 2x2 metric grid for crisp scannability
+            let gap = 8.0;
+            let col_w = ((inner_w - gap) * 0.5).max(110.0);
+
             let tunnel_val = if rep.tunnel_ok {
                 if rep.latency_ms > 0 {
                     format!("{} · {} ms", t.diag_tunnel_ok, rep.latency_ms)
@@ -1106,18 +1309,8 @@ pub fn draw_logs_panel(
             } else {
                 t.diag_tunnel_off.to_string()
             };
-            diag_kv_row(
-                ui,
-                inner_w,
-                t.diag_tunnel_label,
-                &tunnel_val,
-                if rep.tunnel_ok { pal.ok } else { pal.err },
-                Some(if rep.tunnel_ok { pal.ok } else { pal.err }),
-                pal,
-            );
 
-            // Row 2: Exit IP + Geo + ISP
-            if let Some(ref geo) = rep.exit_geo {
+            let exit_val = if let Some(ref geo) = rep.exit_geo {
                 let mut loc_parts: Vec<&str> = Vec::new();
                 if !geo.city.is_empty() {
                     loc_parts.push(geo.city.as_str());
@@ -1127,117 +1320,114 @@ pub fn draw_logs_panel(
                 } else if !geo.country.is_empty() {
                     loc_parts.push(geo.country.as_str());
                 }
-                let exit_val = if !geo.ip.is_empty() && !loc_parts.is_empty() {
+                if !geo.ip.is_empty() && !loc_parts.is_empty() {
                     format!("{} · {}", geo.ip, loc_parts.join(", "))
                 } else if !geo.ip.is_empty() {
                     geo.ip.clone()
-                } else if !loc_parts.is_empty() {
-                    loc_parts.join(", ")
                 } else {
                     "—".to_string()
-                };
-                ui.add_space(3.0);
-                diag_kv_row(ui, inner_w, t.diag_exit_label, &exit_val, pal.text, None, pal);
-                if !geo.isp.is_empty() {
-                    let (isp_r, _) =
-                        ui.allocate_exact_size(Vec2::new(inner_w, 14.0), Sense::hover());
-                    let gal = layout_single_line_ellipsis(
-                        ui.painter(),
-                        &geo.isp,
-                        font_mono(9.8),
-                        pal.muted,
-                        (inner_w - 64.0).max(40.0),
-                    );
-                    ui.painter().galley(
-                        Pos2::new(isp_r.right() - gal.size().x, isp_r.center().y - gal.size().y * 0.5),
-                        gal,
-                        pal.muted,
-                    );
                 }
-            }
+            } else {
+                "—".to_string()
+            };
 
-            // Row 3: DNS
-            ui.add_space(3.0);
             let dns_status = if rep.dns_ok { t.diag_dns_ok } else { t.diag_dns_fail };
             let dns_val = if rep.dns_resolver.is_empty() {
                 dns_status.to_string()
             } else {
                 format!("{} · {}", dns_status, rep.dns_resolver)
             };
-            diag_kv_row(
-                ui,
-                inner_w,
-                t.diag_dns_label,
-                &dns_val,
-                if rep.dns_ok { pal.ok } else { pal.err },
-                Some(if rep.dns_ok { pal.ok } else { pal.err }),
-                pal,
-            );
 
-            // Row 4: IPv6 Leak
-            ui.add_space(3.0);
             let ipv6_val = if rep.ipv6_leak {
                 t.diag_ipv6_leak
             } else {
                 t.diag_ipv6_safe
             };
-            let ipv6_col = if rep.ipv6_leak { pal.warn } else { pal.ok };
-            diag_kv_row(
-                ui,
-                inner_w,
-                t.diag_ipv6_label,
-                ipv6_val,
-                ipv6_col,
-                Some(ipv6_col),
-                pal,
-            );
+
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                diag_metric_tile(
+                    ui,
+                    col_w,
+                    t.diag_tunnel_label,
+                    &tunnel_val,
+                    if rep.tunnel_ok { pal.ok } else { pal.err },
+                    pal,
+                );
+                diag_metric_tile(ui, col_w, t.diag_exit_label, &exit_val, pal.text, pal);
+            });
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                diag_metric_tile(
+                    ui,
+                    col_w,
+                    t.diag_dns_label,
+                    &dns_val,
+                    if rep.dns_ok { pal.ok } else { pal.err },
+                    pal,
+                );
+                diag_metric_tile(
+                    ui,
+                    col_w,
+                    t.diag_ipv6_label,
+                    ipv6_val,
+                    if rep.ipv6_leak { pal.warn } else { pal.ok },
+                    pal,
+                );
+            });
 
             if !rep.summary.trim().is_empty() {
-                ui.add_space(5.0);
+                ui.add_space(6.0);
                 ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                 ui.label(
                     RichText::new(rep.summary.trim())
-                        .font(font_reg(10.5))
+                        .font(font_reg(10.8))
                         .color(pal.muted),
                 );
             }
         }
     });
 
-    ui.add_space(8.0);
+    ui.add_space(10.0);
 
     // 2. LOGS FILTER & ACTIONS ROW
-    let (tools_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 28.0), Sense::hover());
+    let (tools_rect, _) = ui.allocate_exact_size(Vec2::new(card_w, 30.0), Sense::hover());
     {
         let mut tools_ui = ui.new_child(
             egui::UiBuilder::new()
                 .max_rect(tools_rect)
                 .layout(Layout::right_to_left(Align::Center)),
         );
-        tools_ui.spacing_mut().item_spacing.x = 4.0;
+        tools_ui.spacing_mut().item_spacing.x = 6.0;
 
-        if ghost_btn(&mut tools_ui, t.logs_btn, pal.sub, pal.text, pal.well).clicked() {
-            actions.push(DrawerAction::CopyLogs);
+        let copy_lbl = if logs_copied {
+            t.logs_copied
+        } else {
+            t.logs_btn
+        };
+        if ghost_btn(&mut tools_ui, copy_lbl, pal.sub, pal.text, pal.well).clicked() {
+            actions.push(PageAction::CopyLogs);
         }
         if ghost_btn(&mut tools_ui, t.logs_clear, pal.muted, pal.err, pal.err_bg).clicked() {
-            actions.push(DrawerAction::ClearLogs);
+            actions.push(PageAction::ClearLogs);
         }
 
-        let rem_w = (tools_ui.available_width() - 4.0).max(70.0);
+        let rem_w = (tools_ui.available_width() - 6.0).max(100.0);
         tools_ui.add(
             TextEdit::singleline(filter)
                 .desired_width(rem_w)
-                .font(font_mono(10.8))
+                .font(font_mono(11.0))
                 .hint_text(t.logs_filter_hint),
         );
     }
 
-    ui.add_space(6.0);
+    ui.add_space(8.0);
 
     // 3. LIVE MONOSPACE LOG VIEWER
     let used_h = (ui.cursor().top() - start_y).max(0.0);
-    let log_box_h = (height - used_h).max(96.0);
-    let inner_scroll_h = (log_box_h - 18.0).max(74.0);
+    let log_box_h = (height - used_h - 4.0).max(120.0);
+    let inner_scroll_h = (log_box_h - 18.0).max(96.0);
 
     let q = filter.trim().to_ascii_lowercase();
     let filtered: Vec<&String> = if q.is_empty() {
@@ -1251,14 +1441,14 @@ pub fn draw_logs_panel(
     let visible_lines = &filtered[tail_start..];
 
     egui::Frame::NONE
-        .fill(pal.well)
+        .fill(pal.card_bg)
         .stroke(st(1.0, pal.border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(egui::Margin::symmetric(10, 8))
+        .corner_radius(CornerRadius::same(12))
+        .inner_margin(egui::Margin::symmetric(12, 9))
         .show(ui, |ui| {
-            ui.set_width((card_w - 20.0).max(120.0));
+            ui.set_width((card_w - 24.0).max(140.0));
             egui::ScrollArea::vertical()
-                .id_salt("drawer_logs_scroll")
+                .id_salt("page_logs_scroll")
                 .max_height(inner_scroll_h)
                 .min_scrolled_height(inner_scroll_h)
                 .auto_shrink([false, false])
@@ -1266,19 +1456,23 @@ pub fn draw_logs_panel(
                 .show(ui, |ui| {
                     ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
                     if visible_lines.is_empty() {
-                        ui.add_space(14.0);
+                        ui.add_space(18.0);
                         ui.vertical_centered(|ui| {
                             ui.label(
                                 RichText::new(t.logs_empty)
-                                    .font(font_reg(11.5))
+                                    .font(font_reg(11.8))
                                     .color(pal.muted),
                             );
                         });
                     } else {
-                        ui.spacing_mut().item_spacing.y = 2.5;
+                        ui.spacing_mut().item_spacing.y = 3.0;
                         for line in visible_lines {
                             let col = log_line_color(line, pal);
-                            ui.label(RichText::new(line.as_str()).font(font_mono(10.0)).color(col));
+                            ui.label(
+                                RichText::new(line.as_str())
+                                    .font(font_mono(10.4))
+                                    .color(col),
+                            );
                         }
                     }
                 });
@@ -1286,24 +1480,24 @@ pub fn draw_logs_panel(
 }
 
 // ============================================================================
-// PRIVATE MATTE-VELVET SOLSTICE HELPERS
+// PRIVATE CLEAN UI HELPERS
 // ============================================================================
 
 fn settings_card<F>(ui: &mut Ui, width: f32, title: &str, pal: &Palette, body: F)
 where
     F: FnOnce(&mut Ui, f32),
 {
-    let inner_w = (width - 24.0).max(120.0);
+    let inner_w = (width - 28.0).max(140.0);
     let resp = egui::Frame::NONE
-        .fill(pal.well)
+        .fill(pal.card_bg)
         .stroke(st(1.0, pal.border))
-        .corner_radius(CornerRadius::same(14))
-        .inner_margin(egui::Margin::symmetric(12, 12))
+        .corner_radius(CornerRadius::same(13))
+        .inner_margin(egui::Margin::symmetric(14, 13))
         .show(ui, |ui| {
             ui.set_width(inner_w);
             if !title.is_empty() {
-                ui.label(RichText::new(title).font(font_semi(10.0)).color(pal.muted));
-                ui.add_space(8.0);
+                ui.label(RichText::new(title).font(font_semi(10.2)).color(pal.muted));
+                ui.add_space(9.0);
             }
             body(ui, inner_w);
         });
@@ -1311,17 +1505,45 @@ where
     paint_top_specular(
         ui.painter(),
         resp.response.rect,
-        14.0,
-        with_alpha(Color32::WHITE, if pal.light > 0.5 { 165 } else { 24 }),
+        13.0,
+        with_alpha(Color32::WHITE, if pal.light > 0.5 { 145 } else { 18 }),
     );
 }
 
 fn card_divider(ui: &mut Ui, width: f32, pal: &Palette) {
-    ui.add_space(8.0);
+    ui.add_space(9.0);
     let (r, _) = ui.allocate_exact_size(Vec2::new(width.max(20.0), 1.0), Sense::hover());
     ui.painter()
         .line_segment([r.left_center(), r.right_center()], st(1.0, pal.border));
-    ui.add_space(8.0);
+    ui.add_space(9.0);
+}
+
+fn settings_row_lr<F>(
+    ui: &mut Ui,
+    width: f32,
+    label: &str,
+    desc: Option<&str>,
+    pal: &Palette,
+    right: F,
+) where
+    F: FnOnce(&mut Ui),
+{
+    let text_w = (width * 0.50).max(120.0);
+    ui.horizontal(|ui| {
+        ui.set_width(width);
+        ui.allocate_ui(Vec2::new(text_w, 0.0), |ui| {
+            ui.set_width(text_w);
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                ui.label(RichText::new(label).font(font_semi(12.0)).color(pal.text));
+                if let Some(d) = desc {
+                    ui.label(RichText::new(d).font(font_reg(10.6)).color(pal.muted));
+                }
+            });
+        });
+        ui.with_layout(Layout::right_to_left(Align::Center), right);
+    });
 }
 
 fn settings_toggle_row(
@@ -1334,7 +1556,7 @@ fn settings_toggle_row(
     pal: &Palette,
 ) -> bool {
     let mut changed = false;
-    let text_w = (width - 52.0).max(80.0);
+    let text_w = (width - 54.0).max(100.0);
     ui.horizontal(|ui| {
         ui.set_width(width);
         ui.allocate_ui(Vec2::new(text_w, 0.0), |ui| {
@@ -1342,9 +1564,9 @@ fn settings_toggle_row(
             ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 2.0;
-                ui.label(RichText::new(label).font(font_semi(11.8)).color(pal.text));
+                ui.label(RichText::new(label).font(font_semi(12.0)).color(pal.text));
                 if let Some(d) = desc {
-                    ui.label(RichText::new(d).font(font_reg(10.5)).color(pal.muted));
+                    ui.label(RichText::new(d).font(font_reg(10.6)).color(pal.muted));
                 }
             });
         });
@@ -1369,17 +1591,21 @@ fn draw_equal_seg_bar<'a>(
     if items.is_empty() {
         return None;
     }
-    let bar_h = 30.0;
+    let bar_h = 32.0;
     let (track, _) = ui.allocate_exact_size(Vec2::new(width.max(80.0), bar_h), Sense::hover());
     {
         let p = ui.painter();
-        let bg = with_alpha(pal.drawer_bg, if pal.light > 0.5 { 180 } else { 150 });
-        p.rect_filled(track, CornerRadius::same(11), bg);
-        p.rect_stroke(track, CornerRadius::same(11), st(1.0, pal.border), StrokeKind::Inside);
+        p.rect_filled(track, CornerRadius::same(10), pal.well);
+        p.rect_stroke(
+            track,
+            CornerRadius::same(10),
+            st(1.0, pal.border),
+            StrokeKind::Inside,
+        );
     }
 
-    let inner = track.shrink2(Vec2::new(2.5, 2.5));
-    let gap = 2.5;
+    let inner = track.shrink2(Vec2::new(3.0, 3.0));
+    let gap = 3.0;
     let n = items.len();
     let seg_w = ((inner.width() - gap * (n.saturating_sub(1) as f32)) / n as f32).max(20.0);
     let mut clicked: Option<&'a str> = None;
@@ -1396,23 +1622,14 @@ fn draw_equal_seg_bar<'a>(
 
         let p = ui.painter();
         if active {
-            let fill = blend_tint(
-                pal.well_hover,
-                pal.accent,
-                if pal.light > 0.5 { 0.14 } else { 0.18 },
-            );
-            p.rect_filled(r, CornerRadius::same(8), fill);
-            p.rect_stroke(
-                r,
-                CornerRadius::same(8),
-                st(1.0, with_alpha(pal.accent, if pal.light > 0.5 { 115 } else { 105 })),
-                StrokeKind::Inside,
-            );
+            p.rect_filled(r, CornerRadius::same(8), pal.accent);
         } else if resp.hovered() {
             p.rect_filled(r, CornerRadius::same(8), pal.well_hover);
         }
 
-        let fg = if active || resp.hovered() {
+        let fg = if active {
+            pal.on_accent
+        } else if resp.hovered() {
             pal.text
         } else {
             pal.sub
@@ -1420,7 +1637,7 @@ fn draw_equal_seg_bar<'a>(
         let gal = layout_single_line_ellipsis(
             p,
             label,
-            if active { font_semi(11.0) } else { font_reg(11.0) },
+            if active { font_semi(11.4) } else { font_reg(11.4) },
             fg,
             (r.width() - 8.0).max(14.0),
         );
@@ -1450,8 +1667,8 @@ fn toolbar_chip(
     enabled: bool,
     pal: &Palette,
 ) -> egui::Response {
-    let gal = ui.painter().layout_no_wrap(label.into(), font_semi(11.0), fg);
-    let size = Vec2::new(gal.size().x + 18.0, 24.0);
+    let gal = ui.painter().layout_no_wrap(label.into(), font_semi(11.2), fg);
+    let size = Vec2::new(gal.size().x + 20.0, 26.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
     let hovered = enabled && resp.hovered();
@@ -1465,14 +1682,19 @@ fn toolbar_chip(
         bg
     };
     let p = ui.painter();
-    p.rect_filled(rect, CornerRadius::same(12), fill);
+    p.rect_filled(rect, CornerRadius::same(10), fill);
     if let Some(bd) = border {
         let stroke_col = if hovered {
             lerp_color(bd, pal.accent, 0.4)
         } else {
             bd
         };
-        p.rect_stroke(rect, CornerRadius::same(12), st(1.0, stroke_col), StrokeKind::Inside);
+        p.rect_stroke(
+            rect,
+            CornerRadius::same(10),
+            st(1.0, stroke_col),
+            StrokeKind::Inside,
+        );
     }
     p.galley(
         Pos2::new(
@@ -1485,38 +1707,33 @@ fn toolbar_chip(
     resp
 }
 
-fn diag_kv_row(
+fn diag_metric_tile(
     ui: &mut Ui,
     width: f32,
     key: &str,
     val: &str,
     val_col: Color32,
-    dot_col: Option<Color32>,
     pal: &Palette,
 ) {
-    let (r, _) = ui.allocate_exact_size(Vec2::new(width.max(80.0), 18.0), Sense::hover());
+    let (r, _) = ui.allocate_exact_size(Vec2::new(width.max(80.0), 46.0), Sense::hover());
     let p = ui.painter();
-    let k_gal = p.layout_no_wrap(key.into(), font_reg(11.0), pal.muted);
-    let k_w = k_gal.size().x;
-    p.galley(
-        Pos2::new(r.left(), r.center().y - k_gal.size().y * 0.5),
-        k_gal,
+    p.rect_filled(r, CornerRadius::same(10), pal.well);
+    p.rect_stroke(
+        r,
+        CornerRadius::same(10),
+        st(1.0, pal.border),
+        StrokeKind::Inside,
+    );
+    p.text(
+        Pos2::new(r.left() + 11.0, r.top() + 14.0),
+        egui::Align2::LEFT_CENTER,
+        key,
+        font_semi(9.8),
         pal.muted,
     );
-
-    let dot_space = if dot_col.is_some() { 11.0 } else { 0.0 };
-    let max_val_w = (r.width() - k_w - 12.0 - dot_space).max(40.0);
-    let v_gal = layout_single_line_ellipsis(p, val, font_mono(10.8), val_col, max_val_w);
-    let v_x = r.right() - v_gal.size().x;
-
-    if let Some(dc) = dot_col {
-        p.circle_filled(Pos2::new(v_x - 6.5, r.center().y), 3.0, dc);
-    }
-    p.galley(
-        Pos2::new(v_x, r.center().y - v_gal.size().y * 0.5),
-        v_gal,
-        val_col,
-    );
+    let max_val_w = (r.width() - 22.0).max(40.0);
+    let v_gal = layout_single_line_ellipsis(p, val, font_mono(11.4), val_col, max_val_w);
+    p.galley(Pos2::new(r.left() + 11.0, r.bottom() - 18.0), v_gal, val_col);
 }
 
 fn log_line_color(line: &str, pal: &Palette) -> Color32 {
@@ -1551,7 +1768,6 @@ fn paint_vector_star(
     }
 
     if filled {
-        // Regular 5-point star is strictly star-shaped from center -> exact triangle fan mesh
         let mut mesh = Mesh::default();
         mesh.colored_vertex(center, col);
         for &pt in &pts {
@@ -1578,11 +1794,16 @@ fn meta_badge_pill(
 ) {
     let gal = ui.painter().layout_no_wrap(label.into(), font_semi(10.2), fg);
     let dot_pad = if dot_col.is_some() { 10.0 } else { 0.0 };
-    let size = Vec2::new(gal.size().x + 16.0 + dot_pad, 20.0);
+    let size = Vec2::new(gal.size().x + 16.0 + dot_pad, 21.0);
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let p = ui.painter();
     p.rect_filled(rect, CornerRadius::same(10), bg);
-    p.rect_stroke(rect, CornerRadius::same(10), st(1.0, border), StrokeKind::Inside);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(10),
+        st(1.0, border),
+        StrokeKind::Inside,
+    );
 
     let mut x = rect.left() + 8.0;
     if let Some(dc) = dot_col {

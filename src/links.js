@@ -7,6 +7,30 @@ const path = require("path");
 
 const LINK_SCHEMES = ["vless://", "trojan://", "vmess://"];
 const DIRECT_DOMAINS = ["gov.tr", "edu.tr", "k12.tr"];
+const SMART_TR_DOMAINS = [
+  "gov.tr", "edu.tr", "k12.tr", "com.tr", "org.tr", "net.tr", "bel.tr", "pol.tr", "tsk.tr",
+  "turkiye.gov.tr", "ziraatbank.com.tr", "garantibbva.com.tr", "isbank.com.tr", "yapikredi.com.tr",
+  "akbank.com", "vakifbank.com.tr", "halkbank.com.tr", "qnbfinansbank.com", "enpara.com", "papara.com",
+  "sahibinden.com", "trendyol.com", "hepsiburada.com", "getir.com", "yemeksepeti.com", "migros.com.tr",
+  "e-devlet.gov.tr", "turktelekom.com.tr", "turkcell.com.tr", "vodafone.com.tr",
+];
+const AD_BLOCK_DOMAINS = [
+  "doubleclick.net", "googlesyndication.com", "googleadservices.com", "google-analytics.com",
+  "googletagmanager.com", "adservice.google.com", "pagead2.googlesyndication.com", "tpc.googlesyndication.com",
+  "ads.google.com", "partner.googleadservices.com", "ads.facebook.com", "an.facebook.com",
+  "pixel.facebook.com", "ads.instagram.com", "ads.twitter.com", "ads-api.twitter.com",
+  "analytics.twitter.com", "analytics.tiktok.com", "ads.tiktok.com", "ads-sg.tiktok.com",
+  "ads.reddit.com", "ads.linkedin.com", "ads.pinterest.com", "ads.snapchat.com", "ads.yahoo.com",
+  "analytics.yahoo.com", "advertising.com", "adnxs.com", "criteo.com", "criteo.net",
+  "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com", "indexww.com",
+  "bidswitch.net", "smartadserver.com", "adform.net", "adsrvr.org", "rlcdn.com", "sharethrough.com",
+  "triplelift.com", "yieldmo.com", "media.net", "amazon-adsystem.com", "taboola.com", "outbrain.com",
+  "mgid.com", "revcontent.com", "popads.net", "popcash.net", "propellerads.com", "scorecardresearch.com",
+  "quantserve.com", "chartbeat.com", "hotjar.com", "mixpanel.com", "amplitude.com", "segment.io",
+  "branch.io", "adjust.com", "appsflyer.com", "app-measurement.com", "crashlytics.com", "clarity.ms",
+  "bat.bing.com", "telemetry.microsoft.com", "mc.yandex.ru", "an.yandex.ru", "omtrdc.net",
+  "demdex.net", "krxd.net", "bluekai.com", "moatads.com", "doubleverify.com",
+];
 
 function safeDecode(s) {
   const str = String(s || "");
@@ -396,6 +420,105 @@ function fallbackCandidates(store, baseId, { mitm = false } = {}) {
   return [base, ...rest];
 }
 
+function smartAutoCandidates(store, preferredId, { mitm = false } = {}) {
+  const list = Array.isArray(store && store.profiles) ? store.profiles : [];
+  if (!list.length) return [];
+  const score = (p) => {
+    const n = (p.meta && p.meta.net) || "";
+    const enc = p.meta && p.meta.encrypted ? 0 : 10;
+    if (mitm) {
+      if (n === "xhttp") return 1 + enc;
+      if (n === "httpupgrade") return 2 + enc;
+      if (n === "ws") return 3 + enc;
+      if (n === "grpc") return 4 + enc;
+      return 99;
+    }
+    if (n === "reality") return 1;
+    if (n === "xhttp") return 2 + enc;
+    if (n === "httpupgrade") return 3 + enc;
+    if (n === "ws") return 4 + enc;
+    if (n === "grpc") return 5 + enc;
+    return 40;
+  };
+  return list.slice().sort((a, b) => {
+    const ap = preferredId && a.id === preferredId && (!mitm || (a.meta && a.meta.encrypted)) ? 0 : 1;
+    const bp = preferredId && b.id === preferredId && (!mitm || (b.meta && b.meta.encrypted)) ? 0 : 1;
+    if (ap !== bp) return ap - bp;
+    return score(a) - score(b);
+  });
+}
+
+function parseBypassEntries(raw) {
+  const domains = [];
+  const cidrs = [];
+  const seenD = new Set();
+  const seenC = new Set();
+  for (const tok of String(raw || "").split(/[\s,;]+/)) {
+    let s = tok.trim().toLowerCase();
+    if (!s) continue;
+    s = s.replace(/^https?:\/\//, "");
+    if (s.includes("/")) {
+      const [ipPart, prefPart] = s.split("/");
+      const ver = net.isIP(ipPart);
+      const pref = Number(prefPart);
+      if (ver && Number.isInteger(pref) && pref >= 0 && pref <= (ver === 4 ? 32 : 128)) {
+        const c = `${ipPart}/${pref}`;
+        if (!seenC.has(c)) { seenC.add(c); cidrs.push(c); }
+        continue;
+      }
+      s = ipPart;
+    }
+    const ver = net.isIP(s);
+    if (ver) {
+      const c = `${s}/${ver === 4 ? 32 : 128}`;
+      if (!seenC.has(c)) { seenC.add(c); cidrs.push(c); }
+      continue;
+    }
+    const clean = s.replace(/^\*\./, "").replace(/^\./, "").trim();
+    if (clean && /^[a-z0-9.-]+$/.test(clean) && !seenD.has(clean)) {
+      seenD.add(clean);
+      domains.push(clean);
+    }
+  }
+  return { domains, cidrs };
+}
+
+function parseBypassApps(raw) {
+  const out = [];
+  const seen = new Set();
+  for (const tok of String(raw || "").split(/[,;\r\n]+/)) {
+    const c = tok.trim().replace(/^["']|["']$/g, "").trim();
+    if (!c) continue;
+    const key = c.toLowerCase();
+    if (!seen.has(key)) { seen.add(key); out.push(c); }
+  }
+  return out;
+}
+
+function buildRemoteDnsServer(settings = {}) {
+  const preset = settings.dnsPreset || "cloudflare";
+  if (preset === "google") return { type: "https", tag: "remote", server: "8.8.8.8", detour: "proxy" };
+  if (preset === "quad9") return { type: "https", tag: "remote", server: "9.9.9.9", detour: "proxy" };
+  if (preset === "system") return null;
+  if (preset === "custom") {
+    const raw = String(settings.customDns || "").trim();
+    if (/^https:\/\//i.test(raw)) {
+      try {
+        const u = new URL(raw);
+        if (u.hostname) {
+          const s = { type: "https", tag: "remote", server: u.hostname, detour: "proxy" };
+          if (u.port) s.server_port = Number(u.port);
+          if (u.pathname && u.pathname !== "/" && u.pathname !== "/dns-query") s.path = u.pathname;
+          return s;
+        }
+      } catch { /* fallback */ }
+    } else if (raw && net.isIP(raw)) {
+      return { type: "udp", tag: "remote", server: raw, detour: "proxy" };
+    }
+  }
+  return { type: "https", tag: "remote", server: "1.1.1.1", detour: "proxy" };
+}
+
 function formatBypassCidrs(ips, { ipv6 = true } = {}) {
   const out = [];
   const seen = new Set();
@@ -419,7 +542,8 @@ function formatBypassCidrs(ips, { ipv6 = true } = {}) {
 
 // sing-box her zaman on yuzdedir (proxy/TUN, DNS, yonlendirme). XHTTP, Reality ve VLESS Encryption
 // hatlarinda trafik yerel SOCKS ile Xray'e verilir; sunucuya Xray baglanir.
-function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess, xrayPath, platform, ipv6 = true, bypassIps = [], apiPort = 0, apiSecret = "" }) {
+function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort, xrayProcess, xrayPath, platform, ipv6 = true, bypassIps = [], apiPort = 0, apiSecret = "", settings = null }) {
+  const st = settings && typeof settings === "object" ? settings : {};
   const viaXray = needsXray(outbound);
   let ob;
   if (viaXray) {
@@ -433,23 +557,59 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
   const outbounds = [ob, { type: "direct", tag: "direct" }];
   if (uplink && !viaXray) outbounds.push({ type: "http", tag: "uplink", server: uplink.server, server_port: uplink.server_port });
 
+  const { domains: customDomains, cidrs: customCidrs } = parseBypassEntries(st.bypassDomains || "");
+  const customApps = parseBypassApps(st.bypassApps || "");
+  const directSuffixes = Array.from(new Set([
+    ...(st.routingMode === "smart_tr" ? SMART_TR_DOMAINS : DIRECT_DOMAINS),
+    ...customDomains,
+  ]));
+  const ipv6Traffic = Boolean(st.ipv6Enabled);
+  const dnsStrategy = ipv6Traffic ? "prefer_ipv4" : "ipv4_only";
+  const listenAddr = st.allowLan ? "0.0.0.0" : "127.0.0.1";
+
+  const rules = [
+    { action: "sniff" },
+    { ip_is_private: true, outbound: "direct" },
+    { domain_suffix: directSuffixes, outbound: "direct" },
+  ];
+  if (customCidrs.length) rules.push({ ip_cidr: customCidrs, outbound: "direct" });
+  let findProcess = false;
+  if (customApps.length) {
+    findProcess = true;
+    rules.push({ process_name: customApps, outbound: "direct" });
+  }
+  if (st.blockAds) {
+    rules.push({ domain_suffix: AD_BLOCK_DOMAINS, action: "reject" });
+  }
+
+  const directHosts = [outbound && outbound.server, uplink && uplink.server].filter((h) => h && !net.isIP(h));
+  const proxyDnsRules = [{ domain_suffix: directSuffixes, server: "local" }];
+  if (directHosts.length) proxyDnsRules.unshift({ domain: Array.from(new Set(directHosts)), server: "local" });
+  if (st.blockAds) proxyDnsRules.push({ domain_suffix: AD_BLOCK_DOMAINS, action: "predefined", rcode: "NXDOMAIN" });
+  if (!ipv6Traffic) proxyDnsRules.push({ query_type: "AAAA", action: "predefined", rcode: "NOERROR" });
+
+  let proxyDns;
+  if (settings) {
+    const remoteSrv = buildRemoteDnsServer(st);
+    const servers = [];
+    if (remoteSrv) servers.push(remoteSrv);
+    servers.push({ type: "local", tag: "local", prefer_go: true });
+    proxyDns = { servers, rules: proxyDnsRules, final: remoteSrv ? "remote" : "local", strategy: dnsStrategy };
+  } else {
+    proxyDns = { servers: [{ type: "local", tag: "local", prefer_go: true }], strategy: "ipv4_only" };
+  }
+
   const cfg = {
     log: { level: "warn", timestamp: true },
-    dns: {
-      servers: [{ type: "local", tag: "local", prefer_go: true }],
-      strategy: "ipv4_only",
-    },
-    inbounds: [{ type: "mixed", tag: "mixed-in", listen: "127.0.0.1", listen_port: localPort }],
+    dns: proxyDns,
+    inbounds: [{ type: "mixed", tag: "mixed-in", listen: listenAddr, listen_port: localPort }],
     outbounds,
     route: {
-      rules: [
-        { action: "sniff" },
-        { ip_is_private: true, outbound: "direct" },
-        { domain_suffix: DIRECT_DOMAINS, outbound: "direct" },
-      ],
+      rules,
       final: "proxy",
       auto_detect_interface: true,
       default_domain_resolver: "local",
+      ...(findProcess ? { find_process: true } : {}),
     },
   };
   // QUIC (udp/443) TCP tabanli tunellerde (ozellikle TUN ve XHTTP'de) cift-tikaniklik/takilma yapar;
@@ -458,50 +618,45 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     cfg.route.rules.push({ network: "udp", port: 443, action: "reject" });
   }
   if (tun) {
-    // 198.18.0.1/30 (RFC 2544) Docker/MEB 172.16-31 aglariyla cakismaz; IPv6 aciksa IPv6 CIDR eklenerek
-    // dual-stack aglarda IPv6 trafik/DNS sizintisi TUN icinde yakalanip kapatilir.
-    // Cekirdekte IPv6 kapaliysa (Linux disable_ipv6=1) yalnizca IPv4 verilir, aksi halde tun-in acilmaz.
-    // gvisor stack TCP+UDP'yi tamamen userspace'te isler: hem Windows Public Wi-Fi guvenlik duvarinin
-    // hem Linux UFW/firewalld (INPUT DROP) ve rp_filter'in kernel TCP paketlerini dusurmesini onler.
     const stack = "gvisor";
     const tunAddress = ipv6 === false
       ? ["198.18.0.1/30"]
       : ["198.18.0.1/30", "fdfe:dcba:9876::1/126"];
-    // VPN sunucusu (veya kurum proxy'si) IP'lerini kernel yonlendirme tablosunda TUN disinda tut:
-    // boylece ayri surec olan aether-xray'in sunucu paketleri hic TUN'a girmeden fiziksel NIC'ten cikar
-    // (find_process/FUSE veya strict_route dongusu olusmaz).
     const autoBypass = [];
     if (uplink && uplink.server && net.isIP(uplink.server)) autoBypass.push(uplink.server);
     else if (!uplink && outbound && outbound.server && net.isIP(outbound.server)) autoBypass.push(outbound.server);
     const bypassCidrs = formatBypassCidrs([...bypassIps, ...autoBypass], { ipv6 });
+    const mtu = Math.min(1500, Math.max(1280, Number(st.tunMtu) || 1400));
     const tunInbound = {
       type: "tun", tag: "tun-in", interface_name: "aether-tun",
       address: tunAddress,
-      mtu: 1400,
+      mtu,
       auto_route: true, strict_route: true, stack,
     };
     if (bypassCidrs.length) tunInbound.route_exclude_address = bypassCidrs;
     cfg.inbounds.unshift(tunInbound);
-    const directHosts = [outbound && outbound.server, uplink && uplink.server]
-      .filter((h) => h && !net.isIP(h));
     const dnsRules = [
-      { domain_suffix: DIRECT_DOMAINS, server: "local" },
-      { query_type: "AAAA", action: "predefined", rcode: "NOERROR" },
+      { domain_suffix: directSuffixes, server: "local" },
     ];
+    if (st.blockAds) {
+      dnsRules.push({ domain_suffix: AD_BLOCK_DOMAINS, action: "predefined", rcode: "NXDOMAIN" });
+    }
+    if (!ipv6Traffic) {
+      dnsRules.push({ query_type: "AAAA", action: "predefined", rcode: "NOERROR" });
+    }
     if (directHosts.length) {
       dnsRules.unshift({ domain: Array.from(new Set(directHosts)), server: "local" });
     }
+    const remoteSrv = buildRemoteDnsServer(st);
+    const tunDnsServers = [];
+    if (remoteSrv) tunDnsServers.push(remoteSrv);
+    tunDnsServers.push({ type: "local", tag: "local", prefer_go: true });
     cfg.dns = {
-      servers: [
-        { type: "https", tag: "remote", server: "1.1.1.1", detour: "proxy" },
-        { type: "local", tag: "local", prefer_go: true },
-      ],
+      servers: tunDnsServers,
       rules: dnsRules,
-      final: "remote",
-      strategy: "ipv4_only",
+      final: remoteSrv ? "remote" : "local",
+      strategy: dnsStrategy,
     };
-    // hijack-dns, Xray bypass kuralindan ONCE gelir: boylece Xray'in sanal TUN DNS'ine (198.18.0.2:53)
-    // yaptigi sorgular fiziksel NIC'e dusup kaybolmaz, directHosts kuraliyla local DNS'ten cevaplanir.
     cfg.route.rules.splice(1, 0, { protocol: "dns", action: "hijack-dns" });
     const bypassRules = [];
     if (bypassCidrs.length) bypassRules.push({ ip_cidr: bypassCidrs, outbound: "direct" });
@@ -511,7 +666,9 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
       if (xrayProcess) bypassRules.push({ process_name: [xrayProcess], outbound: "direct" });
     }
     if (bypassRules.length) cfg.route.rules.splice(2, 0, ...bypassRules);
-    cfg.route.rules.push({ ip_version: 6, action: "reject" });
+    if (!ipv6Traffic) {
+      cfg.route.rules.push({ ip_version: 6, action: "reject" });
+    }
   }
   if (apiPort && Number.isInteger(apiPort) && apiPort > 0) {
     cfg.experimental = {
@@ -826,9 +983,11 @@ function formatPowerShellArgList(args) {
 }
 
 module.exports = {
+  AD_BLOCK_DOMAINS,
   DIRECT_DOMAINS,
   LINK_SCHEMES,
   PKEXEC_AUTH_MARKER,
+  SMART_TR_DOMAINS,
   buildCoreConfig,
   buildPkexecWrapper,
   buildTunInstallScript,
@@ -846,6 +1005,8 @@ module.exports = {
   needsRootStaging,
   needsXray,
   normalizeSubscription,
+  parseBypassApps,
+  parseBypassEntries,
   parseIp,
   parseLink,
   parseProcMounts,
@@ -854,5 +1015,6 @@ module.exports = {
   pickProfile,
   proxyOutboundFromConfig,
   quoteWinArg,
+  smartAutoCandidates,
   xrayPins,
 };

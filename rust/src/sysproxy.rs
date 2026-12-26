@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use crate::models::{BrowserLaunchResult, SystemProxyInfo, UplinkProxy, LOCAL_PORT};
-use crate::store::{data_path, write_atomic};
+use crate::store::{data_path, effective_local_port, write_atomic};
 
 static DESKTOP_ENV_CACHE: OnceLock<String> = OnceLock::new();
 #[cfg(target_os = "linux")]
@@ -137,14 +137,22 @@ fn is_our_proxy_str(raw: &str) -> bool {
     if s.is_empty() {
         return false;
     }
-    let colon = format!("127.0.0.1:{LOCAL_PORT}");
-    let space = format!("127.0.0.1 {LOCAL_PORT}");
-    s.contains(&colon) || s.contains(&space)
+    let eff = effective_local_port();
+    for port in [LOCAL_PORT, eff] {
+        let colon = format!("127.0.0.1:{port}");
+        let space = format!("127.0.0.1 {port}");
+        if s.contains(&colon) || s.contains(&space) {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(target_os = "linux")]
 fn is_our_gnome_host_port(host: &str, port: &str) -> bool {
-    strip_gsettings_quotes(host) == "127.0.0.1" && port.trim() == LOCAL_PORT.to_string()
+    let eff = effective_local_port().to_string();
+    strip_gsettings_quotes(host) == "127.0.0.1"
+        && (port.trim() == LOCAL_PORT.to_string() || port.trim() == eff)
 }
 
 fn try_cmd(bin: &str, args: &[&str]) -> Option<String> {
@@ -945,12 +953,13 @@ pub async fn apply_system_proxy_async() {
             let _ = write_atomic(&marker, "{\"armed\":true}");
         }
     }
+    let port = effective_local_port();
     #[cfg_attr(target_os = "linux", allow(unused_variables))]
-    let addr = format!("127.0.0.1:{LOCAL_PORT}");
-    let port_s = LOCAL_PORT.to_string();
+    let addr = format!("127.0.0.1:{port}");
+    let port_s = port.to_string();
     // KDE Plasma 5/6 writes "scheme://host port" (space-separated) into kioslaverc; Chromium parses this natively.
-    let http_kde = format!("http://127.0.0.1 {LOCAL_PORT}");
-    let socks_kde = format!("socks://127.0.0.1 {LOCAL_PORT}");
+    let http_kde = format!("http://127.0.0.1 {port}");
+    let socks_kde = format!("socks://127.0.0.1 {port}");
     const KDE_NO_PROXY: &str = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
     #[cfg(target_os = "linux")]
     {
@@ -1321,17 +1330,18 @@ pub fn set_autostart(enabled: bool) -> Result<(), String> {
 }
 
 fn prepare_gecko_profile(dir_name: &str) -> Result<PathBuf, String> {
+    let port = effective_local_port();
     let profile_dir = data_path(dir_name);
     fs::create_dir_all(&profile_dir).map_err(|e| format!("tarayıcı profili oluşturulamadı: {e}"))?;
     let user_js = format!(
         r#"// Managed by Aether VPN (isolated browser profile)
 user_pref("network.proxy.type", 1);
 user_pref("network.proxy.http", "127.0.0.1");
-user_pref("network.proxy.http_port", {LOCAL_PORT});
+user_pref("network.proxy.http_port", {port});
 user_pref("network.proxy.ssl", "127.0.0.1");
-user_pref("network.proxy.ssl_port", {LOCAL_PORT});
+user_pref("network.proxy.ssl_port", {port});
 user_pref("network.proxy.socks", "127.0.0.1");
-user_pref("network.proxy.socks_port", {LOCAL_PORT});
+user_pref("network.proxy.socks_port", {port});
 user_pref("network.proxy.socks_version", 5);
 user_pref("network.proxy.socks_remote_dns", true);
 user_pref("network.proxy.share_proxy_settings", false);
@@ -1369,8 +1379,9 @@ fn spawn_browser_detached(mut cmd: Command, name: String) -> BrowserLaunchResult
 }
 
 pub fn launch_isolated_browser() -> BrowserLaunchResult {
+    let port = effective_local_port();
     let profile_dir = data_path("browser-profile");
-    let proxy_arg = format!("--proxy-server=http://127.0.0.1:{LOCAL_PORT}");
+    let proxy_arg = format!("--proxy-server=http://127.0.0.1:{port}");
     let resolver_arg = "--host-resolver-rules=MAP * ~NOTFOUND , EXCLUDE 127.0.0.1".to_string();
     let profile_arg = format!("--user-data-dir={}", profile_dir.display());
     let common_args = [

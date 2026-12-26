@@ -21,8 +21,9 @@ use crate::links::{
 };
 use crate::models::{
     DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, SubInfo, UplinkProxy,
-    DEFAULT_SERVER, LEGACY_SERVERS, LOCAL_PORT, SUB_MIRRORS,
+    DEFAULT_SERVER, LEGACY_SERVERS, SUB_MIRRORS,
 };
+use crate::store::effective_local_port;
 
 #[derive(Debug, Clone)]
 struct CapturedChain {
@@ -667,7 +668,7 @@ async fn probe_http_ip(url_str: &str, via_proxy: bool) -> Result<(String, u64), 
     let mut stream = if via_proxy {
         timeout(
             Duration::from_secs(4),
-            TcpStream::connect(("127.0.0.1", LOCAL_PORT)),
+            TcpStream::connect(("127.0.0.1", effective_local_port())),
         )
         .await
         .map_err(|_| "tunel zaman asimi".to_string())?

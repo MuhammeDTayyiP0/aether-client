@@ -46,31 +46,106 @@ pub const SMART_TR_DOMAINS: &[&str] = &[
 ];
 
 pub const AD_BLOCK_DOMAINS: &[&str] = &[
+    // Major ad networks & exchanges
     "doubleclick.net",
     "googlesyndication.com",
     "googleadservices.com",
     "google-analytics.com",
+    "googletagmanager.com",
     "adservice.google.com",
     "pagead2.googlesyndication.com",
+    "tpc.googlesyndication.com",
+    "ads.google.com",
+    "partner.googleadservices.com",
     "ads.facebook.com",
     "an.facebook.com",
+    "pixel.facebook.com",
+    "ads.instagram.com",
     "ads.twitter.com",
     "ads-api.twitter.com",
+    "analytics.twitter.com",
     "analytics.tiktok.com",
     "ads.tiktok.com",
-    "taboola.com",
-    "outbrain.com",
+    "ads-sg.tiktok.com",
+    "business-api.tiktok.com",
+    "ads.reddit.com",
+    "events.redditmedia.com",
+    "ads.linkedin.com",
+    "px.ads.linkedin.com",
+    "ads.pinterest.com",
+    "trk.pinterest.com",
+    "ads.snapchat.com",
+    "sc-static.net",
+    "ads.yahoo.com",
+    "analytics.yahoo.com",
+    "advertising.com",
     "adnxs.com",
     "criteo.com",
+    "criteo.net",
     "rubiconproject.com",
     "pubmatic.com",
+    "openx.net",
+    "casalemedia.com",
+    "indexww.com",
+    "bidswitch.net",
+    "smartadserver.com",
+    "adform.net",
+    "adsrvr.org",
+    "rlcdn.com",
+    "sharethrough.com",
+    "33across.com",
+    "triplelift.com",
+    "yieldmo.com",
+    "media.net",
+    "amazon-adsystem.com",
+    "aax-us-east.amazon-adsystem.com",
+    // Native/content recommendation & popups
+    "taboola.com",
+    "outbrain.com",
+    "mgid.com",
+    "revcontent.com",
+    "zedo.com",
+    "popads.net",
+    "popcash.net",
+    "propellerads.com",
+    "exoclick.com",
+    "juicyads.com",
+    "trafficjunky.net",
+    // Analytics, telemetry & attribution SDKs
     "scorecardresearch.com",
+    "quantserve.com",
+    "chartbeat.com",
+    "chartbeat.net",
     "hotjar.com",
+    "hotjar.io",
     "mixpanel.com",
+    "amplitude.com",
+    "segment.io",
+    "segment.com",
     "branch.io",
     "adjust.com",
     "appsflyer.com",
     "app-measurement.com",
+    "crashlytics.com",
+    "flurry.com",
+    "bugsnag.com",
+    "clarity.ms",
+    "bat.bing.com",
+    "telemetry.microsoft.com",
+    "vortex.data.microsoft.com",
+    "watson.telemetry.microsoft.com",
+    "mc.yandex.ru",
+    "an.yandex.ru",
+    "metric.gstatic.com",
+    "omtrdc.net",
+    "demdex.net",
+    "everesttech.net",
+    "krxd.net",
+    "bluekai.com",
+    "tapad.com",
+    "moatads.com",
+    "doubleverify.com",
+    "adsafeprotected.com",
 ];
 
 pub fn has_link_scheme(text: &str) -> bool {
@@ -954,6 +1029,7 @@ pub fn make_profile(outbound: Value, name: String, source: &str, explicit_id: Op
         },
         source: source.to_string(),
         raw_uri: String::new(),
+        sub_name: String::new(),
     }
 }
 
@@ -1293,6 +1369,7 @@ pub fn pick_profile<'a>(
     ))
 }
 
+#[allow(dead_code)]
 pub fn fallback_candidates(store: &Store, base_id: &str, mitm: bool) -> Vec<Profile> {
     let Some(base) = store.profiles.iter().find(|p| p.id == base_id) else {
         return Vec::new();
@@ -1327,6 +1404,60 @@ pub fn fallback_candidates(store: &Store, base_id: &str, mitm: bool) -> Vec<Prof
     rest.sort_by_key(|p| score(p));
     let mut out = vec![base.clone()];
     out.extend(rest);
+    out
+}
+
+/// Smart automatic route ranking across all profiles (used when "Automatic / Best Route" is active).
+/// Prioritizes inner-encrypted XHTTP on MITM networks, or Reality/fast protocols on normal networks.
+/// If `preferred_id` (e.g., fastest pinged profile) is present, it is promoted to the top when safe.
+pub fn smart_auto_candidates(store: &Store, preferred_id: Option<&str>, mitm: bool) -> Vec<Profile> {
+    if store.profiles.is_empty() {
+        return Vec::new();
+    }
+    let score = |p: &Profile| -> u8 {
+        let enc: u8 = if p.meta.encrypted { 0 } else { 10 };
+        if mitm {
+            match p.meta.net.as_str() {
+                "xhttp" => 1 + enc,
+                "httpupgrade" => 2 + enc,
+                "ws" => 3 + enc,
+                "grpc" => 4 + enc,
+                _ => 99,
+            }
+        } else {
+            match p.meta.net.as_str() {
+                "reality" => 1,
+                "xhttp" => 2 + enc,
+                "httpupgrade" => 3 + enc,
+                "quic" | "wg" => 4,
+                "ws" => 5 + enc,
+                "grpc" => 6 + enc,
+                _ => 40,
+            }
+        }
+    };
+    let mut ranked: Vec<Profile> = store.profiles.clone();
+    ranked.sort_by_key(|p| {
+        let is_pref = preferred_id.map(|id| id == p.id).unwrap_or(false) && (!mitm || p.meta.encrypted);
+        let pref_rank = if is_pref { 0u8 } else { 1u8 };
+        (pref_rank, score(p))
+    });
+    ranked
+}
+
+pub fn parse_bypass_apps(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    for token in raw.split(|c: char| c == ',' || c == ';' || c == '\n' || c == '\r') {
+        let cleaned = token.trim().trim_matches('"').trim_matches('\'').trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        let key = cleaned.to_ascii_lowercase();
+        if seen.insert(key) {
+            out.push(cleaned.to_string());
+        }
+    }
     out
 }
 
@@ -1513,6 +1644,7 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
     }
 
     let (custom_domains, custom_cidrs) = parse_bypass_entries(&opts.settings.bypass_domains);
+    let custom_apps = parse_bypass_apps(&opts.settings.bypass_apps);
     let mut direct_suffixes: Vec<String> = if opts.settings.routing_mode == "smart_tr" {
         SMART_TR_DOMAINS.iter().map(|s| (*s).to_string()).collect()
     } else {
@@ -1539,6 +1671,11 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
     if !custom_cidrs.is_empty() {
         rules.push(json!({ "ip_cidr": custom_cidrs, "outbound": "direct" }));
     }
+    let mut find_process = false;
+    if !custom_apps.is_empty() {
+        find_process = true;
+        rules.push(json!({ "process_name": custom_apps, "outbound": "direct" }));
+    }
     if opts.settings.block_ads {
         rules.push(json!({ "domain_suffix": AD_BLOCK_DOMAINS, "action": "reject" }));
     }
@@ -1548,14 +1685,39 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         rules.push(json!({ "network": "udp", "port": 443, "action": "reject" }));
     }
 
+    let listen_addr = if opts.settings.allow_lan {
+        "0.0.0.0"
+    } else {
+        "127.0.0.1"
+    };
     let mut inbounds = vec![json!({
         "type": "mixed",
         "tag": "mixed-in",
-        "listen": "127.0.0.1",
+        "listen": listen_addr,
         "listen_port": opts.local_port
     })];
 
-    let mut proxy_dns_rules = Vec::new();
+    let mut direct_hosts = Vec::new();
+    if let Some(srv) = outbound.get("server").and_then(|v| v.as_str()) {
+        if !srv.is_empty() && srv.parse::<IpAddr>().is_err() {
+            direct_hosts.push(srv.to_string());
+        }
+    }
+    if let Some(up) = opts.uplink {
+        if !up.server.is_empty()
+            && up.server.parse::<IpAddr>().is_err()
+            && !direct_hosts.contains(&up.server)
+        {
+            direct_hosts.push(up.server.clone());
+        }
+    }
+
+    let mut proxy_dns_rules = vec![
+        json!({ "domain_suffix": direct_suffixes, "server": "local" }),
+    ];
+    if !direct_hosts.is_empty() {
+        proxy_dns_rules.insert(0, json!({ "domain": direct_hosts, "server": "local" }));
+    }
     if opts.settings.block_ads {
         proxy_dns_rules.push(json!({
             "domain_suffix": AD_BLOCK_DOMAINS,
@@ -1563,20 +1725,24 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
             "rcode": "NXDOMAIN"
         }));
     }
-    let mut dns = if proxy_dns_rules.is_empty() {
-        json!({
-            "servers": [{ "type": "local", "tag": "local", "prefer_go": true }],
-            "strategy": dns_strategy
-        })
+    if !ipv6_traffic_enabled {
+        proxy_dns_rules.push(json!({ "query_type": "AAAA", "action": "predefined", "rcode": "NOERROR" }));
+    }
+    let mut proxy_dns_servers = Vec::new();
+    let proxy_final_dns = if let Some(remote_srv) = build_remote_dns_server(&opts.settings) {
+        proxy_dns_servers.push(remote_srv);
+        "remote"
     } else {
-        json!({
-            "servers": [{ "type": "local", "tag": "local", "prefer_go": true }],
-            "rules": proxy_dns_rules,
-            "final": "local",
-            "strategy": dns_strategy
-        })
+        "local"
     };
-    let mut find_process = false;
+    proxy_dns_servers.push(json!({ "type": "local", "tag": "local", "prefer_go": true }));
+
+    let mut dns = json!({
+        "servers": proxy_dns_servers,
+        "rules": proxy_dns_rules,
+        "final": proxy_final_dns,
+        "strategy": dns_strategy
+    });
 
     if opts.tun {
         let tun_address = if opts.ipv6 {
@@ -2363,5 +2529,56 @@ mod tests {
 
         assert_eq!(parse_ip("ip=1.2.3.4\nloc=DE\n"), "1.2.3.4");
         assert_eq!(parse_ip("{\"ip\":\"2001:db8::1\"}"), "2001:db8::1");
+    }
+
+    #[test]
+    fn new_features_split_apps_lan_proxy_dns_and_smart_auto() {
+        assert_eq!(
+            parse_bypass_apps("steam, \"discord.exe\"; obs\nsteam"),
+            vec!["steam", "discord.exe", "obs"]
+        );
+
+        let links = vec![
+            format!("vless://{UUID}@203.0.113.10:8443?encryption=none&flow=xtls-rprx-vision&security=reality&sni=www.microsoft.com&fp=chrome&pbk=PBK123&sid=01ab&type=tcp#Real"),
+            format!("vless://{UUID}@{D}:443?encryption=mlkem768x25519plus.native.0rtt.KEY&type=xhttp&host={D}&path=%2Fp-xh&security=tls&sni={D}#XH"),
+            format!("vless://{UUID}@{D}:443?encryption=none&type=ws&host={D}&path=%2Fp-ws&security=tls&sni={D}#WS"),
+        ];
+        let mut st = Store::default();
+        st.profiles = parse_subscription(&links.join("\n")).unwrap();
+
+        let mitm_ranked = smart_auto_candidates(&st, None, true);
+        assert_eq!(mitm_ranked[0].meta.net, "xhttp");
+        let normal_ranked = smart_auto_candidates(&st, None, false);
+        assert_eq!(normal_ranked[0].meta.net, "reality");
+
+        let mut settings = VpnSettings::default();
+        settings.dns_preset = "quad9".into();
+        settings.allow_lan = true;
+        settings.bypass_apps = "steam, discord".into();
+
+        let cfg = build_core_config(
+            &st.profiles[2].outbound,
+            &CoreConfigOpts {
+                tun: false,
+                insecure: false,
+                uplink: None,
+                local_port: 17890,
+                xray_port: 0,
+                xray_process: "",
+                xray_path: "",
+                ipv6: false,
+                bypass_ips: &[],
+                api_port: 0,
+                api_secret: "",
+                settings,
+            },
+        );
+        // Proxy mode respects Allow LAN, Custom DNS (Quad9), and Per-App Split Tunneling
+        assert_eq!(cfg.pointer("/inbounds/0/listen").and_then(|v| v.as_str()), Some("0.0.0.0"));
+        assert_eq!(cfg.pointer("/dns/servers/0/server").and_then(|v| v.as_str()), Some("9.9.9.9"));
+        assert_eq!(cfg.pointer("/dns/final").and_then(|v| v.as_str()), Some("remote"));
+        assert_eq!(cfg.pointer("/route/find_process").and_then(|v| v.as_bool()), Some(true));
+        let rules = cfg.pointer("/route/rules").and_then(|v| v.as_array()).unwrap();
+        assert!(rules.iter().any(|r| r.get("process_name").is_some()));
     }
 }

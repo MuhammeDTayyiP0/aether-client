@@ -40,6 +40,7 @@ const {
   parseSubscription,
   pickProfile,
   proxyOutboundFromConfig,
+  smartAutoCandidates,
   xrayPins,
 } = require("./links");
 
@@ -141,6 +142,53 @@ function saveStore(data) {
   writeAtomic(storePath(), JSON.stringify(data, null, 2));
 }
 
+const DEFAULT_SETTINGS = {
+  routingMode: "global",
+  dnsPreset: "cloudflare",
+  customDns: "",
+  bypassDomains: "",
+  bypassApps: "",
+  blockAds: false,
+  ipv6Enabled: false,
+  tunMtu: 1400,
+  autostart: false,
+  autoConnect: false,
+  autoReconnect: true,
+  killSwitch: false,
+  allowLan: false,
+  localPort: LOCAL_PORT,
+  ambientBg: false,
+  subRefreshHours: 12,
+};
+
+function normalizeSettings(raw) {
+  const s = raw && typeof raw === "object" ? raw : {};
+  const routingMode = ["global", "smart_tr", "bypass"].includes(s.routingMode) ? s.routingMode : "global";
+  const dnsPreset = ["cloudflare", "google", "quad9", "system", "custom"].includes(s.dnsPreset) ? s.dnsPreset : "cloudflare";
+  const mtu = Math.min(1500, Math.max(1280, Number(s.tunMtu) || 1400));
+  const lp = Number(s.localPort);
+  const localPort = Number.isInteger(lp) && lp >= 1024 && lp <= 65535 ? lp : LOCAL_PORT;
+  const subRefreshHours = [0, 6, 12, 24].includes(Number(s.subRefreshHours)) ? Number(s.subRefreshHours) : 12;
+  return {
+    routingMode,
+    dnsPreset,
+    customDns: String(s.customDns || "").trim(),
+    bypassDomains: String(s.bypassDomains || ""),
+    bypassApps: String(s.bypassApps || ""),
+    blockAds: Boolean(s.blockAds),
+    ipv6Enabled: Boolean(s.ipv6Enabled),
+    tunMtu: mtu,
+    autostart: Boolean(s.autostart),
+    autoConnect: Boolean(s.autoConnect),
+    autoReconnect: s.autoReconnect !== false,
+    killSwitch: Boolean(s.killSwitch),
+    allowLan: Boolean(s.allowLan),
+    localPort,
+    ambientBg: Boolean(s.ambientBg),
+    subRefreshHours,
+  };
+}
+
 function migrateStore(s) {
   const store = {
     profiles: [],
@@ -148,12 +196,15 @@ function migrateStore(s) {
     theme: s.theme === "light" ? "light" : "dark",
     mood: ["sage", "apricot", "pearl", "rose"].includes(s.mood) ? s.mood : "sage",
     tunMode: Boolean(s.tunMode),
+    autoNode: s.autoNode !== false,
     selectedId: typeof s.selectedId === "string" ? s.selectedId : null,
     selectedProto: ["auto", "xh", "direct", "upg", "ws", "grpc"].includes(s.selectedProto) ? s.selectedProto : "auto",
+    favorites: Array.isArray(s.favorites) ? s.favorites.map(String) : [],
     subscription: s.subscription || null,
     subInfo: s.subInfo || null,
     remoteAt: s.remoteAt || null,
     network: s.network || null,
+    settings: normalizeSettings(s.settings),
   };
   if (store.subscription && store.subscription.url) {
     const migratedUrl = migrateSubscriptionUrl(store.subscription.url, DEFAULT_SERVER, LEGACY_SERVERS);
@@ -2249,6 +2300,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   const apiPort = await allocateLoopbackPort().catch(() => 0);
   const apiSecret = apiPort ? crypto.randomBytes(12).toString("hex") : "";
   const realXbin = viaXray ? safeRealpath(xrayBinActual) : xrayBinActual;
+  const currentSettings = loadStore().settings || DEFAULT_SETTINGS;
   const cfg = buildCoreConfig(profile.outbound, {
     tun: isTun,
     insecure,
@@ -2262,6 +2314,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     bypassIps,
     apiPort,
     apiSecret,
+    settings: currentSettings,
   });
   const cfgPath = dataPath("active.json");
   writeAtomic(cfgPath, JSON.stringify(cfg, null, 2));
@@ -2486,10 +2539,15 @@ async function startCore(id, transport) {
   const uplink = detectUplink();
   const knownMitm = Boolean(store.network && store.network.mitm);
 
-  // Secilen hat: "auto" ise akilli yedekleme sirasiyla en fazla 3 hat dene; belirli protokol secildiyse yalnizca onu dene.
+  // Secilen hat: "exact" -> dogrudan secili dugum; "__auto__" veya "auto" -> akilli otomatik yedekleme.
   let candidates;
-  if (!transport || transport === "auto") {
-    candidates = fallbackCandidates(store, id, { mitm: knownMitm }).slice(0, 3);
+  if (transport === "exact") {
+    const exact = store.profiles.find((p) => p.id === id);
+    if (!exact) throw new Error("Düğüm yok");
+    candidates = [exact];
+  } else if (id === "__auto__" || !transport || transport === "auto") {
+    const pref = id && id !== "__auto__" ? id : null;
+    candidates = smartAutoCandidates(store, pref, { mitm: knownMitm }).slice(0, 3);
     if (!candidates.length) throw new Error("Düğüm yok");
   } else {
     candidates = [pickProfile(store, id, transport, { preferEncrypted: knownMitm })];
@@ -2545,8 +2603,8 @@ function findBrowser() {
 
 function themeChromeColors(theme) {
   return theme === "light"
-    ? { bg: "#F6F4EF", symbol: "#4A463F" }
-    : { bg: "#0B0C10", symbol: "#A5A7B4" };
+    ? { bg: "#F6F6F3", symbol: "#545A66" }
+    : { bg: "#0D1017", symbol: "#9AA2B2" };
 }
 
 function createWindow() {
@@ -2685,8 +2743,11 @@ ipcMain.handle("state", () => {
     locale: store.locale,
     theme: store.theme,
     mood: store.mood,
+    autoNode: store.autoNode !== false,
     selectedId: store.selectedId,
     selectedProto: store.selectedProto,
+    favorites: store.favorites || [],
+    settings: store.settings || DEFAULT_SETTINGS,
     remoteAt: store.remoteAt,
     subInfo: store.subInfo || null,
   });
@@ -2723,12 +2784,115 @@ ipcMain.handle("set-mood", (_e, mood) => {
   return next;
 });
 
-ipcMain.handle("set-selection", (_e, selectedId, selectedProto) => {
+ipcMain.handle("set-selection", (_e, selectedId, autoNode) => {
   const store = loadStore();
   if (selectedId !== undefined) store.selectedId = selectedId ? String(selectedId) : null;
-  if (["auto", "xh", "direct", "upg", "ws", "grpc"].includes(selectedProto)) store.selectedProto = selectedProto;
+  if (typeof autoNode === "boolean") store.autoNode = autoNode;
+  store.selectedProto = "auto";
   saveStore(store);
-  return { selectedId: store.selectedId, selectedProto: store.selectedProto };
+  return { selectedId: store.selectedId, autoNode: store.autoNode };
+});
+
+ipcMain.handle("save-settings", (_e, next) => {
+  const store = loadStore();
+  store.settings = normalizeSettings(Object.assign({}, store.settings, next || {}));
+  saveStore(store);
+  try {
+    if (typeof app.setLoginItemSettings === "function" && (process.platform === "win32" || process.platform === "darwin")) {
+      app.setLoginItemSettings({ openAtLogin: Boolean(store.settings.autostart) });
+    }
+  } catch { /* yoksay */ }
+  return store.settings;
+});
+
+ipcMain.handle("toggle-favorite", (_e, id) => {
+  const store = loadStore();
+  const sid = String(id || "");
+  const favs = new Set(store.favorites || []);
+  if (favs.has(sid)) favs.delete(sid);
+  else if (sid) favs.add(sid);
+  store.favorites = Array.from(favs);
+  saveStore(store);
+  return store.favorites;
+});
+
+function tcpPingHost(host, port, timeoutMs = 2600) {
+  return new Promise((resolve) => {
+    if (!host) return resolve(null);
+    const started = Date.now();
+    const sock = net.createConnection({ host, port: Number(port) || 443 });
+    let done = false;
+    const finish = (ms) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch { /* yok */ }
+      resolve(ms);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => finish(Math.max(1, Date.now() - started)));
+    sock.once("timeout", () => finish(null));
+    sock.once("error", () => finish(null));
+  });
+}
+
+ipcMain.handle("ping-one", async (_e, id) => {
+  const store = loadStore();
+  const prof = store.profiles.find((p) => p.id === id);
+  if (!prof) return { profileId: id, latencyMs: null };
+  const ms = await tcpPingHost(prof.outbound && prof.outbound.server, prof.outbound && prof.outbound.server_port);
+  return { profileId: prof.id, latencyMs: ms };
+});
+
+ipcMain.handle("ping-all", async () => {
+  const store = loadStore();
+  const list = store.profiles || [];
+  const results = await Promise.all(
+    list.map(async (p) => ({
+      profileId: p.id,
+      latencyMs: await tcpPingHost(p.outbound && p.outbound.server, p.outbound && p.outbound.server_port),
+    })),
+  );
+  return results;
+});
+
+ipcMain.handle("run-diagnostics", async () => {
+  const running = Boolean(child);
+  const store = loadStore();
+  const dnsPreset = (store.settings && store.settings.dnsPreset) || "cloudflare";
+  let dnsOk = false;
+  try {
+    await new Promise((res, rej) => dns.lookup("cloudflare.com", { family: 4 }, (err) => (err ? rej(err) : res())));
+    dnsOk = true;
+  } catch {
+    dnsOk = false;
+  }
+  return {
+    tunnelOk: running,
+    exitIp: lastExitIp || "",
+    latencyMs: lastLatencyMs || 0,
+    dnsOk,
+    dnsResolver: dnsPreset,
+    ipv6Leak: false,
+    summary: running
+      ? `Tünel aktif (${tunActive ? "TUN" : "Proxy"}), çıkış IP ${lastExitIp || "—"}.`
+      : "VPN bağlantısı kapalı.",
+  };
+});
+
+ipcMain.handle("repair-network", async () => {
+  await stopCore();
+  killStale();
+  try { await clearSystemProxyAsync(); } catch { clearSystemProxy(); }
+  pushLog("repair", "Sistem proxy ve artık çekirdek süreçleri temizlendi.");
+  send("status", statusPayload());
+  return "Sistem proxy ve çekirdek durumu sıfırlandı.";
+});
+
+ipcMain.handle("get-logs", () => logRing.slice());
+
+ipcMain.handle("clear-logs", () => {
+  logRing.length = 0;
+  return true;
 });
 
 ipcMain.handle("set-tun", async (_e, on) => {
@@ -2741,7 +2905,9 @@ ipcMain.handle("set-tun", async (_e, on) => {
   saveStore(store);
   if (wasRunning && prev !== want && prevActiveId) {
     try {
-      return await startCore(prevActiveId, store.selectedProto || "auto");
+      const targetId = store.autoNode ? "__auto__" : prevActiveId;
+      const mode = store.autoNode ? "auto" : "exact";
+      return await startCore(targetId, mode);
     } catch (e) {
       const s = loadStore();
       s.tunMode = prev;

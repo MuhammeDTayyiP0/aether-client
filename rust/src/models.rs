@@ -28,6 +28,8 @@ pub struct Profile {
     pub source: String,
     #[serde(default)]
     pub raw_uri: String,
+    #[serde(default)]
+    pub sub_name: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -138,6 +140,8 @@ pub struct VpnSettings {
     #[serde(default)]
     pub bypass_domains: String,
     #[serde(default)]
+    pub bypass_apps: String,
+    #[serde(default)]
     pub block_ads: bool,
     #[serde(default)]
     pub ipv6_enabled: bool,
@@ -149,11 +153,23 @@ pub struct VpnSettings {
     pub auto_connect: bool,
     #[serde(default = "default_true")]
     pub auto_reconnect: bool,
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default = "default_local_port")]
+    pub local_port: u16,
+    #[serde(default)]
+    pub ambient_bg: bool,
+    #[serde(default = "default_sub_refresh_hours")]
+    pub sub_refresh_hours: u16,
 }
 
 fn default_routing_mode() -> String { "global".into() }
 fn default_dns_preset() -> String { "cloudflare".into() }
 fn default_tun_mtu() -> u16 { 1400 }
+fn default_local_port() -> u16 { LOCAL_PORT }
+fn default_sub_refresh_hours() -> u16 { 12 }
 fn default_true() -> bool { true }
 fn default_tun_mode() -> bool { cfg!(target_os = "linux") }
 
@@ -164,12 +180,18 @@ impl Default for VpnSettings {
             dns_preset: default_dns_preset(),
             custom_dns: String::new(),
             bypass_domains: String::new(),
+            bypass_apps: String::new(),
             block_ads: false,
             ipv6_enabled: false,
             tun_mtu: default_tun_mtu(),
             autostart: false,
             auto_connect: false,
             auto_reconnect: true,
+            kill_switch: false,
+            allow_lan: false,
+            local_port: default_local_port(),
+            ambient_bg: false,
+            sub_refresh_hours: default_sub_refresh_hours(),
         }
     }
 }
@@ -187,6 +209,8 @@ pub struct Store {
     pub mood: String,
     #[serde(default = "default_tun_mode")]
     pub tun_mode: bool,
+    #[serde(default = "default_true")]
+    pub auto_node: bool,
     #[serde(default)]
     pub selected_id: Option<String>,
     #[serde(default = "default_proto")]
@@ -220,6 +244,7 @@ impl Default for Store {
             theme: default_theme(),
             mood: default_mood(),
             tun_mode: default_tun_mode(),
+            auto_node: true,
             selected_id: None,
             selected_proto: default_proto(),
             subscription: None,
@@ -268,6 +293,8 @@ pub struct StatusPayload {
     pub tun_armed: bool,
     pub tun_passwordless: bool,
     pub can_install_tun_service: bool,
+    #[serde(default)]
+    pub kill_switch_active: bool,
     pub subscription: String,
     pub network: Option<NetworkInfo>,
     #[serde(skip_serializing_if = "Option::is_none")]

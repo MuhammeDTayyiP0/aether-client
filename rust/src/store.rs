@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
 use crate::links::migrate_subscription_url;
-use crate::models::{Store, DEFAULT_SERVER, LEGACY_SERVERS};
+use crate::models::{Store, DEFAULT_SERVER, LEGACY_SERVERS, LOCAL_PORT};
 
 static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
 static STORE_CACHE: OnceLock<RwLock<Store>> = OnceLock::new();
@@ -150,7 +150,18 @@ pub fn migrate_store(mut store: Store) -> Store {
         store.settings.dns_preset = "cloudflare".into();
     }
     store.settings.tun_mtu = store.settings.tun_mtu.clamp(1280, 1500);
+    if store.settings.local_port < 1024 {
+        store.settings.local_port = LOCAL_PORT;
+    }
+    if !matches!(store.settings.sub_refresh_hours, 0 | 6 | 12 | 24) {
+        store.settings.sub_refresh_hours = 12;
+    }
     store
+}
+
+pub fn effective_local_port() -> u16 {
+    let p = load_store().settings.local_port;
+    if p < 1024 { LOCAL_PORT } else { p }
 }
 
 fn load_store_from_disk() -> Store {

@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 use egui::{
     Color32, CornerRadius, CursorIcon, FontData, FontDefinitions, FontFamily, FontId, Id, Mesh,
     Pos2, Rect, Sense, Shadow, Shape, Stroke, StrokeKind, Ui, Vec2,
@@ -84,6 +86,8 @@ pub struct Palette {
     pub well_hover: Color32,
     pub pillow_bg: Color32,
     pub pillow_sheen: Color32,
+    pub sidebar_bg: Color32,
+    pub card_bg: Color32,
     pub drawer_bg: Color32,
     pub shadow_tint: Color32,
     pub accent: Color32,
@@ -108,8 +112,8 @@ pub fn build_palette(
 ) -> Palette {
     let l = light.clamp(0.0, 1.0);
     // Exact Electron Solstice tokens: Velvet Dusk (#0b0c10) & Morning Porcelain (#f6f4ef)
-    let bg_dark = hex_rgb(0x0b0c10);
-    let bg_light = hex_rgb(0xf6f4ef);
+    let bg_dark = hex_rgb(0x0d1017);
+    let bg_light = hex_rgb(0xf6f6f3);
     let bg_rgb = [
         bg_dark[0] + (bg_light[0] - bg_dark[0]) * l,
         bg_dark[1] + (bg_light[1] - bg_dark[1]) * l,
@@ -123,53 +127,63 @@ pub fn build_palette(
         c3_rgb: cur_c3,
         accent_rgb: cur_accent,
         text: lerp_color(
-            Color32::from_rgb(245, 244, 240),
-            Color32::from_rgb(24, 22, 20),
+            Color32::from_rgb(242, 244, 248),
+            Color32::from_rgb(20, 22, 26),
             l,
         ),
         sub: lerp_color(
-            Color32::from_rgb(165, 167, 180),
-            Color32::from_rgb(90, 85, 78),
+            Color32::from_rgb(154, 162, 178),
+            Color32::from_rgb(84, 90, 102),
             l,
         ),
         muted: lerp_color(
-            Color32::from_rgb(110, 114, 130),
-            Color32::from_rgb(138, 131, 122),
+            Color32::from_rgb(104, 112, 128),
+            Color32::from_rgb(130, 136, 148),
             l,
         ),
         border: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-            Color32::from_rgba_unmultiplied(28, 25, 22, 23),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
+            Color32::from_rgba_unmultiplied(20, 24, 32, 22),
             l,
         ),
         border_strong: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 38),
-            Color32::from_rgba_unmultiplied(28, 25, 22, 41),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 34),
+            Color32::from_rgba_unmultiplied(20, 24, 32, 40),
             l,
         ),
         well: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 14),
-            Color32::from_rgba_unmultiplied(28, 25, 22, 14),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 11),
+            Color32::from_rgba_unmultiplied(20, 24, 32, 11),
             l,
         ),
         well_hover: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 23),
-            Color32::from_rgba_unmultiplied(28, 25, 22, 23),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
+            Color32::from_rgba_unmultiplied(20, 24, 32, 20),
             l,
         ),
         pillow_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(20, 22, 29, 189),
-            Color32::from_rgba_unmultiplied(255, 254, 250, 220),
+            Color32::from_rgba_unmultiplied(21, 25, 34, 232),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 242),
             l,
         ),
         pillow_sheen: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 180),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 16),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+            l,
+        ),
+        sidebar_bg: lerp_color(
+            Color32::from_rgb(15, 19, 27),
+            Color32::from_rgb(239, 240, 236),
+            l,
+        ),
+        card_bg: lerp_color(
+            Color32::from_rgba_unmultiplied(22, 27, 37, 236),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 245),
             l,
         ),
         drawer_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(16, 18, 25, 244),
-            Color32::from_rgba_unmultiplied(252, 250, 245, 246),
+            Color32::from_rgba_unmultiplied(18, 22, 31, 248),
+            Color32::from_rgba_unmultiplied(253, 253, 251, 248),
             l,
         ),
         shadow_tint: lerp_color(
@@ -923,4 +937,96 @@ pub fn seg_btn(ui: &mut Ui, label: &str, active: bool, pal: &Palette) -> egui::R
         );
     }
     resp
+}
+
+// ============================================================================
+// MINIMALIST VECTOR NAVIGATION & VPN ICONS
+// ============================================================================
+
+/// Minimalist power button glyph (open circle + vertical bar)
+pub fn draw_power_icon(painter: &egui::Painter, center: Pos2, r: f32, stroke_w: f32, col: Color32) {
+    let gap = 0.56_f32;
+    let start = -std::f32::consts::FRAC_PI_2 + gap;
+    let sweep = std::f32::consts::TAU - gap * 2.0;
+    draw_rounded_arc(painter, center, r, start, sweep, 28, stroke_w, col);
+    painter.line_segment(
+        [
+            Pos2::new(center.x, center.y - r * 1.08),
+            Pos2::new(center.x, center.y - r * 0.12),
+        ],
+        st(stroke_w, col),
+    );
+    painter.circle_filled(Pos2::new(center.x, center.y - r * 1.08), stroke_w * 0.5, col);
+    painter.circle_filled(Pos2::new(center.x, center.y - r * 0.12), stroke_w * 0.5, col);
+}
+
+/// Crisp shield outline icon for Connect nav / status
+pub fn draw_shield_icon(painter: &egui::Painter, center: Pos2, size: f32, col: Color32) {
+    let w = size * 0.44;
+    let h = size * 0.50;
+    let pts = vec![
+        Pos2::new(center.x, center.y - h),
+        Pos2::new(center.x + w, center.y - h * 0.55),
+        Pos2::new(center.x + w * 0.88, center.y + h * 0.22),
+        Pos2::new(center.x, center.y + h),
+        Pos2::new(center.x - w * 0.88, center.y + h * 0.22),
+        Pos2::new(center.x - w, center.y - h * 0.55),
+        Pos2::new(center.x, center.y - h),
+    ];
+    painter.add(Shape::line(pts, st(1.45, col)));
+}
+
+/// Crisp server/globe stack icon for Servers nav
+pub fn draw_servers_icon(painter: &egui::Painter, center: Pos2, size: f32, col: Color32) {
+    let w = size * 0.86;
+    let h = size * 0.34;
+    let top_r = Rect::from_center_size(Pos2::new(center.x, center.y - size * 0.24), Vec2::new(w, h));
+    let bot_r = Rect::from_center_size(Pos2::new(center.x, center.y + size * 0.24), Vec2::new(w, h));
+    painter.rect_stroke(top_r, CornerRadius::same(2), st(1.35, col), StrokeKind::Middle);
+    painter.rect_stroke(bot_r, CornerRadius::same(2), st(1.35, col), StrokeKind::Middle);
+    painter.circle_filled(Pos2::new(top_r.left() + 3.2, top_r.center().y), 1.15, col);
+    painter.circle_filled(Pos2::new(bot_r.left() + 3.2, bot_r.center().y), 1.15, col);
+}
+
+/// Crisp sliders icon for Settings nav
+pub fn draw_settings_icon(painter: &egui::Painter, center: Pos2, size: f32, col: Color32) {
+    let hw = size * 0.44;
+    let dy = size * 0.28;
+    let rows = [
+        (center.y - dy, center.x - hw * 0.35),
+        (center.y, center.x + hw * 0.38),
+        (center.y + dy, center.x - hw * 0.10),
+    ];
+    for (y, kx) in rows {
+        painter.line_segment(
+            [Pos2::new(center.x - hw, y), Pos2::new(center.x + hw, y)],
+            st(1.35, col),
+        );
+        painter.circle_filled(Pos2::new(kx, y), 2.1, col);
+    }
+}
+
+/// Crisp pulse/waveform icon for Diagnostics nav
+pub fn draw_diag_icon(painter: &egui::Painter, center: Pos2, size: f32, col: Color32) {
+    let hw = size * 0.48;
+    let hh = size * 0.38;
+    let pts = vec![
+        Pos2::new(center.x - hw, center.y),
+        Pos2::new(center.x - hw * 0.42, center.y),
+        Pos2::new(center.x - hw * 0.16, center.y - hh),
+        Pos2::new(center.x + hw * 0.16, center.y + hh * 0.85),
+        Pos2::new(center.x + hw * 0.44, center.y),
+        Pos2::new(center.x + hw, center.y),
+    ];
+    painter.add(Shape::line(pts, st(1.45, col)));
+}
+
+/// Crisp right chevron (`›`)
+pub fn draw_chevron_right(painter: &egui::Painter, center: Pos2, size: f32, col: Color32) {
+    let pts = vec![
+        Pos2::new(center.x - size * 0.28, center.y - size * 0.48),
+        Pos2::new(center.x + size * 0.28, center.y),
+        Pos2::new(center.x - size * 0.28, center.y + size * 0.48),
+    ];
+    painter.add(Shape::line(pts, st(1.5, col)));
 }

@@ -951,6 +951,7 @@ mod tests {
             },
             source: "sub".into(),
             raw_uri: raw_uri.into(),
+            sub_name: String::new(),
         }
     }
 

@@ -37,6 +37,8 @@ use crate::sysproxy::{
 
 #[cfg(target_os = "linux")]
 const LINUX_SYSTEM_CORE: &str = "/usr/local/lib/aether/aether-core";
+#[cfg(target_os = "linux")]
+const LINUX_RESOLVED_POLKIT_MARKER: &str = "/usr/local/lib/aether/resolved-polkit.ok";
 const MAX_LOGS: usize = 250;
 
 pub fn app_version() -> &'static str {
@@ -643,6 +645,16 @@ impl CoreManager {
         meta.is_file() && meta.uid() == 0 && (meta.mode() & 0o022) == 0
     }
 
+    #[cfg(target_os = "linux")]
+    fn needs_resolved_polkit_rule() -> bool {
+        let resolved_active = Path::new("/run/systemd/resolve/io.systemd.Resolve").exists()
+            || Path::new("/run/systemd/resolve/stub-resolv.conf").exists();
+        if !resolved_active || !Path::new("/etc/polkit-1/rules.d").exists() {
+            return false;
+        }
+        !Path::new(LINUX_RESOLVED_POLKIT_MARKER).exists()
+    }
+
     pub fn find_passwordless_tun_core() -> Option<PathBuf> {
         #[cfg(not(target_os = "linux"))]
         {
@@ -650,6 +662,12 @@ impl CoreManager {
         }
         #[cfg(target_os = "linux")]
         {
+            // If systemd-resolved is active on this system, ensure our one-time polkit rule
+            // for per-link DNS is installed — otherwise sing-box triggers 3+1 polkit password
+            // prompts every time TUN connects and disconnects!
+            if Self::needs_resolved_polkit_rule() {
+                return None;
+            }
             let getcap = Self::find_getcap_bin()?;
             let bundled = Self::resolve_bin("aether-core");
             let bundled_hash = Self::sha256_file(&bundled);

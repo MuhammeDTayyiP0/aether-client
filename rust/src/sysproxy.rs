@@ -360,8 +360,8 @@ fn parse_proxy_host_port(raw: &str) -> Option<UplinkProxy> {
     if let Some(pos) = s.rfind('@') {
         s = s[pos + 1..].to_string();
     }
-    let (host, port_str) = s.rsplit_once(':')?;
-    let host = host.trim_matches(|c| c == '[' || c == ']');
+    let (host, port_str) = s.rsplit_once(':').or_else(|| s.rsplit_once(' '))?;
+    let host = host.trim().trim_matches(|c| c == '[' || c == ']');
     let port: u16 = port_str.trim().parse().ok()?;
     if port == 0 || host.is_empty() || host == "127.0.0.1" || host == "localhost" || host == "::1" {
         return None;
@@ -593,7 +593,8 @@ pub fn clear_system_proxy() {
         }
         if has_k6 {
             if let Some(k) = snap.as_ref().and_then(|s| s.kde6.as_ref()) {
-                let is_self = k.http_proxy.contains(&our_addr);
+                let is_self = k.http_proxy.contains(&our_addr)
+                    || k.http_proxy.contains(&format!("127.0.0.1 {LOCAL_PORT}"));
                 if !is_self && !k.proxy_type.is_empty() {
                     let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]);
                     let _ = try_cmd("kwriteconfig6", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]);
@@ -610,7 +611,8 @@ pub fn clear_system_proxy() {
         }
         if has_k5 {
             if let Some(k) = snap.as_ref().and_then(|s| s.kde5.as_ref()) {
-                let is_self = k.http_proxy.contains(&our_addr);
+                let is_self = k.http_proxy.contains(&our_addr)
+                    || k.http_proxy.contains(&format!("127.0.0.1 {LOCAL_PORT}"));
                 if !is_self && !k.proxy_type.is_empty() {
                     let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]);
                     let _ = try_cmd("kwriteconfig5", &["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &k.https_proxy]);
@@ -664,10 +666,12 @@ pub async fn apply_system_proxy_async() {
             let _ = write_atomic(&marker, "{\"armed\":true}");
         }
     }
+    #[cfg_attr(target_os = "linux", allow(unused_variables))]
     let addr = format!("127.0.0.1:{LOCAL_PORT}");
     let port_s = LOCAL_PORT.to_string();
-    let http_url = format!("http://{addr}");
-    let socks_url = format!("socks://{addr}");
+    // KDE Plasma 5/6 writes "scheme://host port" (space-separated) into kioslaverc; Chromium parses this natively.
+    let http_kde = format!("http://127.0.0.1 {LOCAL_PORT}");
+    let socks_kde = format!("socks://127.0.0.1 {LOCAL_PORT}");
     const KDE_NO_PROXY: &str = "localhost,127.0.0.1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16";
     #[cfg(target_os = "linux")]
     {
@@ -697,9 +701,9 @@ pub async fn apply_system_proxy_async() {
         let k6_task = async {
             if has_k6 {
                 let _ = tokio::join!(
-                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
-                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
-                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_url]),
+                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_kde]),
+                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_kde]),
+                    try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_kde]),
                     try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", KDE_NO_PROXY]),
                     try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", "false"]),
                 );
@@ -709,9 +713,9 @@ pub async fn apply_system_proxy_async() {
         let k5_task = async {
             if has_k5 {
                 let _ = tokio::join!(
-                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_url]),
-                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_url]),
-                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_url]),
+                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &http_kde]),
+                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpsProxy", &http_kde]),
+                    try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "socksProxy", &socks_kde]),
                     try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "NoProxyFor", KDE_NO_PROXY]),
                     try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ReversedException", "false"]),
                 );
@@ -732,11 +736,11 @@ pub async fn apply_system_proxy_async() {
         );
         let _ = try_cmd_async("reg", ["add", WIN_PROXY_KEY, "/v", "ProxyEnable", "/t", "REG_DWORD", "/d", "1", "/f"]).await;
         notify_wininet_proxy_changed();
-        let _ = (port_s, http_url, socks_url, KDE_NO_PROXY);
+        let _ = (port_s, http_kde, socks_kde, KDE_NO_PROXY);
     }
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = (addr, port_s, http_url, socks_url, KDE_NO_PROXY);
+        let _ = (addr, port_s, http_kde, socks_kde, KDE_NO_PROXY);
     }
 }
 
@@ -789,7 +793,8 @@ pub async fn clear_system_proxy_async() {
                 return;
             }
             if let Some(k) = snap.as_ref().and_then(|s| s.kde6.as_ref()) {
-                let is_self = k.http_proxy.contains(&our_addr);
+                let is_self = k.http_proxy.contains(&our_addr)
+                    || k.http_proxy.contains(&format!("127.0.0.1 {LOCAL_PORT}"));
                 if !is_self && !k.proxy_type.is_empty() {
                     let _ = tokio::join!(
                         try_cmd_async("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]),
@@ -809,7 +814,8 @@ pub async fn clear_system_proxy_async() {
                 return;
             }
             if let Some(k) = snap.as_ref().and_then(|s| s.kde5.as_ref()) {
-                let is_self = k.http_proxy.contains(&our_addr);
+                let is_self = k.http_proxy.contains(&our_addr)
+                    || k.http_proxy.contains(&format!("127.0.0.1 {LOCAL_PORT}"));
                 if !is_self && !k.proxy_type.is_empty() {
                     let _ = tokio::join!(
                         try_cmd_async("kwriteconfig5", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "httpProxy", &k.http_proxy]),

@@ -1270,7 +1270,36 @@ if [ -d /etc/sysctl.d ]; then
 fi
 for f in /proc/sys/net/ipv4/conf/*/rp_filter; do
   echo 2 > "$f" 2>/dev/null || true
-done"#
+done
+if [ -d /etc/polkit-1/rules.d ]; then
+  CALLER_USER=""
+  if [ -n "${{PKEXEC_UID:-}}" ]; then
+    CALLER_USER="$(id -nu "$PKEXEC_UID" 2>/dev/null || true)"
+  elif [ -n "${{SUDO_USER:-}}" ]; then
+    CALLER_USER="$SUDO_USER"
+  fi
+  USER_COND=""
+  if [ -n "$CALLER_USER" ]; then
+    SAFE_USER="$(printf '%s' "$CALLER_USER" | tr -cd 'a-zA-Z0-9._-')"
+    [ -n "$SAFE_USER" ] && USER_COND="subject.user == \"$SAFE_USER\" || "
+  fi
+  cat > /etc/polkit-1/rules.d/49-aether-resolved.rules <<POLKIT_EOF
+// Aether VPN: allow passwordless per-link DNS configuration via systemd-resolved
+polkit.addRule(function(action, subject) {{
+    if ((action.id == "org.freedesktop.resolve1.set-dns-servers" ||
+         action.id == "org.freedesktop.resolve1.set-domains" ||
+         action.id == "org.freedesktop.resolve1.set-default-route" ||
+         action.id == "org.freedesktop.resolve1.revert") &&
+        subject.local && subject.active &&
+        (${{USER_COND}}subject.isInGroup("wheel") || subject.isInGroup("sudo"))) {{
+        return polkit.Result.YES;
+    }}
+}});
+POLKIT_EOF
+  chmod 644 /etc/polkit-1/rules.d/49-aether-resolved.rules
+  printf 'ok\n' > '{dir}/resolved-polkit.ok'
+  chmod 644 '{dir}/resolved-polkit.ok'
+fi"#
     )
 }
 
@@ -1370,6 +1399,11 @@ mod tests {
         let with_bom = format!("\u{FEFF}{trojan}");
         let profs = parse_subscription(&with_bom).unwrap();
         assert_eq!(profs.len(), 1);
+
+        let install_sh = build_tun_install_script("/usr/local/lib/aether/aether-core");
+        assert!(install_sh.contains("49-aether-resolved.rules"));
+        assert!(install_sh.contains("org.freedesktop.resolve1.set-dns-servers"));
+        assert!(install_sh.contains("resolved-polkit.ok"));
     }
 
     #[test]

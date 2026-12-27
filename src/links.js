@@ -623,8 +623,9 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     cfg.route.rules.push({ network: "udp", port: 443, action: "reject" });
   }
   if (tun) {
-    // Windows'ta Wintun + Guvenlik Duvari uyumu icin gvisor; Linux'ta daha yuksek TCP hizi icin mixed.
-    const stack = platform === "win32" ? "gvisor" : "mixed";
+    // Her platformda `gvisor` kullanilir: `mixed`/`system` stack TCP paketlerini cekirdek INPUT
+    // zincirine soktugu icin Linux'ta UFW/firewalld ve Windows Guvenlik Duvari trafigi bloklar.
+    const stack = "gvisor";
     const tunAddress = ipv6 === false
       ? ["198.18.0.1/30"]
       : ["198.18.0.1/30", "fdfe:dcba:9876::1/126"];

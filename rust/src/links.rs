@@ -1814,12 +1814,9 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         tun_ib.insert("mtu".into(), json!(mtu));
         tun_ib.insert("auto_route".into(), json!(true));
         tun_ib.insert("strict_route".into(), json!(true));
-        let tun_stack = if cfg!(target_os = "windows") {
-            "gvisor"
-        } else {
-            "mixed"
-        };
-        tun_ib.insert("stack".into(), json!(tun_stack));
+        // Always use `gvisor` stack: `mixed`/`system` injects TUN TCP into kernel INPUT chain,
+        // which UFW / firewalld (Linux) and Windows Firewall silently drop by default.
+        tun_ib.insert("stack".into(), json!("gvisor"));
         if !bypass_cidrs.is_empty() {
             tun_ib.insert("route_exclude_address".into(), json!(bypass_cidrs));
         }

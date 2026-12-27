@@ -832,7 +832,8 @@ pub async fn apply_update(info: &UpdateInfo, proxy_port: Option<u16>) -> Result<
         }
 
         let mut cmd = Command::new(&appimage_path);
-        cmd.stdin(Stdio::null())
+        cmd.arg("--update-restart")
+            .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null());
         unsafe {

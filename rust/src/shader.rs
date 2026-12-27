@@ -367,8 +367,6 @@ struct PebbleLocs {
 pub struct GpuShaders {
     silk_prog: glow::Program,
     silk_locs: SilkLocs,
-    pebble_prog: glow::Program,
-    pebble_locs: PebbleLocs,
     vao: glow::VertexArray,
 }
 
@@ -424,22 +422,13 @@ impl GpuShaders {
         };
         let vert_src = format!("{header}{FULLSCREEN_VERT_BODY}");
         let silk_src = format!("{header}{SILK_FRAG_BODY}");
-        let pebble_src = format!("{header}{PEBBLE_FRAG_BODY}");
 
         unsafe {
             let silk_prog = compile_program(gl, &vert_src, &silk_src)?;
-            let pebble_prog = match compile_program(gl, &vert_src, &pebble_src) {
-                Ok(p) => p,
-                Err(e) => {
-                    gl.delete_program(silk_prog);
-                    return Err(e);
-                }
-            };
             let vao = match gl.create_vertex_array() {
                 Ok(v) => v,
                 Err(e) => {
                     gl.delete_program(silk_prog);
-                    gl.delete_program(pebble_prog);
                     return Err(e);
                 }
             };
@@ -459,22 +448,9 @@ impl GpuShaders {
                 mote_boost: gl.get_uniform_location(silk_prog, "u_mote_boost"),
                 mote_col: gl.get_uniform_location(silk_prog, "u_mote_col"),
             };
-            let pebble_locs = PebbleLocs {
-                time: gl.get_uniform_location(pebble_prog, "u_time"),
-                c1: gl.get_uniform_location(pebble_prog, "u_c1"),
-                c2: gl.get_uniform_location(pebble_prog, "u_c2"),
-                accent: gl.get_uniform_location(pebble_prog, "u_accent"),
-                is_light: gl.get_uniform_location(pebble_prog, "u_is_light"),
-                up: gl.get_uniform_location(pebble_prog, "u_up"),
-                busy: gl.get_uniform_location(pebble_prog, "u_busy"),
-                hover: gl.get_uniform_location(pebble_prog, "u_hover"),
-                scale: gl.get_uniform_location(pebble_prog, "u_scale"),
-            };
             Ok(Arc::new(Mutex::new(Self {
                 silk_prog,
                 silk_locs,
-                pebble_prog,
-                pebble_locs,
                 vao,
             })))
         }
@@ -514,39 +490,9 @@ impl GpuShaders {
         }
     }
 
-    pub fn paint_pebble(&self, gl: &glow::Context, u: &PebbleUniforms) {
-        unsafe {
-            gl.use_program(Some(self.pebble_prog));
-            gl.bind_vertex_array(Some(self.vao));
-            gl.enable(glow::BLEND);
-            gl.blend_func_separate(
-                glow::ONE,
-                glow::ONE_MINUS_SRC_ALPHA,
-                glow::ONE_MINUS_DST_ALPHA,
-                glow::ONE,
-            );
-
-            let l = &self.pebble_locs;
-            gl.uniform_1_f32(l.time.as_ref(), u.time);
-            gl.uniform_3_f32(l.c1.as_ref(), u.c1[0], u.c1[1], u.c1[2]);
-            gl.uniform_3_f32(l.c2.as_ref(), u.c2[0], u.c2[1], u.c2[2]);
-            gl.uniform_3_f32(l.accent.as_ref(), u.accent[0], u.accent[1], u.accent[2]);
-            gl.uniform_1_f32(l.is_light.as_ref(), u.is_light);
-            gl.uniform_1_f32(l.up.as_ref(), u.up);
-            gl.uniform_1_f32(l.busy.as_ref(), u.busy);
-            gl.uniform_1_f32(l.hover.as_ref(), u.hover);
-            gl.uniform_1_f32(l.scale.as_ref(), u.scale);
-
-            gl.draw_arrays(glow::TRIANGLES, 0, 3);
-            gl.bind_vertex_array(None);
-            gl.use_program(None);
-        }
-    }
-
     pub fn destroy(&self, gl: &glow::Context) {
         unsafe {
             gl.delete_program(self.silk_prog);
-            gl.delete_program(self.pebble_prog);
             gl.delete_vertex_array(self.vao);
         }
     }

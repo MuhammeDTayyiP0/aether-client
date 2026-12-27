@@ -59,6 +59,10 @@ pub struct SubInfo {
     pub notice: String,
     #[serde(default)]
     pub user_name: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default)]
+    pub quota_reset: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

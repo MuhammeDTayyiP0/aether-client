@@ -123,6 +123,8 @@ struct WinProxySnap {
 struct ProxySnapshot {
     armed: bool,
     #[serde(default)]
+    armed_port: u16,
+    #[serde(default)]
     gnome: Option<GnomeProxySnap>,
     #[serde(default)]
     kde6: Option<KdeProxySnap>,
@@ -132,13 +134,16 @@ struct ProxySnapshot {
     win: Option<WinProxySnap>,
 }
 
-fn is_our_proxy_str(raw: &str) -> bool {
+fn is_our_proxy_str_with_port(raw: &str, extra_port: u16) -> bool {
     let s = raw.trim();
     if s.is_empty() {
         return false;
     }
     let eff = effective_local_port();
-    for port in [LOCAL_PORT, eff] {
+    for port in [LOCAL_PORT, eff, extra_port] {
+        if port == 0 {
+            continue;
+        }
         let colon = format!("127.0.0.1:{port}");
         let space = format!("127.0.0.1 {port}");
         if s.contains(&colon) || s.contains(&space) {
@@ -148,11 +153,23 @@ fn is_our_proxy_str(raw: &str) -> bool {
     false
 }
 
+fn is_our_proxy_str(raw: &str) -> bool {
+    is_our_proxy_str_with_port(raw, 0)
+}
+
+#[cfg(target_os = "linux")]
+fn is_our_gnome_host_port_with_port(host: &str, port: &str, extra_port: u16) -> bool {
+    let eff = effective_local_port().to_string();
+    let p = port.trim();
+    strip_gsettings_quotes(host) == "127.0.0.1"
+        && (p == LOCAL_PORT.to_string()
+            || p == eff
+            || (extra_port > 0 && p == extra_port.to_string()))
+}
+
 #[cfg(target_os = "linux")]
 fn is_our_gnome_host_port(host: &str, port: &str) -> bool {
-    let eff = effective_local_port().to_string();
-    strip_gsettings_quotes(host) == "127.0.0.1"
-        && (port.trim() == LOCAL_PORT.to_string() || port.trim() == eff)
+    is_our_gnome_host_port_with_port(host, port, 0)
 }
 
 fn try_cmd(bin: &str, args: &[&str]) -> Option<String> {
@@ -818,25 +835,22 @@ pub fn clear_system_proxy() {
     {
         let (has_gs, has_k6, has_k5, has_kr6, has_kr5, has_dbus, has_systemctl) = linux_proxy_tools();
         if has_gs {
+            let extra_port = snap.as_ref().map(|s| s.armed_port).unwrap_or(0);
             if let Some(g) = snap.as_ref().and_then(|s| s.gnome.as_ref()) {
-                let is_self = is_our_gnome_host_port(&g.http_host, &g.http_port)
-                    || is_our_gnome_host_port(&g.https_host, &g.https_port);
+                let is_self = is_our_gnome_host_port_with_port(&g.http_host, &g.http_port, extra_port)
+                    || is_our_gnome_host_port_with_port(&g.https_host, &g.https_port, extra_port)
+                    || is_our_gnome_host_port_with_port(&g.socks_host, &g.socks_port, extra_port);
                 if !is_self && !g.mode.is_empty() {
-                    if !g.http_host.is_empty() {
-                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.http", "host", &g.http_host]);
-                    }
+                    // Always restore hosts (including empty string "") so 127.0.0.1 is never left behind
+                    let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.http", "host", &g.http_host]);
                     if !g.http_port.is_empty() {
                         let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.http", "port", &g.http_port]);
                     }
-                    if !g.https_host.is_empty() {
-                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.https", "host", &g.https_host]);
-                    }
+                    let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.https", "host", &g.https_host]);
                     if !g.https_port.is_empty() {
                         let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.https", "port", &g.https_port]);
                     }
-                    if !g.socks_host.is_empty() {
-                        let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.socks", "host", &g.socks_host]);
-                    }
+                    let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.socks", "host", &g.socks_host]);
                     if !g.socks_port.is_empty() {
                         let _ = try_cmd("gsettings", &["set", "org.gnome.system.proxy.socks", "port", &g.socks_port]);
                     }
@@ -944,16 +958,17 @@ pub fn clear_system_proxy() {
 
 pub async fn apply_system_proxy_async() {
     let marker = data_path("proxy-prev.json");
+    let port = effective_local_port();
     // Only capture snapshot if we haven't already armed proxy (preserve original corporate/MEB proxy!)
     if !marker.exists() {
-        let snap = capture_proxy_snapshot_async().await;
+        let mut snap = capture_proxy_snapshot_async().await;
+        snap.armed_port = port;
         if let Ok(json) = serde_json::to_string(&snap) {
             let _ = write_atomic(&marker, &json);
         } else {
-            let _ = write_atomic(&marker, "{\"armed\":true}");
+            let _ = write_atomic(&marker, &format!("{{\"armed\":true,\"armed_port\":{port}}}"));
         }
     }
-    let port = effective_local_port();
     #[cfg_attr(target_os = "linux", allow(unused_variables))]
     let addr = format!("127.0.0.1:{port}");
     let port_s = port.to_string();
@@ -1046,35 +1061,41 @@ async fn clear_system_proxy_report_async() -> Vec<String> {
     #[cfg(target_os = "linux")]
     {
         let (has_gs, has_k6, has_k5, has_kr6, has_kr5, has_dbus, has_systemctl) = linux_proxy_tools();
+        let extra_port = snap.as_ref().map(|s| s.armed_port).unwrap_or(0);
         let gs_fut = async {
             if !has_gs {
                 return false;
             }
             if let Some(g) = snap.as_ref().and_then(|s| s.gnome.as_ref()) {
-                let is_self = is_our_gnome_host_port(&g.http_host, &g.http_port)
-                    || is_our_gnome_host_port(&g.https_host, &g.https_port);
+                let is_self = is_our_gnome_host_port_with_port(&g.http_host, &g.http_port, extra_port)
+                    || is_our_gnome_host_port_with_port(&g.https_host, &g.https_port, extra_port)
+                    || is_our_gnome_host_port_with_port(&g.socks_host, &g.socks_port, extra_port);
                 if !is_self && !g.mode.is_empty() {
-                    if !g.http_host.is_empty() {
-                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "host", &g.http_host]).await;
-                    }
-                    if !g.http_port.is_empty() {
-                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "port", &g.http_port]).await;
-                    }
-                    if !g.https_host.is_empty() {
-                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "host", &g.https_host]).await;
-                    }
-                    if !g.https_port.is_empty() {
-                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &g.https_port]).await;
-                    }
-                    if !g.socks_host.is_empty() {
-                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.socks", "host", &g.socks_host]).await;
-                    }
-                    if !g.socks_port.is_empty() {
-                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.socks", "port", &g.socks_port]).await;
-                    }
-                    if !g.ignore_hosts.is_empty() {
-                        let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", &g.ignore_hosts]).await;
-                    }
+                    let _ = tokio::join!(
+                        try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "host", &g.http_host]),
+                        try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "host", &g.https_host]),
+                        try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.socks", "host", &g.socks_host]),
+                        async {
+                            if !g.http_port.is_empty() {
+                                let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.http", "port", &g.http_port]).await;
+                            }
+                        },
+                        async {
+                            if !g.https_port.is_empty() {
+                                let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.https", "port", &g.https_port]).await;
+                            }
+                        },
+                        async {
+                            if !g.socks_port.is_empty() {
+                                let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy.socks", "port", &g.socks_port]).await;
+                            }
+                        },
+                        async {
+                            if !g.ignore_hosts.is_empty() {
+                                let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "ignore-hosts", &g.ignore_hosts]).await;
+                            }
+                        },
+                    );
                     let _ = try_cmd_async("gsettings", ["set", "org.gnome.system.proxy", "mode", &g.mode]).await;
                     return true;
                 }

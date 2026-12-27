@@ -198,7 +198,10 @@ fn graceful_stop_child(child: &mut Child, via_pkexec: bool) {
         }
         // Best-effort reap if still alive (avoid blocking UI forever on setuid child).
         let _ = child.kill();
-        let _ = child.try_wait();
+        if let Ok(None) = child.try_wait() {
+            // Reap asynchronously if setuid pkexec still finishing
+            let _ = child.try_wait();
+        }
         return;
     }
 
@@ -516,13 +519,21 @@ impl CoreManager {
 
     #[allow(dead_code)]
     pub async fn run_diagnostics(&self) -> DiagnosticReport {
-        let (running, exit_ip) = self
+        let (running, tun_active, exit_ip) = self
             .inner
             .lock()
-            .map(|st| (st.child.is_some(), st.exit_ip.clone()))
-            .unwrap_or((false, String::new()));
-        let ipv6_enabled = load_store().settings.ipv6_enabled;
-        run_diagnostics_probe(running, effective_local_port(), &exit_ip, ipv6_enabled).await
+            .map(|st| (st.child.is_some(), st.tun_active, st.exit_ip.clone()))
+            .unwrap_or((false, false, String::new()));
+        let st_settings = load_store().settings;
+        run_diagnostics_probe(
+            running,
+            tun_active,
+            &st_settings.dns_preset,
+            effective_local_port(),
+            &exit_ip,
+            st_settings.ipv6_enabled,
+        )
+        .await
     }
 
     #[allow(dead_code)]
@@ -1164,6 +1175,10 @@ impl CoreManager {
         clear_pid_file("xray.pid");
         if !preserve_kill_switch {
             clear_system_proxy_async().await;
+        } else {
+            // Even if previous mode was TUN (where system proxy was cleared), arm dead local proxy
+            // while Kill Switch is active so browsers/proxy-aware apps cannot leak during reconnect.
+            apply_system_proxy_async().await;
         }
         if emit_status {
             self.emit(AppEvent::Status(self.status_payload(error_msg, Some(String::new()))));
@@ -1244,8 +1259,9 @@ impl CoreManager {
         None
     }
 
-    fn is_port_free(port: u16) -> bool {
-        TcpListener::bind(("127.0.0.1", port)).is_ok()
+    fn is_port_free(port: u16, allow_lan: bool) -> bool {
+        let addr = if allow_lan { "0.0.0.0" } else { "127.0.0.1" };
+        TcpListener::bind((addr, port)).is_ok()
     }
 
     fn is_host_ipv6_enabled() -> bool {
@@ -1640,7 +1656,14 @@ impl CoreManager {
             && !server.is_empty()
             && server.parse::<IpAddr>().is_err()
         {
-            dial_address = bypass_ips[0].clone();
+            if let Some(v4) = bypass_ips
+                .iter()
+                .find(|ip| ip.parse::<std::net::Ipv4Addr>().is_ok())
+            {
+                dial_address = v4.clone();
+            } else {
+                dial_address = bypass_ips[0].clone();
+            }
         }
 
         let mut xray_port: u16 = 0;
@@ -1679,10 +1702,13 @@ impl CoreManager {
                 return Err("iptal edildi".into());
             }
             write_pid_file("xray.pid", xproc.id());
-            if let Ok(mut st) = self.inner.lock() {
-                if let Some(mut old) = st.xray_child.replace(xproc) {
-                    graceful_stop_child(&mut old, false);
-                }
+            let old_xray = self
+                .inner
+                .lock()
+                .ok()
+                .and_then(|mut st| st.xray_child.replace(xproc));
+            if let Some(mut old) = old_xray {
+                let _ = tokio::task::spawn_blocking(move || graceful_stop_child(&mut old, false)).await;
             }
             self.wait_port_or_exit(xray_port, 6000, seq, true).await?;
         }
@@ -1692,7 +1718,7 @@ impl CoreManager {
         } else {
             settings.local_port
         };
-        if !Self::is_port_free(local_port) {
+        if !Self::is_port_free(local_port, settings.allow_lan) {
             return Err(format!(
                 "Yerel proxy portu ({local_port}) başka bir uygulama tarafından kullanılıyor."
             ));
@@ -1839,14 +1865,18 @@ impl CoreManager {
         if !(is_tun && use_pkexec) {
             write_pid_file("core.pid", proc.id());
         }
-        if let Ok(mut st) = self.inner.lock() {
-            if let Some(mut old) = st.child.replace(proc) {
-                let old_pk = st.child_via_pkexec;
-                graceful_stop_child(&mut old, old_pk);
-            }
+        let old_core = if let Ok(mut st) = self.inner.lock() {
+            let old_pk = st.child_via_pkexec;
+            let old = st.child.replace(proc);
             st.child_via_pkexec = is_tun && use_pkexec;
             st.active_id = Some(profile.id.clone());
             st.tun_active = is_tun;
+            old.map(|c| (c, old_pk))
+        } else {
+            None
+        };
+        if let Some((mut old, old_pk)) = old_core {
+            let _ = tokio::task::spawn_blocking(move || graceful_stop_child(&mut old, old_pk)).await;
         }
 
         self.wait_port_or_exit(local_port, 9000, seq, false).await?;
@@ -2029,7 +2059,19 @@ impl CoreManager {
                     // Already running as root: run bundled core directly without pkexec.
                     use_pkexec = false;
                 } else {
-                    let pw = c_pw.unwrap_or_else(Self::find_passwordless_tun_core);
+                    let pw = match c_pw {
+                        Some(cached) => cached,
+                        None => {
+                            let found = tokio::task::spawn_blocking(Self::find_passwordless_tun_core)
+                                .await
+                                .ok()
+                                .flatten();
+                            if let Ok(mut st) = self.inner.lock() {
+                                st.cached_pw_core = Some(found.clone());
+                            }
+                            found
+                        }
+                    };
                     let pk = c_pk.unwrap_or_else(Self::has_pkexec);
                     if let Some(p) = pw {
                         core_bin = p;
@@ -2052,7 +2094,14 @@ impl CoreManager {
                         match setup_res {
                             Ok(true) => {
                                 self.invalidate_caps_cache();
-                                if let Some(p) = Self::find_passwordless_tun_core() {
+                                let found = tokio::task::spawn_blocking(Self::find_passwordless_tun_core)
+                                    .await
+                                    .ok()
+                                    .flatten();
+                                if let Ok(mut st) = self.inner.lock() {
+                                    st.cached_pw_core = Some(found.clone());
+                                }
+                                if let Some(p) = found {
                                     core_bin = p;
                                     use_pkexec = false;
                                 } else {

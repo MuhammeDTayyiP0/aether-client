@@ -522,7 +522,7 @@ impl AetherApp {
                 self.set_error(&err);
             }
         }
-        if self.running {
+        if !was_running && self.running {
             self.settings_dirty_while_running = false;
         }
         if !self.auto_node {
@@ -557,6 +557,7 @@ impl AetherApp {
     fn start_connect(&mut self, ctx: &egui::Context, target_id: String, mode: String) {
         self.toggle_seq += 1;
         let my_seq = self.toggle_seq;
+        self.settings_dirty_while_running = false;
         self.clear_error();
         self.connecting_note.clear();
         self.running = false;
@@ -884,7 +885,8 @@ impl AetherApp {
                 st.subscription = None;
                 st.sub_info = None;
                 st.remote_at = None;
-                st.profiles.retain(|p| p.source == "local");
+                // Keep local profiles AND profiles belonging to extra subscriptions
+                st.profiles.retain(|p| p.source == "local" || !p.sub_name.is_empty());
             })
             .map(|st| st.profiles)
             .unwrap_or_else(|_| load_store().profiles);
@@ -1319,6 +1321,7 @@ impl AetherApp {
                                 self.selected_id = self.profiles.first().map(|p| p.id.clone());
                             }
                             self.save_ui_prefs();
+                            self.sync_tray();
                         }
                         Err(e) => self.set_error(&e),
                     }
@@ -1334,6 +1337,7 @@ impl AetherApp {
                         self.selected_id = self.profiles.first().map(|p| p.id.clone());
                     }
                     self.save_ui_prefs();
+                    self.sync_tray();
                 }
                 UiResult::ClearSubDone(profiles) => {
                     self.profiles = profiles;
@@ -1349,6 +1353,7 @@ impl AetherApp {
                         self.selected_id = self.profiles.first().map(|p| p.id.clone());
                     }
                     self.save_ui_prefs();
+                    self.sync_tray();
                 }
                 UiResult::InstallTunDone(res) => {
                     self.installing_tun = false;
@@ -1409,7 +1414,7 @@ impl AetherApp {
                             let will_exit = self
                                 .update_info
                                 .as_ref()
-                                .map(|u| u.can_self_update && cfg!(target_os = "linux"))
+                                .map(|u| u.can_self_update && (cfg!(target_os = "linux") || cfg!(target_os = "windows")))
                                 .unwrap_or(false);
                             self.update_status =
                                 Some((msg, Instant::now() + Duration::from_secs(5)));
@@ -1800,11 +1805,16 @@ impl AetherApp {
             );
         }
 
-        // Compact Quota card right above status pill (when subscribed)
+        // Compact Package & Quota card right above status pill (when subscribed)
         if !self.subscription.is_empty() {
             if let Some(ref info) = self.sub_info.clone() {
                 let (quota_str, exp_str, pct, has_total) = format_quota_info(info, t);
-                let q_h = if has_total { 48.0 } else { 36.0 };
+                let (speed_str, has_speed_limit) = format_speed_limit(info, t);
+                let user_name = info.user_name.trim();
+                let has_user = !user_name.is_empty();
+                let q_h = 44.0
+                    + if has_user { 15.0 } else { 0.0 }
+                    + if has_total { 11.0 } else { 0.0 };
                 let q_rect = Rect::from_min_size(Pos2::new(inner.left(), foot_y - q_h), Vec2::new(inner.width(), q_h));
                 foot_y = q_rect.top() - 8.0;
                 let q_resp = s_ui.interact(q_rect, Id::new("sidebar_quota_card"), Sense::click());
@@ -1820,18 +1830,32 @@ impl AetherApp {
                         st(1.0, if q_resp.hovered() { pal.border_strong } else { pal.border }),
                         StrokeKind::Inside,
                     );
+                    let mut cy = q_rect.top() + 7.0;
+                    if has_user {
+                        let ug = layout_single_line_ellipsis(
+                            p,
+                            user_name,
+                            font_semi(10.4),
+                            pal.text,
+                            q_rect.width() - 18.0,
+                        );
+                        p.galley(Pos2::new(q_rect.left() + 9.0, cy), ug, pal.text);
+                        cy += 15.0;
+                    }
+                    let q_col = if has_user { pal.sub } else { pal.text };
                     let qg = layout_single_line_ellipsis(
                         p,
                         &quota_str,
                         font_mono(10.0),
-                        pal.text,
+                        q_col,
                         q_rect.width() - 18.0,
                     );
-                    p.galley(Pos2::new(q_rect.left() + 9.0, q_rect.top() + 7.0), qg, pal.text);
+                    p.galley(Pos2::new(q_rect.left() + 9.0, cy), qg, q_col);
+                    cy += 15.0;
 
                     if has_total {
                         let tr = Rect::from_min_size(
-                            Pos2::new(q_rect.left() + 9.0, q_rect.top() + 23.0),
+                            Pos2::new(q_rect.left() + 9.0, cy + 1.0),
                             Vec2::new(q_rect.width() - 18.0, 4.0),
                         );
                         p.rect_filled(tr, CornerRadius::same(2), pal.border);
@@ -1845,14 +1869,30 @@ impl AetherApp {
                         let fr = Rect::from_min_size(tr.min, Vec2::new((tr.width() * pct).max(4.0), 4.0));
                         paint_gradient_bar(p, fr, 2.0, cl, cr);
                     }
+
+                    // Bottom row: Speed limit (left) | Expiry (right)
+                    let bot_y = q_rect.bottom() - 15.5;
+                    let spd_col = if has_speed_limit { pal.warn } else { pal.muted };
+                    let max_spd_w = (q_rect.width() - 18.0) * 0.56;
+                    let sg = layout_single_line_ellipsis(
+                        p,
+                        &speed_str,
+                        font_mono(9.4),
+                        spd_col,
+                        max_spd_w,
+                    );
+                    let sg_w = sg.size().x;
+                    p.galley(Pos2::new(q_rect.left() + 9.0, bot_y), sg, spd_col);
+
+                    let rem_w = (q_rect.width() - 24.0 - sg_w).max(32.0);
                     let eg = layout_single_line_ellipsis(
                         p,
                         &exp_str,
-                        font_mono(9.5),
+                        font_mono(9.2),
                         pal.muted,
-                        q_rect.width() - 18.0,
+                        rem_w,
                     );
-                    p.galley(Pos2::new(q_rect.left() + 9.0, q_rect.bottom() - 15.0), eg, pal.muted);
+                    p.galley(Pos2::new(q_rect.right() - 9.0 - eg.size().x, bot_y), eg, pal.muted);
                 }
                 if q_resp.clicked() {
                     self.page = AppPage::Servers;
@@ -1908,18 +1948,22 @@ impl AetherApp {
                 .corner_radius(CornerRadius::same(11))
                 .inner_margin(egui::Margin::symmetric(14, 8))
                 .show(ui, |ui| {
-                    ui.set_width((width - 28.0).max(160.0));
+                    let inner_w = (width - 28.0).max(160.0);
+                    ui.set_width(inner_w);
                     ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new(t.status_kill_switch)
-                                .font(font_semi(11.8))
-                                .color(pal.err),
-                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if pill_btn(ui, t.release_kill_switch, pal.err, Color32::WHITE, None).clicked() {
                                 let c = ui.ctx().clone();
                                 self.trigger_disconnect(&c);
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                ui.label(
+                                    RichText::new(t.status_kill_switch)
+                                        .font(font_semi(11.8))
+                                        .color(pal.err),
+                                );
+                            });
                         });
                     });
                 });
@@ -2002,11 +2046,9 @@ impl AetherApp {
                 .corner_radius(CornerRadius::same(11))
                 .inner_margin(egui::Margin::symmetric(14, 7))
                 .show(ui, |ui| {
-                    ui.set_width((width - 28.0).max(160.0));
+                    let inner_w = (width - 28.0).max(160.0);
+                    ui.set_width(inner_w);
                     ui.horizontal(|ui| {
-                        let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
-                        ui.painter().circle_filled(dot_r.center(), 3.2, pal.err);
-                        ui.label(RichText::new(err_copy).font(font_reg(11.8)).color(pal.text));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if icon_x_btn(ui, Id::new("err_close_x"), pal, t.close_tip).clicked() {
                                 self.clear_error();
@@ -2018,6 +2060,12 @@ impl AetherApp {
                                     self.set_error(t.admin_denied);
                                 }
                             }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                                ui.painter().circle_filled(dot_r.center(), 3.2, pal.err);
+                                ui.label(RichText::new(err_copy).font(font_reg(11.8)).color(pal.text));
+                            });
                         });
                     });
                 });
@@ -2030,12 +2078,30 @@ impl AetherApp {
     // ========================================================================
 
     fn draw_connect_page(&mut self, ui: &mut Ui, rect: Rect, pal: &Palette) {
+        let telemetry_h = if self.running { 116.0 } else { 0.0 };
+        let stack_h = 28.0 + 16.0 + 150.0 + 22.0 + 62.0 + 16.0 + 36.0 + if self.running { 18.0 + telemetry_h } else { 0.0 };
+        if rect.height() < stack_h + 16.0 {
+            egui::ScrollArea::vertical()
+                .id_salt("page_connect_scroll")
+                .max_height(rect.height().max(120.0))
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    let (inner_r, _) = ui.allocate_exact_size(
+                        Vec2::new((rect.width() - 8.0).max(240.0), stack_h + 16.0),
+                        Sense::hover(),
+                    );
+                    self.draw_connect_stack(ui, inner_r, stack_h, pal);
+                });
+        } else {
+            self.draw_connect_stack(ui, rect, stack_h, pal);
+        }
+    }
+
+    fn draw_connect_stack(&mut self, ui: &mut Ui, rect: Rect, stack_h: f32, pal: &Palette) {
         let t = strings(&self.locale);
         let cx = rect.center().x;
 
         // Calculate clean vertical stack height so everything sits balanced in center
-        let telemetry_h = if self.running { 116.0 } else { 0.0 };
-        let stack_h = 28.0 + 16.0 + 150.0 + 22.0 + 62.0 + 16.0 + 36.0 + if self.running { 18.0 + telemetry_h } else { 0.0 };
         let mut y = (rect.center().y - stack_h * 0.5).max(rect.top() + 8.0);
 
         // 1. Clean Top Context Pill (Status + Encryption + Duration)
@@ -2456,9 +2522,23 @@ impl AetherApp {
                 "—".to_string()
             };
 
+            let speed_cap_pill = self.sub_info.as_ref().and_then(|info| {
+                if info.speed_limit_mbps > 0 {
+                    let (lbl, _) = format_speed_limit(info, t);
+                    if info.status.eq_ignore_ascii_case("akk") {
+                        Some(lbl)
+                    } else {
+                        Some(format!("≤ {lbl}"))
+                    }
+                } else {
+                    None
+                }
+            });
+
+            let ip_frac = if speed_cap_pill.is_some() { 0.45 } else { 0.58 };
             let ip_rect = Rect::from_min_size(
                 Pos2::new(tel_rect.left() + 14.0, tel_rect.top() + 9.0),
-                Vec2::new((tel_w * 0.58).max(140.0), 24.0),
+                Vec2::new((tel_w * ip_frac).max(120.0), 24.0),
             );
             let ip_resp = ui
                 .interact(ip_rect, Id::new("connect_exit_ip"), Sense::click())
@@ -2485,7 +2565,8 @@ impl AetherApp {
                     );
                 }
 
-                // Right side: Ping ms
+                // Right side: Ping ms + optional Package Speed Limit pill
+                let mut right_x = tel_rect.right() - 16.0;
                 if self.latency_ms > 0 {
                     let lat_col = if self.latency_ms < 75 {
                         pal.ok
@@ -2494,12 +2575,25 @@ impl AetherApp {
                     } else {
                         pal.err
                     };
-                    p.text(
-                        Pos2::new(tel_rect.right() - 16.0, top_y),
-                        Align2::RIGHT_CENTER,
-                        format!("{} ms", self.latency_ms),
-                        font_mono(11.2),
-                        lat_col,
+                    let ping_txt = format!("{} ms", self.latency_ms);
+                    let pg = p.layout_no_wrap(ping_txt, font_mono(11.2), lat_col);
+                    let pw = pg.size().x;
+                    p.galley(Pos2::new(right_x - pw, top_y - pg.size().y * 0.5), pg, lat_col);
+                    right_x -= pw + 10.0;
+                }
+                if let Some(ref cap_txt) = speed_cap_pill {
+                    let cg = p.layout_no_wrap(cap_txt.clone(), font_mono(9.8), pal.warn);
+                    let pill_w = cg.size().x + 12.0;
+                    let pill_r = Rect::from_min_size(
+                        Pos2::new(right_x - pill_w, top_y - 9.0),
+                        Vec2::new(pill_w, 18.0),
+                    );
+                    p.rect_filled(pill_r, CornerRadius::same(6), with_alpha(pal.warn, 24));
+                    p.rect_stroke(pill_r, CornerRadius::same(6), st(1.0, with_alpha(pal.warn, 85)), StrokeKind::Inside);
+                    p.galley(
+                        Pos2::new(pill_r.left() + 6.0, pill_r.center().y - cg.size().y * 0.5),
+                        cg,
+                        pal.warn,
                     );
                 }
 
@@ -2623,47 +2717,163 @@ impl AetherApp {
 
         ui.add_space(10.0);
 
-        // 2. Compact Subscription / Unlink Strip (when subscribed)
+        // 2. Subscription Package Summary Card (when subscribed)
         if !self.subscription.is_empty() {
-            let (card_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, 34.0), Sense::hover());
-            {
-                let p = ui.painter();
-                p.rect_filled(card_rect, CornerRadius::same(10), pal.card_bg);
-                p.rect_stroke(card_rect, CornerRadius::same(10), st(1.0, pal.border), StrokeKind::Inside);
-
-                let left_info = if let Some(ref info) = self.sub_info {
-                    let (q_str, e_str, _, _) = format_quota_info(info, t);
-                    format!("{q_str}  ·  {e_str}")
-                } else {
-                    format!("{} · {}", t.nodes_pill, self.profiles.len())
+            if let Some(ref info) = self.sub_info.clone() {
+                let (q_str, e_str, pct, has_total) = format_quota_info(info, t);
+                let (spd_str, has_spd) = format_speed_limit(info, t);
+                let reset_lbl = format_quota_reset(info, t);
+                let card_h = match (has_total, reset_lbl.is_some()) {
+                    (true, true) => 102.0,
+                    (true, false) | (false, true) => 90.0,
+                    (false, false) => 80.0,
                 };
-                let gal = layout_single_line_ellipsis(p, &left_info, font_mono(11.0), pal.sub, (box_w - 150.0).max(80.0));
-                p.galley(Pos2::new(card_rect.left() + 12.0, card_rect.center().y - gal.size().y * 0.5), gal, pal.sub);
-            }
-            let armed = self.confirm_clear_until.is_some();
-            let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
-            let lbl_gal = ui.painter().layout_no_wrap(lbl.into(), font_reg(11.0), if armed { pal.err } else { pal.muted });
-            let link_rect = Rect::from_min_size(
-                Pos2::new(card_rect.right() - 12.0 - lbl_gal.size().x, card_rect.center().y - 8.0),
-                Vec2::new(lbl_gal.size().x, 16.0),
-            );
-            let lresp = ui.interact(link_rect, Id::new("clear_sub_link"), Sense::click());
-            if lresp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            ui.painter().text(
-                Pos2::new(link_rect.right(), link_rect.center().y),
-                Align2::RIGHT_CENTER,
-                lbl,
-                font_reg(11.0),
-                if armed || lresp.hovered() { pal.err } else { pal.muted },
-            );
-            if lresp.clicked() {
-                if armed {
-                    let c = ui.ctx().clone();
-                    self.trigger_clear_sub(&c);
-                } else {
-                    self.confirm_clear_until = Some(Instant::now() + Duration::from_secs(3));
+                let (card_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, card_h), Sense::hover());
+
+                let armed = self.confirm_clear_until.is_some();
+                let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
+                let lbl_gal = ui.painter().layout_no_wrap(lbl.into(), font_reg(10.8), if armed { pal.err } else { pal.muted });
+                let link_rect = Rect::from_min_size(
+                    Pos2::new(card_rect.right() - 12.0 - lbl_gal.size().x, card_rect.top() + 8.0),
+                    Vec2::new(lbl_gal.size().x, 16.0),
+                );
+                let lresp = ui.interact(link_rect, Id::new("clear_sub_link"), Sense::click());
+                if lresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+
+                {
+                    let p = ui.painter();
+                    p.rect_filled(card_rect, CornerRadius::same(12), pal.card_bg);
+                    p.rect_stroke(card_rect, CornerRadius::same(12), st(1.0, pal.border), StrokeKind::Inside);
+
+                    // Top row: Account name (or masked sub) | Unlink
+                    let acct = if !info.user_name.trim().is_empty() {
+                        info.user_name.trim()
+                    } else {
+                        self.subscription.as_str()
+                    };
+                    let acct_max_w = (box_w - lbl_gal.size().x - 36.0).max(80.0);
+                    let agal = layout_single_line_ellipsis(p, acct, font_semi(11.6), pal.text, acct_max_w);
+                    p.galley(Pos2::new(card_rect.left() + 13.0, card_rect.top() + 8.5), agal, pal.text);
+
+                    p.text(
+                        Pos2::new(link_rect.right(), link_rect.center().y),
+                        Align2::RIGHT_CENTER,
+                        lbl,
+                        font_reg(10.8),
+                        if armed || lresp.hovered() { pal.err } else { pal.muted },
+                    );
+
+                    // Divider under header
+                    let div_y = card_rect.top() + 31.0;
+                    p.line_segment(
+                        [Pos2::new(card_rect.left() + 12.0, div_y), Pos2::new(card_rect.right() - 12.0, div_y)],
+                        st(1.0, pal.border),
+                    );
+
+                    // 3-column stat grid: Quota | Speed Limit | Expiry
+                    let inner_l = card_rect.left() + 13.0;
+                    let inner_w = (box_w - 26.0).max(150.0);
+                    let col_w = inner_w / 3.0;
+                    let lbl_y = div_y + 8.0;
+                    let val_y = div_y + 23.0;
+
+                    // Vertical subtle separators
+                    for i in 1..3 {
+                        let sx = inner_l + col_w * (i as f32) - 6.0;
+                        p.line_segment(
+                            [Pos2::new(sx, div_y + 8.0), Pos2::new(sx, card_rect.bottom() - 10.0)],
+                            st(1.0, pal.border),
+                        );
+                    }
+
+                    // Col 1: Quota (+ progress bar + reset period)
+                    let c1_x = inner_l;
+                    let c1_w = (col_w - 14.0).max(50.0);
+                    p.text(Pos2::new(c1_x, lbl_y), Align2::LEFT_TOP, t.pkg_quota, font_mono(9.0), pal.muted);
+                    let qg = layout_single_line_ellipsis(p, &q_str, font_semi(12.0), pal.text, c1_w);
+                    p.galley(Pos2::new(c1_x, val_y), qg, pal.text);
+                    let mut extra_y = val_y + 18.0;
+                    if has_total {
+                        let tr = Rect::from_min_size(Pos2::new(c1_x, extra_y), Vec2::new(c1_w, 4.0));
+                        p.rect_filled(tr, CornerRadius::same(2), pal.border);
+                        let (cl, cr) = if pct >= 0.90 {
+                            (pal.err, pal.err)
+                        } else if pct >= 0.75 {
+                            (pal.warn, pal.err)
+                        } else {
+                            (pal.c1, pal.c2)
+                        };
+                        let fr = Rect::from_min_size(tr.min, Vec2::new((tr.width() * pct).max(4.0), 4.0));
+                        paint_gradient_bar(p, fr, 2.0, cl, cr);
+                        extra_y += 8.0;
+                    }
+                    if let Some(rl) = reset_lbl {
+                        let rg = layout_single_line_ellipsis(p, rl, font_reg(9.3), pal.muted, c1_w);
+                        p.galley(Pos2::new(c1_x, extra_y), rg, pal.muted);
+                    }
+
+                    // Col 2: Speed Limit
+                    let c2_x = inner_l + col_w + 4.0;
+                    let c2_w = (col_w - 14.0).max(50.0);
+                    let spd_col = if has_spd { pal.warn } else { pal.ok };
+                    p.text(Pos2::new(c2_x, lbl_y), Align2::LEFT_TOP, t.pkg_speed, font_mono(9.0), pal.muted);
+                    let sg = layout_single_line_ellipsis(p, &spd_str, font_semi(12.2), spd_col, c2_w);
+                    p.galley(Pos2::new(c2_x, val_y), sg, spd_col);
+
+                    // Col 3: Expiry
+                    let c3_x = inner_l + col_w * 2.0 + 4.0;
+                    let c3_w = (col_w - 8.0).max(50.0);
+                    let exp_col = if e_str == t.expired { pal.err } else { pal.text };
+                    p.text(Pos2::new(c3_x, lbl_y), Align2::LEFT_TOP, t.pkg_expiry, font_mono(9.0), pal.muted);
+                    let eg = layout_single_line_ellipsis(p, &e_str, font_semi(12.0), exp_col, c3_w);
+                    p.galley(Pos2::new(c3_x, val_y), eg, exp_col);
+                }
+
+                if lresp.clicked() {
+                    if armed {
+                        let c = ui.ctx().clone();
+                        self.trigger_clear_sub(&c);
+                    } else {
+                        self.confirm_clear_until = Some(Instant::now() + Duration::from_secs(3));
+                    }
+                }
+            } else {
+                let (card_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, 34.0), Sense::hover());
+                {
+                    let p = ui.painter();
+                    p.rect_filled(card_rect, CornerRadius::same(10), pal.card_bg);
+                    p.rect_stroke(card_rect, CornerRadius::same(10), st(1.0, pal.border), StrokeKind::Inside);
+                    let left_info = format!("{} · {}", t.nodes_pill, self.profiles.len());
+                    let gal = layout_single_line_ellipsis(p, &left_info, font_mono(11.0), pal.sub, (box_w - 150.0).max(80.0));
+                    p.galley(Pos2::new(card_rect.left() + 12.0, card_rect.center().y - gal.size().y * 0.5), gal, pal.sub);
+                }
+                let armed = self.confirm_clear_until.is_some();
+                let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
+                let lbl_gal = ui.painter().layout_no_wrap(lbl.into(), font_reg(11.0), if armed { pal.err } else { pal.muted });
+                let link_rect = Rect::from_min_size(
+                    Pos2::new(card_rect.right() - 12.0 - lbl_gal.size().x, card_rect.center().y - 8.0),
+                    Vec2::new(lbl_gal.size().x, 16.0),
+                );
+                let lresp = ui.interact(link_rect, Id::new("clear_sub_link"), Sense::click());
+                if lresp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                ui.painter().text(
+                    Pos2::new(link_rect.right(), link_rect.center().y),
+                    Align2::RIGHT_CENTER,
+                    lbl,
+                    font_reg(11.0),
+                    if armed || lresp.hovered() { pal.err } else { pal.muted },
+                );
+                if lresp.clicked() {
+                    if armed {
+                        let c = ui.ctx().clone();
+                        self.trigger_clear_sub(&c);
+                    } else {
+                        self.confirm_clear_until = Some(Instant::now() + Duration::from_secs(3));
+                    }
                 }
             }
             ui.add_space(8.0);
@@ -3177,6 +3387,7 @@ impl eframe::App for AetherApp {
         }
 
         // Global keyboard shortcuts
+        let mut toggle_vpn_shortcut = false;
         ctx.input(|i| {
             if i.key_pressed(Key::Escape) {
                 if self.qr_modal.is_some() {
@@ -3197,9 +3408,18 @@ impl eframe::App for AetherApp {
                 } else if i.key_pressed(Key::K) {
                     self.page = AppPage::Servers;
                     self.focus_server_search = true;
+                } else if i.key_pressed(Key::Enter) && !self.import_open && self.page == AppPage::Connect {
+                    toggle_vpn_shortcut = true;
                 }
             }
         });
+        if toggle_vpn_shortcut {
+            if self.busy || self.running {
+                self.trigger_disconnect(ctx);
+            } else {
+                self.connect_current_target(ctx);
+            }
+        }
 
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
         if self.window_hidden || minimized {
@@ -3289,6 +3509,9 @@ impl eframe::App for AetherApp {
                         main_ui.add_space(12.0);
                         let rem_h = (content_rect.bottom() - main_ui.cursor().top()).max(160.0);
                         let update_msg = self.update_status.as_ref().map(|(s, _)| s.as_str());
+                        // Pass a cloned draft so `self.settings` is NOT mutated in-place;
+                        // `trigger_save_settings` then compares real `prev != next` for autostart & dirty banner!
+                        let mut draft_settings = self.settings.clone();
                         draw_settings_page(
                             &mut main_ui,
                             content_rect.width(),
@@ -3297,7 +3520,7 @@ impl eframe::App for AetherApp {
                                 locale: &self.locale,
                                 theme: &self.theme,
                                 mood: &self.mood,
-                                settings: &mut self.settings,
+                                settings: &mut draft_settings,
                                 port_input: &mut self.port_input,
                                 running: self.running,
                                 settings_dirty_while_running: self.settings_dirty_while_running,
@@ -3367,19 +3590,31 @@ impl eframe::App for AetherApp {
             }
         }
 
-        // Power-efficient repaint pacing: only run 60fps when animating or ambient shader is enabled!
-        let needs_fast_repaint = self.settings.ambient_bg
-            || self.busy
-            || self.refreshing
+        // Power-efficient repaint pacing: 0% idle GPU/CPU when nothing is animating!
+        let has_timed_feedback = self.ip_copied_until.is_some()
+            || self.pins_copied_until.is_some()
+            || self.logs_copied_until.is_some()
+            || self.qr_copied_until.is_some()
+            || self.confirm_clear_until.is_some()
+            || self.browser_feedback.is_some()
+            || self.update_status.is_some();
+        let focused = ctx.input(|i| i.focused);
+        if (self.settings.ambient_bg || self.busy) && focused {
+            ctx.request_repaint_after(Duration::from_millis(16));
+        } else if self.refreshing
             || self.pinging_all
             || self.diag_running
             || self.repairing_net
             || self.updating
-            || self.running;
-        if needs_fast_repaint && ctx.input(|i| i.focused) {
-            ctx.request_repaint_after(Duration::from_millis(if self.settings.ambient_bg || self.busy { 16 } else { 250 }));
-        } else {
+            || has_timed_feedback
+        {
             ctx.request_repaint_after(Duration::from_millis(250));
+        } else if self.running && focused && self.page == AppPage::Connect {
+            // Update session duration clock smoothly while on Connect page
+            ctx.request_repaint_after(Duration::from_millis(1000));
+        } else if self.settings.sub_refresh_hours > 0 && !self.subscription.is_empty() {
+            // Low-frequency wake only for periodic auto-refresh timer
+            ctx.request_repaint_after(Duration::from_secs(60));
         }
     }
 
@@ -3520,4 +3755,24 @@ fn format_quota_info(info: &SubInfo, t: &crate::i18n::Strings) -> (String, Strin
         t.no_expiry.to_string()
     };
     (quota_str, exp_str, pct, has_total)
+}
+
+fn format_speed_limit(info: &SubInfo, t: &crate::i18n::Strings) -> (String, bool) {
+    if info.speed_limit_mbps > 0 {
+        if info.status.eq_ignore_ascii_case("akk") {
+            (format!("{} · {} Mbps", t.pkg_akk, info.speed_limit_mbps), true)
+        } else {
+            (format!("{} Mbps", info.speed_limit_mbps), true)
+        }
+    } else {
+        (t.pkg_speed_unlimited.to_string(), false)
+    }
+}
+
+fn format_quota_reset(info: &SubInfo, t: &crate::i18n::Strings) -> Option<&'static str> {
+    match info.quota_reset.trim().to_ascii_lowercase().as_str() {
+        "daily" => Some(t.pkg_reset_daily),
+        "monthly" => Some(t.pkg_reset_monthly),
+        _ => None,
+    }
 }

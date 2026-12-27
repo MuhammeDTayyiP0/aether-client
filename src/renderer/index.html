@@ -4,7 +4,7 @@
     <meta charset="utf-8" />
     <meta
       http-equiv="Content-Security-Policy"
-      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:"
+      content="default-src 'self'; style-src 'self' 'unsafe-inline'; script-src 'self'; img-src 'self' data:; connect-src 'none'; object-src 'none'; base-uri 'none'; form-action 'none'"
     />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Aether</title>
@@ -64,9 +64,13 @@
 
         <div class="sidebar-footer">
           <button type="button" class="sidebar-quota" id="sidebarQuota" hidden>
+            <span class="sq-user" id="sqUser" hidden></span>
             <span class="sq-line mono" id="sqText">—</span>
             <span class="sq-track" id="sqTrack"><span class="sq-fill" id="sqFill"></span></span>
-            <span class="sq-exp mono" id="sqExpire"></span>
+            <span class="sq-foot">
+              <span class="sq-speed mono" id="sqSpeed"></span>
+              <span class="sq-exp mono" id="sqExpire"></span>
+            </span>
           </button>
           <div class="sidebar-status" id="sidebarStatus">
             <span class="status-dot" id="sidebarDot" aria-hidden="true"></span>
@@ -78,6 +82,15 @@
       <!-- MAIN CONTENT AREA -->
       <main class="content-area">
         <!-- Contextual Banners -->
+        <section class="banner err-banner" id="killSwitchBanner" hidden role="alert">
+          <div class="banner-row">
+            <span class="err-msg" id="killSwitchText">Kill Switch Aktif — Yeniden bağlanana kadar trafik engelleniyor</span>
+            <div class="banner-actions">
+              <button type="button" class="btn-accent-sm" id="releaseKsBtn">Durdur &amp; İnterneti Aç</button>
+            </div>
+          </div>
+        </section>
+
         <section class="banner warn-banner" id="netNotice" hidden>
           <div class="banner-row">
             <span class="banner-title" id="mitmSummary">SSL Denetimi</span>
@@ -151,7 +164,10 @@
                 <button type="button" class="ip-copy-btn mono" id="ipBadge" title="IP adresini kopyala">
                   <span id="ipValue">—</span>
                 </button>
-                <span class="tel-ping mono" id="pingValue">—</span>
+                <div class="tel-top-right">
+                  <span class="tel-cap mono" id="speedCapBadge" hidden></span>
+                  <span class="tel-ping mono" id="pingValue">—</span>
+                </div>
               </div>
               <div class="tel-div"></div>
               <div class="tel-bottom">
@@ -186,9 +202,35 @@
             </div>
           </header>
 
-          <div class="sub-strip" id="subStrip" hidden>
-            <span class="sub-strip-info mono" id="subStripInfo">—</span>
-            <button type="button" class="link-danger" id="clearSubBtn">Aboneliği Kaldır</button>
+          <div class="pkg-card" id="subStrip" hidden>
+            <div class="pkg-head">
+              <span class="pkg-acct" id="subStripInfo">—</span>
+              <button type="button" class="link-danger" id="clearSubBtn">Aboneliği Kaldır</button>
+            </div>
+            <div class="pkg-grid" id="pkgGrid" hidden>
+              <div class="pkg-cell">
+                <span class="pkg-k mono" id="pkgQuotaLbl">KOTA</span>
+                <span class="pkg-v" id="pkgQuotaVal">—</span>
+                <span class="pkg-track" id="pkgQuotaTrack" hidden><span class="pkg-fill" id="pkgQuotaFill"></span></span>
+                <span class="pkg-note" id="pkgQuotaReset" hidden></span>
+              </div>
+              <div class="pkg-cell">
+                <span class="pkg-k mono" id="pkgSpeedLbl">HIZ LİMİTİ</span>
+                <span class="pkg-v" id="pkgSpeedVal">—</span>
+              </div>
+              <div class="pkg-cell">
+                <span class="pkg-k mono" id="pkgExpiryLbl">BİTİŞ</span>
+                <span class="pkg-v" id="pkgExpiryVal">—</span>
+              </div>
+            </div>
+          </div>
+
+          <div class="meta-strip" id="serverMetaWrap" hidden>
+            <span class="meta-pill warp" id="serverWarpBadge" hidden></span>
+            <div class="notice-card" id="serverNoticeCard" hidden>
+              <span class="notice-k" id="serverNoticeLbl">Sunucu Duyurusu</span>
+              <p class="notice-v" id="serverNoticeTxt"></p>
+            </div>
           </div>
 
           <div class="import-card" id="manual" hidden>
@@ -283,6 +325,16 @@
                 <span class="set-lbl" id="autoconnectLabel">Açılışta otomatik bağlan</span>
                 <input type="checkbox" class="toggle-input" id="setAutoConnect" />
               </label>
+              <div class="set-div"></div>
+              <div class="set-row">
+                <span class="set-lbl" id="subRefreshLabel">Abonelik yenileme</span>
+                <div class="seg-group" id="subRefreshGroup">
+                  <button type="button" class="seg-chip" data-hrs="0" id="subRefreshOff">Kapalı</button>
+                  <button type="button" class="seg-chip" data-hrs="6">6s</button>
+                  <button type="button" class="seg-chip" data-hrs="12">12s</button>
+                  <button type="button" class="seg-chip" data-hrs="24">24s</button>
+                </div>
+              </div>
             </div>
 
             <!-- 2. Tunnel & Network -->
@@ -316,6 +368,14 @@
                 </span>
                 <input type="checkbox" class="toggle-input" id="setAllowLan" />
               </label>
+              <div class="set-div"></div>
+              <div class="set-row">
+                <span class="set-lbl" id="localPortLabel">Yerel Proxy Portu</span>
+                <div class="inline-field">
+                  <input type="number" min="1024" max="65535" class="field-input mono port-input" id="setLocalPort" value="17890" />
+                  <button type="button" class="btn-soft-sm" id="applyPortBtn">Uygula</button>
+                </div>
+              </div>
             </div>
 
             <!-- 3. Routing & Split Tunneling -->

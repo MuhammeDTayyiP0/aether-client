@@ -54,6 +54,25 @@ const copy = {
     unlimited: "Sınırsız",
     noExpiry: "Süresiz",
     expired: "Süresi doldu",
+    pkgQuota: "KOTA",
+    pkgSpeed: "HIZ LİMİTİ",
+    pkgExpiry: "BİTİŞ",
+    pkgSpeedUnlimited: "Limitsiz",
+    pkgAkk: "AKK",
+    pkgResetDaily: "Her gün sıfırlanır",
+    pkgResetMonthly: "Her ay sıfırlanır",
+    serverWarpDomains: "WARP · Bölgesel",
+    serverWarpAll: "WARP · Tüm Trafik",
+    serverNoticeLabel: "Sunucu Duyurusu",
+    killSwitchActive: "Kill Switch Aktif — Yeniden bağlanana kadar trafik engelleniyor",
+    releaseKillSwitch: "Durdur & İnterneti Aç",
+    localPortLabel: "Yerel Proxy Portu",
+    subRefreshLabel: "Abonelik yenileme",
+    subRefreshOff: "Kapalı",
+    diagOff: "Kapalı",
+    diagFail: "Hata",
+    diagLeak: "Sızıntı",
+    diagSafe: "Güvenli",
     mitmDetails: "Detay",
     mitmHide: "Gizle",
     copyPins: "Pin Kopyala",
@@ -169,6 +188,25 @@ const copy = {
     unlimited: "Unlimited",
     noExpiry: "No expiry",
     expired: "Expired",
+    pkgQuota: "QUOTA",
+    pkgSpeed: "SPEED LIMIT",
+    pkgExpiry: "EXPIRES",
+    pkgSpeedUnlimited: "Unlimited",
+    pkgAkk: "FUP",
+    pkgResetDaily: "Resets daily",
+    pkgResetMonthly: "Resets monthly",
+    serverWarpDomains: "WARP · Selective",
+    serverWarpAll: "WARP · All Traffic",
+    serverNoticeLabel: "Server Notice",
+    killSwitchActive: "Kill Switch Active — Traffic blocked until reconnected",
+    releaseKillSwitch: "Stop & Restore Internet",
+    localPortLabel: "Local Proxy Port",
+    subRefreshLabel: "Auto-refresh subscription",
+    subRefreshOff: "Off",
+    diagOff: "Off",
+    diagFail: "Failed",
+    diagLeak: "Leak",
+    diagSafe: "Safe",
     mitmDetails: "Details",
     mitmHide: "Hide",
     copyPins: "Copy Pin",
@@ -259,8 +297,12 @@ let settings = {
   autoReconnect: true,
   killSwitch: false,
   allowLan: false,
+  localPort: 17890,
+  subRefreshHours: 12,
 };
 let settingsDirtyWhileRunning = false;
+let killSwitchActive = false;
+let cachedSparkColors = { key: "", c1: "#5eead4", c2: "#fbbf24" };
 
 let running = false;
 let busy = false;
@@ -349,6 +391,8 @@ function setPage(next) {
     $(`page-${p}`).hidden = p !== page;
   });
   if (page === "diagnostics") loadLogs();
+  if (page === "servers") renderServers(L());
+  if (page === "connect" && running) paintTraffic();
 }
 
 function showErr(msg) {
@@ -385,9 +429,16 @@ function drawSparkline() {
   const ctx = canvas.getContext("2d");
   ctx.clearRect(0, 0, w, h);
 
-  const cs = getComputedStyle(document.documentElement);
-  const c1 = cs.getPropertyValue("--c1").trim() || "#5eead4";
-  const c2 = cs.getPropertyValue("--c2").trim() || "#fbbf24";
+  const colorKey = `${theme}:${mood}`;
+  if (cachedSparkColors.key !== colorKey) {
+    const cs = getComputedStyle(document.documentElement);
+    cachedSparkColors = {
+      key: colorKey,
+      c1: cs.getPropertyValue("--c1").trim() || "#5eead4",
+      c2: cs.getPropertyValue("--c2").trim() || "#fbbf24",
+    };
+  }
+  const { c1, c2 } = cachedSparkColors;
   const maxVal = Math.max(256 * 1024, ...histDown, ...histUp) * 1.15;
 
   const plot = (arr, color, lw) => {
@@ -407,17 +458,42 @@ function drawSparkline() {
   plot(histDown, c1, 1.8);
 }
 
+function fmtSpeedLimit(info, T) {
+  const spd = Number(info && info.speedLimitMbps) || 0;
+  const isAkk = String((info && info.status) || "").toLowerCase() === "akk";
+  if (spd > 0) {
+    return {
+      text: isAkk ? `${T.pkgAkk} · ${spd} Mbps` : `${spd} Mbps`,
+      capText: isAkk ? `${T.pkgAkk} · ${spd} Mbps` : `≤ ${spd} Mbps`,
+      limited: true,
+    };
+  }
+  return { text: T.pkgSpeedUnlimited, capText: "", limited: false };
+}
+
+function fmtQuotaReset(info, T) {
+  const r = String((info && info.quotaReset) || "").toLowerCase();
+  if (r === "daily") return T.pkgResetDaily;
+  if (r === "monthly") return T.pkgResetMonthly;
+  return "";
+}
+
 function renderQuota(T) {
   const sq = $("sidebarQuota");
   const strip = $("subStrip");
+  const grid = $("pkgGrid");
+  const metaWrap = $("serverMetaWrap");
   if (!subscription) {
     sq.hidden = true;
     strip.hidden = true;
+    metaWrap.hidden = true;
     return;
   }
   strip.hidden = false;
   if (!subInfo) {
     sq.hidden = true;
+    grid.hidden = true;
+    metaWrap.hidden = true;
     $("subStripInfo").textContent = `${subscription} · ${profiles.length}`;
     return;
   }
@@ -426,16 +502,58 @@ function renderQuota(T) {
   const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
   const qStr = total > 0 ? `${fmtQuota(used)} / ${fmtQuota(total)}` : `${fmtQuota(used)} / ${T.unlimited}`;
   let eStr = T.noExpiry;
+  let isExpired = false;
   if (subInfo.expire > 0) {
     const ms = subInfo.expire * 1000;
-    eStr = ms < Date.now() ? T.expired : new Date(ms).toLocaleDateString(locale === "en" ? "en-GB" : "tr-TR");
+    isExpired = ms < Date.now();
+    eStr = isExpired ? T.expired : new Date(ms).toLocaleDateString(locale === "en" ? "en-GB" : "tr-TR");
   }
+  const spd = fmtSpeedLimit(subInfo, T);
+  const resetTxt = fmtQuotaReset(subInfo, T);
+  const userName = String(subInfo.userName || "").trim();
+  const barCls = pct >= 90 ? "err" : (pct >= 75 ? "warn" : "");
+
+  // Sidebar compact package card
   sq.hidden = false;
+  $("sqUser").hidden = !userName;
+  $("sqUser").textContent = userName;
   $("sqText").textContent = qStr;
-  $("sqExpire").textContent = eStr;
   $("sqTrack").hidden = total <= 0;
   $("sqFill").style.width = `${pct}%`;
-  $("subStripInfo").textContent = `${qStr}  ·  ${eStr}`;
+  $("sqFill").className = `sq-fill${barCls ? ` ${barCls}` : ""}`;
+  $("sqSpeed").textContent = spd.text;
+  $("sqSpeed").classList.toggle("limited", spd.limited);
+  $("sqExpire").textContent = eStr;
+
+  // Servers page 3-column package summary card
+  $("subStripInfo").textContent = userName || subscription;
+  grid.hidden = false;
+  $("pkgQuotaLbl").textContent = T.pkgQuota;
+  $("pkgQuotaVal").textContent = qStr;
+  $("pkgQuotaTrack").hidden = total <= 0;
+  $("pkgQuotaFill").style.width = `${pct}%`;
+  $("pkgQuotaFill").className = `pkg-fill${barCls ? ` ${barCls}` : ""}`;
+  $("pkgQuotaReset").hidden = !resetTxt;
+  $("pkgQuotaReset").textContent = resetTxt;
+
+  $("pkgSpeedLbl").textContent = T.pkgSpeed;
+  $("pkgSpeedVal").textContent = spd.text;
+  $("pkgSpeedVal").className = `pkg-v ${spd.limited ? "warn" : "ok"}`;
+
+  $("pkgExpiryLbl").textContent = T.pkgExpiry;
+  $("pkgExpiryVal").textContent = eStr;
+  $("pkgExpiryVal").className = `pkg-v${isExpired ? " err" : ""}`;
+
+  // WARP badge + Admin notice
+  const warpMode = String(subInfo.warpMode || "").toLowerCase();
+  const warpTxt = (warpMode === "domains" || warpMode === "cloudflare") ? T.serverWarpDomains : (warpMode === "all" ? T.serverWarpAll : "");
+  const noticeTxt = String(subInfo.notice || "").trim();
+  $("serverWarpBadge").hidden = !warpTxt;
+  $("serverWarpBadge").textContent = warpTxt;
+  $("serverNoticeCard").hidden = !noticeTxt;
+  $("serverNoticeLbl").textContent = T.serverNoticeLabel;
+  $("serverNoticeTxt").textContent = noticeTxt;
+  metaWrap.hidden = !warpTxt && !noticeTxt;
 }
 
 function renderServers(T) {
@@ -658,6 +776,14 @@ function paintSettings(T) {
   $("setAllowLan").checked = Boolean(settings.allowLan);
   $("setBlockAds").checked = Boolean(settings.blockAds);
   $("setIpv6").checked = Boolean(settings.ipv6Enabled);
+  $("localPortLabel").textContent = T.localPortLabel;
+  $("applyPortBtn").textContent = T.applyBtn;
+  if (document.activeElement !== $("setLocalPort")) $("setLocalPort").value = String(settings.localPort || 17890);
+  $("subRefreshLabel").textContent = T.subRefreshLabel;
+  $("subRefreshOff").textContent = T.subRefreshOff;
+  document.querySelectorAll("#subRefreshGroup .seg-chip").forEach((b) => {
+    b.classList.toggle("active", Number(b.dataset.hrs) === Number(settings.subRefreshHours ?? 12));
+  });
 
   document.querySelectorAll("#mtuGroup .seg-chip").forEach((b) => {
     b.classList.toggle("active", Number(b.dataset.mtu) === Number(settings.tunMtu || 1400));
@@ -680,6 +806,7 @@ function paintSettings(T) {
 }
 
 function paintTraffic() {
+  if (page !== "connect") return;
   $("downSpeed").textContent = fmtSpeed(downBps);
   $("upSpeed").textContent = fmtSpeed(upBps);
   $("downSession").textContent = fmtBytes(totalDown);
@@ -705,6 +832,13 @@ function paint() {
   $("serverCount").textContent = String(profiles.length);
   $("serverCount").hidden = profiles.length === 0;
   $("sidebarStatusTxt").textContent = busy ? T.busy : (running ? T.protected : T.unprotected);
+
+  // Kill Switch banner
+  $("killSwitchBanner").hidden = !killSwitchActive;
+  if (killSwitchActive) {
+    $("killSwitchText").textContent = T.killSwitchActive;
+    $("releaseKsBtn").textContent = T.releaseKillSwitch;
+  }
 
   // MITM notice
   const mitm = Boolean(network && network.mitm);
@@ -733,6 +867,7 @@ function paint() {
   }
   $("statusPillText").textContent = statusLine;
   $("statusWord").textContent = busy ? T.busy : (running ? T.up : T.go);
+  $("go").setAttribute("aria-label", busy ? T.cancel : (running ? T.disconnect : T.go));
   $("powerSub").hidden = !busy;
   $("powerSub").textContent = T.cancel;
 
@@ -760,6 +895,9 @@ function paint() {
   $("modeProxy").textContent = T.proxyBtn;
   $("modeTun").classList.toggle("on", tunMode);
   $("modeProxy").classList.toggle("on", !tunMode);
+  $("modeTun").setAttribute("aria-pressed", String(tunMode));
+  $("modeProxy").setAttribute("aria-pressed", String(!tunMode));
+  $("modeSwitch").dataset.active = tunMode ? "tun" : "proxy";
   $("setupTunBtn").hidden = !(canInstallTunService && !tunPasswordless);
   $("setupTunBtn").textContent = T.setupTun;
   $("launchBrowserBtn").hidden = !(!tunMode && running);
@@ -770,6 +908,9 @@ function paint() {
   if (running) {
     $("ipValue").textContent = ipCopied ? T.copied : (exitIp || "—");
     $("pingValue").textContent = latencyMs > 0 ? `${latencyMs} ms` : "—";
+    const cap = subInfo ? fmtSpeedLimit(subInfo, T) : { limited: false, capText: "" };
+    $("speedCapBadge").hidden = !cap.limited;
+    $("speedCapBadge").textContent = cap.capText;
     $("downLabel").textContent = T.downLabel;
     $("upLabel").textContent = T.upLabel;
     paintTraffic();
@@ -799,7 +940,7 @@ function paint() {
   $("serversControls").hidden = !hasProfiles;
 
   renderQuota(T);
-  renderServers(T);
+  if (page === "servers") renderServers(T);
   paintSettings(T);
 
   // Page 4: Diagnostics
@@ -855,6 +996,7 @@ function applyState(s) {
   if (s.connectedAt !== undefined) connectedAt = s.connectedAt || 0;
   if (typeof s.tunMode !== "undefined") tunMode = Boolean(s.tunMode);
   if (typeof s.tunArmed !== "undefined") tunArmed = Boolean(s.tunArmed);
+  if (typeof s.killSwitchActive !== "undefined") killSwitchActive = Boolean(s.killSwitchActive);
   if (typeof s.tunPasswordless !== "undefined") tunPasswordless = Boolean(s.tunPasswordless);
   if (typeof s.canInstallTunService !== "undefined") canInstallTunService = Boolean(s.canInstallTunService);
   if (s.network !== undefined) network = s.network;
@@ -862,7 +1004,7 @@ function applyState(s) {
   if (s.subInfo !== undefined) subInfo = s.subInfo;
   if (s.remoteAt !== undefined) remoteAt = s.remoteAt;
   if (s.connectingNote !== undefined) connectingNote = s.connectingNote || "";
-  if (running) settingsDirtyWhileRunning = false;
+  if (!wasRunning && running) settingsDirtyWhileRunning = false;
   if (wasRunning && !running) {
     downBps = 0; upBps = 0; totalDown = 0; totalUp = 0;
     histDown.fill(0); histUp.fill(0);
@@ -959,13 +1101,15 @@ $("emptyHeroCta").addEventListener("click", () => {
 });
 $("modeTun").addEventListener("click", async () => {
   if (busy) return;
+  if (running) { busy = true; paint(); }
   try { applyState(await window.aether.setTun(true)); } catch (e) { showErr(e.message); }
-  paint();
+  finally { busy = false; paint(); }
 });
 $("modeProxy").addEventListener("click", async () => {
   if (busy) return;
+  if (running) { busy = true; paint(); }
   try { applyState(await window.aether.setTun(false)); } catch (e) { showErr(e.message); }
-  paint();
+  finally { busy = false; paint(); }
 });
 $("setupTunBtn").addEventListener("click", async () => {
   try { applyState(await window.aether.installTunService()); } catch (e) { showErr(e.message); }
@@ -979,12 +1123,17 @@ $("ipBadge").addEventListener("click", async () => {
   if (!exitIp) return;
   await window.aether.copy(exitIp);
   ipCopied = true;
-  paint();
-  setTimeout(() => { ipCopied = false; paint(); }, 1300);
+  $("ipValue").textContent = L().copied;
+  setTimeout(() => { ipCopied = false; $("ipValue").textContent = exitIp || "—"; }, 1300);
 });
 $("sidebarQuota").addEventListener("click", () => setPage("servers"));
 
 // Banners
+$("releaseKsBtn").addEventListener("click", async () => {
+  showErr(null);
+  try { applyState(await window.aether.disconnect()); } catch { /* ok */ }
+  paint();
+});
 $("errClose").addEventListener("click", () => showErr(null));
 $("elevateBtn").addEventListener("click", () => window.aether.relaunchAdmin());
 $("netNoticeToggle").addEventListener("click", () => { mitmExpanded = !mitmExpanded; paint(); });
@@ -1032,6 +1181,7 @@ $("clearSubBtn").addEventListener("click", async () => {
   if (Date.now() >= confirmClearAt) {
     confirmClearAt = Date.now() + 3000;
     paint();
+    setTimeout(() => { if (Date.now() >= confirmClearAt) paint(); }, 3050);
     return;
   }
   confirmClearAt = 0;
@@ -1059,9 +1209,13 @@ $("fastestBtn").addEventListener("click", async () => {
   if (nodePings.size === 0) {
     pingingAll = true;
     paint();
-    const res = await window.aether.pingAll();
-    for (const r of res || []) nodePings.set(r.profileId, r.latencyMs);
-    pingingAll = false;
+    try {
+      const res = await window.aether.pingAll();
+      for (const r of res || []) nodePings.set(r.profileId, r.latencyMs);
+    } finally {
+      pingingAll = false;
+      paint();
+    }
   }
   let best = null;
   for (const p of profiles) {
@@ -1104,6 +1258,29 @@ document.querySelectorAll("#mtuGroup .seg-chip").forEach((b) => {
 document.querySelectorAll("#routingGroup .seg-bar-btn").forEach((b) => {
   b.addEventListener("click", () => updateSettings({ routingMode: b.dataset.route }, true));
 });
+document.querySelectorAll("#subRefreshGroup .seg-chip").forEach((b) => {
+  b.addEventListener("click", () => updateSettings({ subRefreshHours: Number(b.dataset.hrs) }, false));
+});
+const applyPort = () => {
+  const p = Number($("setLocalPort").value);
+  if (Number.isInteger(p) && p >= 1024 && p <= 65535) {
+    if (p !== Number(settings.localPort || 17890)) updateSettings({ localPort: p }, true);
+  } else {
+    $("setLocalPort").value = String(settings.localPort || 17890);
+  }
+};
+$("applyPortBtn").addEventListener("click", applyPort);
+$("setLocalPort").addEventListener("blur", applyPort);
+$("setBypassDomains").addEventListener("blur", () => {
+  if ($("setBypassDomains").value !== (settings.bypassDomains || "")) {
+    updateSettings({ bypassDomains: $("setBypassDomains").value }, true);
+  }
+});
+$("setBypassApps").addEventListener("blur", () => {
+  if ($("setBypassApps").value !== (settings.bypassApps || "")) {
+    updateSettings({ bypassApps: $("setBypassApps").value }, true);
+  }
+});
 $("applyRoutingBtn").addEventListener("click", () => {
   updateSettings({ bypassDomains: $("setBypassDomains").value, bypassApps: $("setBypassApps").value }, true);
 });
@@ -1127,13 +1304,14 @@ $("runDiagBtn").addEventListener("click", async () => {
   btn.disabled = true;
   try {
     const rep = await window.aether.runDiagnostics();
+    const T = L();
     $("diagGrid").hidden = false;
-    $("diagTunnelVal").textContent = rep.tunnelOk ? `OK · ${rep.latencyMs || 0} ms` : "Kapalı";
+    $("diagTunnelVal").textContent = rep.tunnelOk ? `OK · ${rep.latencyMs || 0} ms` : T.diagOff;
     $("diagTunnelVal").className = `diag-v mono ${rep.tunnelOk ? "ok" : "err"}`;
     $("diagExitVal").textContent = rep.exitIp || "—";
-    $("diagDnsVal").textContent = rep.dnsOk ? `OK · ${rep.dnsResolver}` : "Hata";
+    $("diagDnsVal").textContent = rep.dnsOk ? `OK · ${rep.dnsResolver}` : T.diagFail;
     $("diagDnsVal").className = `diag-v mono ${rep.dnsOk ? "ok" : "err"}`;
-    $("diagIpv6Val").textContent = rep.ipv6Leak ? "Sızıntı" : "Güvenli";
+    $("diagIpv6Val").textContent = rep.ipv6Leak ? T.diagLeak : T.diagSafe;
     $("diagIpv6Val").className = `diag-v mono ${rep.ipv6Leak ? "warn" : "ok"}`;
   } finally {
     btn.disabled = false;
@@ -1160,6 +1338,7 @@ document.addEventListener("keydown", (e) => {
     else if (e.key === "3" || e.key === ",") { e.preventDefault(); setPage("settings"); }
     else if (e.key === "4") { e.preventDefault(); setPage("diagnostics"); }
     else if (e.key.toLowerCase() === "k") { e.preventDefault(); setPage("servers"); $("nodeSearch").focus(); }
+    else if (e.key === "Enter" && page === "connect") { e.preventDefault(); toggleConnect(); }
   }
 });
 
@@ -1193,7 +1372,9 @@ setInterval(() => {
     const isReal = Boolean(ap && ap.meta && ap.meta.net === "reality");
     const enc = isReal ? T.privDirect : (isEnc ? T.privE2e : T.privTls);
     $("statusPillText").textContent = `${T.protected} · ${enc} · ${fmtDuration(connectedAt)}`;
+  } else if (page === "diagnostics") {
+    loadLogs();
   }
-}, 1000);
+}, 1500);
 
 refresh();

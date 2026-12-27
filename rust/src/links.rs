@@ -1160,6 +1160,18 @@ pub fn parse_aether_headers(headers: &HashMap<String, String>, info: &mut SubInf
                     info.notice = dec.trim().to_string();
                 }
             }
+            "x-aether-status" => {
+                let s = val.to_ascii_lowercase();
+                if matches!(s.as_str(), "active" | "akk" | "quota" | "expired" | "suspended") {
+                    info.status = s;
+                }
+            }
+            "x-aether-quota-reset" | "x-aether-quotareset" => {
+                let r = val.to_ascii_lowercase();
+                if matches!(r.as_str(), "none" | "daily" | "monthly") {
+                    info.quota_reset = r;
+                }
+            }
             _ => {}
         }
     }
@@ -1177,7 +1189,9 @@ pub fn parse_subscription_meta(body: &str) -> Option<SubInfo> {
     let has_aether = j.get("speedLimitMbps").is_some()
         || j.get("warpMode").is_some()
         || j.get("notice").is_some()
-        || j.get("user").is_some();
+        || j.get("user").is_some()
+        || j.get("status").is_some()
+        || j.get("quotaReset").is_some();
     if !has_usage && !has_aether {
         return None;
     }
@@ -1221,6 +1235,18 @@ pub fn parse_subscription_meta(body: &str) -> Option<SubInfo> {
     }
     if let Some(u) = j.get("user").and_then(|v| v.as_str()) {
         info.user_name = u.trim().to_string();
+    }
+    if let Some(st) = j.get("status").and_then(|v| v.as_str()) {
+        let s = st.trim().to_ascii_lowercase();
+        if matches!(s.as_str(), "active" | "akk" | "quota" | "expired" | "suspended") {
+            info.status = s;
+        }
+    }
+    if let Some(qr) = j.get("quotaReset").and_then(|v| v.as_str()) {
+        let r = qr.trim().to_ascii_lowercase();
+        if matches!(r.as_str(), "none" | "daily" | "monthly") {
+            info.quota_reset = r;
+        }
     }
     Some(info)
 }
@@ -1645,14 +1671,18 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
 
     let (custom_domains, custom_cidrs) = parse_bypass_entries(&opts.settings.bypass_domains);
     let custom_apps = parse_bypass_apps(&opts.settings.bypass_apps);
-    let mut direct_suffixes: Vec<String> = if opts.settings.routing_mode == "smart_tr" {
-        SMART_TR_DOMAINS.iter().map(|s| (*s).to_string()).collect()
-    } else {
-        DIRECT_DOMAINS.iter().map(|s| (*s).to_string()).collect()
+    let mode = opts.settings.routing_mode.as_str();
+    let mut direct_suffixes: Vec<String> = match mode {
+        "smart_tr" => SMART_TR_DOMAINS.iter().map(|s| (*s).to_string()).collect(),
+        "bypass" => DIRECT_DOMAINS.iter().map(|s| (*s).to_string()).collect(),
+        _ => vec!["msftconnecttest.com".to_string(), "msftncsi.com".to_string()],
     };
-    for d in custom_domains {
-        if !direct_suffixes.iter().any(|existing| existing == &d) {
-            direct_suffixes.push(d);
+    let apply_custom_bypass = mode == "smart_tr" || mode == "bypass";
+    if apply_custom_bypass {
+        for d in custom_domains {
+            if !direct_suffixes.iter().any(|existing| existing == &d) {
+                direct_suffixes.push(d);
+            }
         }
     }
 
@@ -1668,7 +1698,7 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         json!({ "ip_is_private": true, "outbound": "direct" }),
         json!({ "domain_suffix": direct_suffixes, "outbound": "direct" }),
     ];
-    if !custom_cidrs.is_empty() {
+    if apply_custom_bypass && !custom_cidrs.is_empty() {
         rules.push(json!({ "ip_cidr": custom_cidrs, "outbound": "direct" }));
     }
     let mut find_process = false;
@@ -1681,7 +1711,11 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
     }
 
     let is_xhttp = outbound.pointer("/transport/type").and_then(|v| v.as_str()) == Some("xhttp");
-    if opts.tun || is_xhttp {
+    let is_udp_tunnel = matches!(
+        outbound.get("type").and_then(|v| v.as_str()),
+        Some("hysteria2" | "tuic" | "wireguard")
+    );
+    if (opts.tun && !is_udp_tunnel) || is_xhttp {
         rules.push(json!({ "network": "udp", "port": 443, "action": "reject" }));
     }
 
@@ -1712,37 +1746,41 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         }
     }
 
-    let mut proxy_dns_rules = vec![
-        json!({ "domain_suffix": direct_suffixes, "server": "local" }),
-    ];
-    if !direct_hosts.is_empty() {
-        proxy_dns_rules.insert(0, json!({ "domain": direct_hosts, "server": "local" }));
-    }
-    if opts.settings.block_ads {
-        proxy_dns_rules.push(json!({
-            "domain_suffix": AD_BLOCK_DOMAINS,
-            "action": "predefined",
-            "rcode": "NXDOMAIN"
-        }));
-    }
-    if !ipv6_traffic_enabled {
-        proxy_dns_rules.push(json!({ "query_type": "AAAA", "action": "predefined", "rcode": "NOERROR" }));
-    }
-    let mut proxy_dns_servers = Vec::new();
-    let proxy_final_dns = if let Some(remote_srv) = build_remote_dns_server(&opts.settings) {
-        proxy_dns_servers.push(remote_srv);
-        "remote"
+    let mut dns = if opts.tun {
+        Value::Null
     } else {
-        "local"
-    };
-    proxy_dns_servers.push(json!({ "type": "local", "tag": "local", "prefer_go": true }));
+        let mut proxy_dns_rules = vec![
+            json!({ "domain_suffix": direct_suffixes, "server": "local" }),
+        ];
+        if !direct_hosts.is_empty() {
+            proxy_dns_rules.insert(0, json!({ "domain": direct_hosts, "server": "local" }));
+        }
+        if opts.settings.block_ads {
+            proxy_dns_rules.push(json!({
+                "domain_suffix": AD_BLOCK_DOMAINS,
+                "action": "predefined",
+                "rcode": "NXDOMAIN"
+            }));
+        }
+        if !ipv6_traffic_enabled {
+            proxy_dns_rules.push(json!({ "query_type": "AAAA", "action": "predefined", "rcode": "NOERROR" }));
+        }
+        let mut proxy_dns_servers = Vec::new();
+        let proxy_final_dns = if let Some(remote_srv) = build_remote_dns_server(&opts.settings) {
+            proxy_dns_servers.push(remote_srv);
+            "remote"
+        } else {
+            "local"
+        };
+        proxy_dns_servers.push(json!({ "type": "local", "tag": "local", "prefer_go": true }));
 
-    let mut dns = json!({
-        "servers": proxy_dns_servers,
-        "rules": proxy_dns_rules,
-        "final": proxy_final_dns,
-        "strategy": dns_strategy
-    });
+        json!({
+            "servers": proxy_dns_servers,
+            "rules": proxy_dns_rules,
+            "final": proxy_final_dns,
+            "strategy": dns_strategy
+        })
+    };
 
     if opts.tun {
         let tun_address = if opts.ipv6 {
@@ -1776,7 +1814,12 @@ pub fn build_core_config(outbound: &Value, opts: &CoreConfigOpts) -> Value {
         tun_ib.insert("mtu".into(), json!(mtu));
         tun_ib.insert("auto_route".into(), json!(true));
         tun_ib.insert("strict_route".into(), json!(true));
-        tun_ib.insert("stack".into(), json!("gvisor"));
+        let tun_stack = if cfg!(target_os = "windows") {
+            "gvisor"
+        } else {
+            "mixed"
+        };
+        tun_ib.insert("stack".into(), json!(tun_stack));
         if !bypass_cidrs.is_empty() {
             tun_ib.insert("route_exclude_address".into(), json!(bypass_cidrs));
         }
@@ -2108,15 +2151,17 @@ restore_rp() {{
   [ "$RP_ALL" = "1" ] && echo 1 > /proc/sys/net/ipv4/conf/all/rp_filter 2>/dev/null || true
   [ "$RP_DEF" = "1" ] && echo 1 > /proc/sys/net/ipv4/conf/default/rp_filter 2>/dev/null || true
 }}
-"$1" run -c "$2" </dev/null &
+exec 3<&0
+"$1" run -c "$2" </dev/null 3<&- &
 PID=$!
 (
-  while IFS= read -r _; do :; done
+  while IFS= read -r _ <&3; do :; done
   kill -TERM "$PID" 2>/dev/null || true
   sleep 2
   kill -KILL "$PID" 2>/dev/null || true
 ) &
 WPID=$!
+exec 3<&-
 wait "$PID"
 RC=$?
 kill "$WPID" 2>/dev/null || true
@@ -2580,5 +2625,29 @@ mod tests {
         assert_eq!(cfg.pointer("/route/find_process").and_then(|v| v.as_bool()), Some(true));
         let rules = cfg.pointer("/route/rules").and_then(|v| v.as_array()).unwrap();
         assert!(rules.iter().any(|r| r.get("process_name").is_some()));
+    }
+
+    #[test]
+    fn subscription_meta_parses_speed_status_and_reset() {
+        let mut hdrs = std::collections::HashMap::new();
+        hdrs.insert("x-aether-speedlimit".into(), "25".into());
+        hdrs.insert("x-aether-status".into(), "akk".into());
+        hdrs.insert("x-aether-quota-reset".into(), "monthly".into());
+        hdrs.insert("x-aether-warp".into(), "domains".into());
+        let mut info = parse_sub_userinfo("upload=0; download=5368709120; total=53687091200; expire=1900000000")
+            .expect("userinfo");
+        parse_aether_headers(&hdrs, &mut info);
+        assert_eq!(info.speed_limit_mbps, 25);
+        assert_eq!(info.status, "akk");
+        assert_eq!(info.quota_reset, "monthly");
+        assert_eq!(info.warp_mode, "domains");
+
+        let json_body = r#"{"quotaGb":100,"usedBytes":1024,"speedLimitMbps":50,"status":"active","quotaReset":"daily","user":"Ali","notice":"Bakim var"}"#;
+        let info2 = parse_subscription_meta(json_body).expect("json meta");
+        assert_eq!(info2.speed_limit_mbps, 50);
+        assert_eq!(info2.status, "active");
+        assert_eq!(info2.quota_reset, "daily");
+        assert_eq!(info2.user_name, "Ali");
+        assert_eq!(info2.notice, "Bakim var");
     }
 }

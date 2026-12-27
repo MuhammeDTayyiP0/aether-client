@@ -616,6 +616,12 @@ pub fn extract_sub_info(headers: &HashMap<String, String>, body: &str) -> Option
         if !jm.user_name.is_empty() {
             info.user_name = jm.user_name;
         }
+        if !jm.status.is_empty() {
+            info.status = jm.status;
+        }
+        if !jm.quota_reset.is_empty() {
+            info.quota_reset = jm.quota_reset;
+        }
         has_any = true;
     }
 
@@ -623,7 +629,13 @@ pub fn extract_sub_info(headers: &HashMap<String, String>, body: &str) -> Option
         let low = k.trim().to_ascii_lowercase();
         matches!(
             low.as_str(),
-            "x-aether-speedlimit" | "x-aether-warp" | "x-aether-user" | "x-aether-notice"
+            "x-aether-speedlimit"
+                | "x-aether-warp"
+                | "x-aether-user"
+                | "x-aether-notice"
+                | "x-aether-status"
+                | "x-aether-quota-reset"
+                | "x-aether-quotareset"
         )
     });
     if has_aether_hdr {
@@ -781,6 +793,7 @@ pub async fn probe_exit_ip(via_proxy: bool) -> Result<(String, u64), String> {
     })
 }
 
+/// Resolves IPv4 (first) and IPv6 addresses for TUN `route_exclude_address` bypass.
 pub async fn resolve_host_ipv4(host: &str) -> Vec<String> {
     let clean = host.trim().trim_start_matches('[').trim_end_matches(']');
     if clean.is_empty() {
@@ -797,16 +810,25 @@ pub async fn resolve_host_ipv4(host: &str) -> Vec<String> {
     else {
         return Vec::new();
     };
-    let mut out = Vec::new();
+    let mut v4_out = Vec::new();
+    let mut v6_out = Vec::new();
     for a in addrs {
-        if let IpAddr::V4(v4) = a.ip() {
-            let s = v4.to_string();
-            if !out.contains(&s) {
-                out.push(s);
+        let s = a.ip().to_string();
+        match a.ip() {
+            IpAddr::V4(_) => {
+                if !v4_out.contains(&s) {
+                    v4_out.push(s);
+                }
+            }
+            IpAddr::V6(_) => {
+                if !v6_out.contains(&s) {
+                    v6_out.push(s);
+                }
             }
         }
     }
-    out
+    v4_out.extend(v6_out);
+    v4_out
 }
 
 async fn connect_tcp_with_timeout(
@@ -910,6 +932,41 @@ pub async fn ping_profile(profile: &Profile, uplink: Option<&UplinkProxy>) -> No
     let limit = Duration::from_millis(3500);
     let started = Instant::now();
     let res = timeout(limit, async {
+        if is_udp_proto && uplink.is_none() {
+            // UDP protocols (Hysteria2/TUIC/WireGuard): avoid TCP SYN to UDP-only port.
+            // For QUIC-based protocols (HY2/TUIC), send a QUIC Version Negotiation probe (unknown version 0x0a0a0a0a)
+            // which elicits an immediate UDP reply; fall back to TCP 443 RTT check if blocked.
+            let target_addr = tokio::net::lookup_host((server.as_str(), port))
+                .await
+                .map_err(|e| format!("DNS: {e}"))?
+                .next()
+                .ok_or_else(|| "DNS sonucu yok".to_string())?;
+            if matches!(profile.meta.proto.as_str(), "hysteria2" | "tuic") {
+                let bind_addr = if target_addr.is_ipv6() { "[::]:0" } else { "0.0.0.0:0" };
+                if let Ok(udp) = tokio::net::UdpSocket::bind(bind_addr).await {
+                    if udp.connect(target_addr).await.is_ok() {
+                        let mut pkt = [0u8; 24];
+                        pkt[0] = 0xc0; // Long header
+                        pkt[1..5].copy_from_slice(&[0x0a, 0x0a, 0x0a, 0x0a]); // Invalid version -> triggers VN reply
+                        pkt[5] = 8; // DCID len
+                        pkt[6..14].copy_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+                        pkt[14] = 8; // SCID len
+                        pkt[15..23].copy_from_slice(&[9, 10, 11, 12, 13, 14, 15, 16]);
+                        if udp.send(&pkt).await.is_ok() {
+                            let mut recv_buf = [0u8; 64];
+                            if let Ok(Ok(n)) = timeout(Duration::from_millis(1800), udp.recv(&mut recv_buf)).await {
+                                if n > 0 {
+                                    return Ok::<(), String>(());
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            // Fallback for WireGuard or filtered QUIC VN: measure host reachability on TCP 443
+            let _ = connect_tcp_with_timeout(&server, 443, None, Duration::from_millis(2000)).await?;
+            return Ok::<(), String>(());
+        }
         let tcp = connect_tcp_with_timeout(&server, port, uplink, limit).await?;
         if do_tls {
             let provider = crypto_provider();
@@ -1215,6 +1272,8 @@ fn read_system_dns_hint() -> String {
 
 pub async fn run_diagnostics_probe(
     running: bool,
+    tun_active: bool,
+    dns_preset: &str,
     proxy_port: u16,
     exit_ip: &str,
     ipv6_enabled: bool,
@@ -1255,10 +1314,14 @@ pub async fn run_diagnostics_probe(
     let dns_ok = cf_dns.map(|r| r.is_ok()).unwrap_or(false)
         || gg_dns.map(|r| r.is_ok()).unwrap_or(false);
     let dns_resolver = if running {
-        if dns_ok {
-            "VPN Tunnel DNS (DoH)".to_string()
+        if !dns_ok {
+            "DNS (Yanıt yok)".to_string()
+        } else if dns_preset == "system" {
+            format!("Sistem DNS ({})", read_system_dns_hint())
+        } else if tun_active {
+            format!("VPN TUN DNS ({dns_preset})")
         } else {
-            "VPN DNS (Yanıt yok)".to_string()
+            format!("Proxy DNS ({dns_preset})")
         }
     } else {
         read_system_dns_hint()

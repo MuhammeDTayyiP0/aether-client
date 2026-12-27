@@ -7,6 +7,7 @@ const {
   nativeImage,
   powerMonitor,
   clipboard,
+  session,
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
@@ -88,11 +89,31 @@ let trafficRetryTimer = null;
 let proxyArmed = false;
 let proxyNote = "";
 let tunActive = false;
+let killSwitchActive = false;
+let lastConnectArgs = null;
+let reconnectTimer = null;
+let subRefreshTimer = null;
+let storeCache = null;
+let opQueue = Promise.resolve();
+const netProbeCache = new Map();
+let winProxyPolicyCache = { at: 0, value: "" };
 let quitting = false;
 let connectSeq = 0;
 let stopPromise = null;
 let startupVlistErr = null;
 const logRing = [];
+
+function runSerialized(fn) {
+  const next = opQueue.then(fn, fn);
+  opQueue = next.catch(() => {});
+  return next;
+}
+
+function effectiveLocalPort() {
+  const s = loadStore();
+  const lp = Number(s && s.settings && s.settings.localPort);
+  return Number.isInteger(lp) && lp >= 1024 && lp <= 65535 ? lp : LOCAL_PORT;
+}
 
 function pushLog(tag, msg) {
   const line = `${new Date().toISOString().slice(11, 19)} [${tag}] ${String(msg || "").replace(/\s+/g, " ").trim()}`;
@@ -121,25 +142,36 @@ function iconFile() {
   return local;
 }
 
-function writeAtomic(file, text) {
-  fs.mkdirSync(path.dirname(file), { recursive: true });
+function writeAtomic(file, text, mode = 0o600) {
+  fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
   const tmp = `${file}.${process.pid}.tmp`;
-  fs.writeFileSync(tmp, text);
+  fs.writeFileSync(tmp, text, { mode });
   fs.renameSync(tmp, file);
 }
 
 function loadStore() {
+  if (storeCache) return JSON.parse(JSON.stringify(storeCache));
+  const p = storePath();
   let s;
   try {
-    s = JSON.parse(fs.readFileSync(storePath(), "utf8"));
-  } catch {
+    s = JSON.parse(fs.readFileSync(p, "utf8"));
+  } catch (e) {
+    // Bozuk dosyayi sifirlamadan once yedekle
+    try {
+      if (fs.existsSync(p) && fs.statSync(p).size > 0) {
+        fs.copyFileSync(p, `${p}.corrupt.${Date.now()}`);
+      }
+    } catch { /* yoksay */ }
     s = {};
   }
-  return migrateStore(s);
+  storeCache = migrateStore(s);
+  return JSON.parse(JSON.stringify(storeCache));
 }
 
 function saveStore(data) {
-  writeAtomic(storePath(), JSON.stringify(data, null, 2));
+  const clean = migrateStore(data);
+  storeCache = JSON.parse(JSON.stringify(clean));
+  writeAtomic(storePath(), JSON.stringify(clean, null, 2), 0o600);
 }
 
 const DEFAULT_SETTINGS = {
@@ -296,6 +328,7 @@ function statusPayload(extra) {
     connectedAt: connectedAt || 0,
     tunMode: Boolean(store.tunMode),
     tunArmed: Boolean(tunActive),
+    killSwitchActive: Boolean(killSwitchActive),
     tunPasswordless: elevated,
     canInstallTunService: process.platform === "linux" && !elevated && hasPkexec(),
     subscription: store.subscription ? maskSubscription(store.subscription.url) : "",
@@ -522,12 +555,29 @@ function startLinuxTunTrafficFallback(proc) {
 }
 
 function startTrafficMonitor(apiPort, apiSecret, proc, retry = 0) {
-  stopTrafficMonitor();
-  connectedAt = Date.now();
+  const isInitial = retry === 0;
+  if (trafficReq) {
+    try { trafficReq.destroy(); } catch { /* yok */ }
+    trafficReq = null;
+  }
+  if (trafficFallbackTimer) {
+    clearInterval(trafficFallbackTimer);
+    trafficFallbackTimer = null;
+  }
+  if (trafficRetryTimer) {
+    clearTimeout(trafficRetryTimer);
+    trafficRetryTimer = null;
+  }
+  if (isInitial) {
+    connectedAt = Date.now();
+    sessionUpBytes = 0;
+    sessionDownBytes = 0;
+  }
   if (!apiPort) {
     startLinuxTunTrafficFallback(proc);
     return;
   }
+  let endRetries = 0;
   const connectStream = () => {
     if (child !== proc) return;
     const req = http.request({
@@ -563,10 +613,13 @@ function startTrafficMonitor(apiPort, apiSecret, proc, retry = 0) {
         }
       });
       res.on("end", () => {
-        if (child === proc && retry < 2) {
+        if (child === proc && endRetries < 2) {
+          endRetries += 1;
           trafficRetryTimer = setTimeout(() => {
             if (child === proc) connectStream();
           }, 1500);
+        } else if (child === proc) {
+          startLinuxTunTrafficFallback(proc);
         }
       });
     });
@@ -586,9 +639,20 @@ function startTrafficMonitor(apiPort, apiSecret, proc, retry = 0) {
   connectStream();
 }
 
-async function stopCore() {
+function cancelAutoReconnect() {
+  if (reconnectTimer) {
+    clearTimeout(reconnectTimer);
+    reconnectTimer = null;
+  }
+}
+
+async function stopCore({ preserveKillSwitch = false } = {}) {
   if (stopPromise) return stopPromise;
   connectSeq += 1;
+  if (!preserveKillSwitch) {
+    cancelAutoReconnect();
+    killSwitchActive = false;
+  }
   stopTrafficMonitor();
   const proc = child;
   const pkexec = childViaPkexec;
@@ -607,7 +671,11 @@ async function stopCore() {
     } finally {
       try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
       try { fs.unlinkSync(xrayPidPath()); } catch { /* yok */ }
-      await clearSystemProxyAsync();
+      if (!preserveKillSwitch) {
+        await clearSystemProxyAsync();
+      } else {
+        await applySystemProxyAsync();
+      }
       stopPromise = null;
       send("status", statusPayload());
     }
@@ -617,6 +685,8 @@ async function stopCore() {
 
 function stopCoreSync() {
   connectSeq += 1;
+  cancelAutoReconnect();
+  killSwitchActive = false;
   stopTrafficMonitor();
   const proc = child;
   const pkexec = childViaPkexec;
@@ -699,7 +769,6 @@ function checkWindowsProxyPolicy() {
 function applyWinInetOptions({ enable, server, bypass, autoDetect, pacUrl }) {
   if (process.platform !== "win32") return true;
   const flags = (enable ? 0x03 : 0x01) | (autoDetect ? 0x08 : 0) | (pacUrl ? 0x04 : 0);
-  const esc = (s) => String(s || "").replace(/'/g, "''");
   const ps = `
 $ErrorActionPreference = 'Stop'
 $src = @'
@@ -769,11 +838,14 @@ public static class AetherWinInet {
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
-[AetherWinInet]::Apply(${flags}, '${esc(server)}', '${esc(bypass)}', '${esc(pacUrl)}')
+[AetherWinInet]::Apply(${flags}, [string]$env:AETHER_PS_SRV, [string]$env:AETHER_PS_BYP, [string]$env:AETHER_PS_PAC)
 `;
   try {
     execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps], {
-      windowsHide: true, timeout: 15000, stdio: ["ignore", "pipe", "pipe"],
+      windowsHide: true,
+      timeout: 15000,
+      stdio: ["ignore", "pipe", "pipe"],
+      env: { ...process.env, AETHER_PS_SRV: String(server || ""), AETHER_PS_BYP: String(bypass || ""), AETHER_PS_PAC: String(pacUrl || "") },
     });
     return true;
   } catch (e) {
@@ -784,7 +856,6 @@ Add-Type -TypeDefinition $src -Language CSharp
 
 function applyWinInetOptionsAsync({ enable, server = "", bypass = "", autoDetect = false, pacUrl = "" }) {
   if (process.platform !== "win32") return Promise.resolve(true);
-  const esc = (s) => String(s || "").replace(/'/g, "''");
   const flags = 1 | (enable ? 2 : 0) | (pacUrl ? 4 : 0) | (autoDetect ? 8 : 0);
   const ps = `
 $src = @'
@@ -807,9 +878,9 @@ public static class AetherWinInet {
   [DllImport("wininet.dll", SetLastError = true, CharSet = CharSet.Unicode)]
   static extern bool InternetSetOptionW(IntPtr hInternet, int dwOption, IntPtr lpBuffer, int dwBufferLength);
   public static void Apply(int flags, string server, string bypass, string pacUrl) {
-    IntPtr pServer = Marshal.StringToHGlobalUni(server);
-    IntPtr pBypass = Marshal.StringToHGlobalUni(bypass);
-    IntPtr pPac = Marshal.StringToHGlobalUni(pacUrl);
+    IntPtr pServer = Marshal.StringToHGlobalUni(server ?? "");
+    IntPtr pBypass = Marshal.StringToHGlobalUni(bypass ?? "");
+    IntPtr pPac = Marshal.StringToHGlobalUni(pacUrl ?? "");
     int optSize = Marshal.SizeOf(typeof(INTERNET_PER_CONNECTION_OPTION));
     IntPtr optsPtr = Marshal.AllocHGlobal(optSize * 4);
     try {
@@ -839,13 +910,17 @@ public static class AetherWinInet {
 }
 '@
 Add-Type -TypeDefinition $src -Language CSharp
-[AetherWinInet]::Apply(${flags}, '${esc(server)}', '${esc(bypass)}', '${esc(pacUrl)}')
+[AetherWinInet]::Apply(${flags}, [string]$env:AETHER_PS_SRV, [string]$env:AETHER_PS_BYP, [string]$env:AETHER_PS_PAC)
 `;
   return new Promise((resolve) => {
     execFile(
       "powershell.exe",
       ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-Command", ps],
-      { windowsHide: true, timeout: 15000 },
+      {
+        windowsHide: true,
+        timeout: 15000,
+        env: { ...process.env, AETHER_PS_SRV: String(server || ""), AETHER_PS_BYP: String(bypass || ""), AETHER_PS_PAC: String(pacUrl || "") },
+      },
       (err, _stdout, stderr) => {
         if (err) {
           pushLog("proxy", `WinINet guncelleme uyarisi: ${stripAnsi(stderr || err.message).slice(0, 180)}`);
@@ -919,7 +994,11 @@ const LINUX_NO_PROXY_KEYS = ["no_proxy", "NO_PROXY"];
 function isOurProxyStr(val) {
   const s = String(val || "").trim();
   if (!s) return false;
-  return s.includes(`127.0.0.1:${LOCAL_PORT}`) || s.includes(`127.0.0.1 ${LOCAL_PORT}`);
+  const eff = effectiveLocalPort();
+  for (const p of [LOCAL_PORT, eff]) {
+    if (s.includes(`127.0.0.1:${p}`) || s.includes(`127.0.0.1 ${p}`)) return true;
+  }
+  return false;
 }
 
 function unquoteGsettings(v) {
@@ -927,7 +1006,8 @@ function unquoteGsettings(v) {
 }
 
 function isOurGnomeHostPort(host, port) {
-  return unquoteGsettings(host) === "127.0.0.1" && String(port || "").trim() === String(LOCAL_PORT);
+  const p = String(port || "").trim();
+  return unquoteGsettings(host) === "127.0.0.1" && (p === String(LOCAL_PORT) || p === String(effectiveLocalPort()));
 }
 
 function findPoisonedSystemdKeys(envOutput) {
@@ -1247,10 +1327,19 @@ function clearSystemProxy() {
   proxyArmed = false;
 }
 
+async function reloadKdeProxyAsync() {
+  await Promise.all([
+    tryExecAsync("dbus-send", ["--session", "--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]),
+    tryExecAsync("dbus-send", ["--session", "--type=method_call", "--dest=org.kde.kded6", "/kded", "org.kde.kded6.reloadConfiguration"]),
+    tryExecAsync("dbus-send", ["--session", "--type=method_call", "--dest=org.kde.kded5", "/kded", "org.kde.kded5.reloadConfiguration"]),
+  ]);
+}
+
 async function applySystemProxyAsync() {
   if (proxyArmed) return;
   proxyNote = "";
-  const local = `127.0.0.1:${LOCAL_PORT}`;
+  const port = effectiveLocalPort();
+  const local = `127.0.0.1:${port}`;
   if (process.platform === "win32") {
     snapshotSystemProxy();
     const proxySpec = local;
@@ -1279,7 +1368,7 @@ async function applySystemProxyAsync() {
     await Promise.all([
       ...["http", "https", "ftp", "socks"].flatMap((k) => [
         gs(`org.gnome.system.proxy.${k}`, "host", "127.0.0.1"),
-        gs(`org.gnome.system.proxy.${k}`, "port", String(LOCAL_PORT)),
+        gs(`org.gnome.system.proxy.${k}`, "port", String(port)),
       ]),
       gs("org.gnome.system.proxy", "ignore-hosts", "['localhost', '127.0.0.0/8', '::1', '10.0.0.0/8', '172.16.0.0/12', '192.168.0.0/16']"),
     ]);
@@ -1289,11 +1378,11 @@ async function applySystemProxyAsync() {
   let kdeVer = "";
   for (const v of kdeWriteOrder()) {
     const kw = (key, value) => tryExecAsync(`kwriteconfig${v}`, ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", key, value]);
-    if ((await kw("httpProxy", `http://127.0.0.1:${LOCAL_PORT}`)) !== null) {
+    if ((await kw("httpProxy", `http://127.0.0.1:${port}`)) !== null) {
       await Promise.all([
-        kw("httpsProxy", `http://127.0.0.1:${LOCAL_PORT}`),
-        kw("ftpProxy", `http://127.0.0.1:${LOCAL_PORT}`),
-        kw("socksProxy", `socks://127.0.0.1:${LOCAL_PORT}`),
+        kw("httpsProxy", `http://127.0.0.1:${port}`),
+        kw("ftpProxy", `http://127.0.0.1:${port}`),
+        kw("socksProxy", `socks://127.0.0.1:${port}`),
         kw("NoProxyFor", LINUX_NO_PROXY),
         kw("ReversedException", "false"),
       ]);
@@ -1303,13 +1392,10 @@ async function applySystemProxyAsync() {
     }
   }
   if (kdeVer) {
-    await Promise.all([
-      tryExecAsync("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]),
-      tryExecAsync("qdbus6", ["org.kde.kded6", "/kded", "org.kde.kded6.loadModule", "proxyscout"]),
-    ]);
+    await reloadKdeProxyAsync();
   }
   proxyArmed = true;
-  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, gnome=${gnomeSet}, kde=${kdeVer || "false"})`);
+  pushLog("proxy", `Linux sistem proxy uygulandi (de=${de}, gnome=${gnomeSet}, kde=${kdeVer || "false"}, port=${port})`);
 }
 
 async function disableSystemProxyForTunAsync() {
@@ -1343,7 +1429,7 @@ async function disableSystemProxyForTunAsync() {
   if (kde6 === "1") tasks.push(tryExecAsync("kwriteconfig6", ["--file", "kioslaverc", "--group", "Proxy Settings", "--key", "ProxyType", "0"]));
   await Promise.all(tasks);
   if (kde5 === "1" || kde6 === "1") {
-    await tryExecAsync("dbus-send", ["--type=signal", "/KIO/Scheduler", "org.kde.KIO.Scheduler.reparseSlaveConfiguration", "string:"]);
+    await reloadKdeProxyAsync();
   }
   proxyArmed = true;
   pushLog("proxy", "TUN modu icin mevcut Linux proxy gecici olarak kapatildi");
@@ -1513,9 +1599,15 @@ function detectUplink() {
 // TLS: ag SSL denetimi (MITM) tespiti
 // ---------------------------------------------------------------------------
 
-function openTls(host, port, uplink, cb, servername) {
+function openTls(host, port, uplink, cb, servername, { verifyTls = false } = {}) {
   const done = (rawSocket) => {
-    const opts = { host, port, servername: servername || host, rejectUnauthorized: false, ALPNProtocols: ["http/1.1"] };
+    const opts = {
+      host,
+      port,
+      servername: servername || host,
+      rejectUnauthorized: Boolean(verifyTls),
+      ALPNProtocols: ["http/1.1"],
+    };
     if (rawSocket) opts.socket = rawSocket;
     cb(null, tls.connect(opts));
   };
@@ -1579,6 +1671,11 @@ function recordNetwork(host, socket) {
 }
 
 function probeNetwork(host, servername, port = 443, seq = null) {
+  const key = `${servername || host}:${port}`;
+  const cached = netProbeCache.get(key);
+  if (cached && Date.now() - cached.at < 30000) {
+    return Promise.resolve(cached.value);
+  }
   return new Promise((resolve) => {
     openTls(host, port, detectUplink(), (err, socket) => {
       if (err) return resolve(null);
@@ -1590,11 +1687,12 @@ function probeNetwork(host, servername, port = 443, seq = null) {
           return resolve(null);
         }
         const n = recordNetwork(servername || host, socket);
+        netProbeCache.set(key, { at: Date.now(), value: n });
         socket.end();
         resolve(n);
       });
       socket.on("error", () => { clearTimeout(timer); resolve(null); });
-    }, servername);
+    }, servername, { verifyTls: false });
   });
 }
 
@@ -1609,38 +1707,53 @@ function fetchText(url, timeoutMs = 12000, hops = 0, { withMeta = false } = {}) 
     }
     if (u.protocol !== "https:") return reject(new Error("abonelik linki https:// olmali"));
     const port = Number(u.port) || 443;
-    // VPN bagliysa (ve TUN degilse) abonelik yenilemesini yerel proxy ustunden gecir ki engelli agda da calissin.
-    const uplink = (child && !tunActive) ? { server: "127.0.0.1", server_port: LOCAL_PORT } : detectUplink();
-    const viaLocalVpn = Boolean(child && !tunActive);
+    const viaLocalProxy = Boolean(child && !tunActive);
+    const viaTunnel = Boolean(child);
+    // TUN aktifken kurum proxy'sine degil dogrudan TUN uzerinden git;
+    // Proxy VPN aktifken yerel proxy uzerinden git; her iki VPN modunda tam TLS dogrulamasi zorunlu!
+    const uplink = viaLocalProxy
+      ? { server: "127.0.0.1", server_port: effectiveLocalPort() }
+      : (tunActive ? null : detectUplink());
     openTls(u.hostname, port, uplink, (err, socket) => {
       if (err) return reject(err);
+      let aborted = false;
       const req = http.request({
         host: u.hostname, port, path: `${u.pathname}${u.search}`, method: "GET",
         createConnection: () => socket,
         headers: { Host: u.host, "User-Agent": `AetherClient/${app.getVersion()}`, Accept: "application/json, text/plain, */*", Connection: "close" },
         timeout: timeoutMs,
       }, (res) => {
-        if (!viaLocalVpn) recordNetwork(u.hostname, socket);
+        if (!viaTunnel && hops === 0) recordNetwork(u.hostname, socket);
         const loc = res.headers.location;
         if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
           res.resume();
           return fetchText(new URL(loc, url).href, timeoutMs, hops + 1, { withMeta }).then(resolve, reject);
         }
         let body = "";
+        let totalBytes = 0;
         res.setEncoding("utf8");
         res.on("data", (c) => {
+          totalBytes += Buffer.byteLength(c, "utf8");
+          if (totalBytes > 2000000) {
+            aborted = true;
+            req.destroy(new Error("yanit cok buyuk"));
+            return;
+          }
           body += c;
-          if (body.length > 2000000) req.destroy(new Error("yanit cok buyuk"));
         });
         res.on("end", () => {
+          if (aborted) return;
           if (res.statusCode !== 200) return reject(new Error(body.trim().slice(0, 120) || `HTTP ${res.statusCode}`));
           resolve(withMeta ? { body, headers: res.headers || {} } : body);
         });
       });
       req.on("error", reject);
-      req.on("timeout", () => req.destroy(new Error("zaman asimi")));
+      req.on("timeout", () => {
+        aborted = true;
+        req.destroy(new Error("zaman asimi"));
+      });
       req.end();
-    });
+    }, u.hostname, { verifyTls: viaTunnel });
   });
 }
 
@@ -1665,22 +1778,92 @@ function subscriptionCandidates(url) {
   return list;
 }
 
+function decodeHeaderB64(val) {
+  const s = String(val || "").trim();
+  if (!s) return "";
+  try {
+    return Buffer.from(s, "base64").toString("utf8").trim();
+  } catch {
+    return "";
+  }
+}
+
+function getHeaderCI(headers, name) {
+  if (!headers || typeof headers !== "object") return "";
+  const want = name.toLowerCase();
+  if (headers[want] !== undefined) return String(headers[want] || "");
+  for (const [k, v] of Object.entries(headers)) {
+    if (k.toLowerCase() === want) return String(v || "");
+  }
+  return "";
+}
+
 function extractSubInfo(headers, body) {
-  const fromHeader = parseSubUserinfo(headers && headers["subscription-userinfo"]);
-  if (fromHeader) return fromHeader;
+  const base = parseSubUserinfo(getHeaderCI(headers, "subscription-userinfo"));
+  let info = base ? { ...base } : null;
+
+  const ensure = () => {
+    if (!info) info = { upload: 0, download: 0, total: 0, expire: 0 };
+    return info;
+  };
+
+  const spdHdr = Number(getHeaderCI(headers, "x-aether-speedlimit"));
+  if (Number.isFinite(spdHdr) && spdHdr > 0) ensure().speedLimitMbps = Math.round(spdHdr);
+  const warpHdr = getHeaderCI(headers, "x-aether-warp").trim().toLowerCase();
+  if (warpHdr === "domains" || warpHdr === "all" || warpHdr === "cloudflare") ensure().warpMode = warpHdr;
+  const userHdr = decodeHeaderB64(getHeaderCI(headers, "x-aether-user"));
+  if (userHdr) ensure().userName = userHdr;
+  const noticeHdr = decodeHeaderB64(getHeaderCI(headers, "x-aether-notice"));
+  if (noticeHdr) ensure().notice = noticeHdr;
+  const statusHdr = getHeaderCI(headers, "x-aether-status").trim().toLowerCase();
+  if (statusHdr) ensure().status = statusHdr;
+  const resetHdr = (getHeaderCI(headers, "x-aether-quota-reset") || getHeaderCI(headers, "x-aether-quotareset")).trim().toLowerCase();
+  if (resetHdr && resetHdr !== "none") ensure().quotaReset = resetHdr;
+
   try {
     const j = JSON.parse(String(body || ""));
-    if (j && typeof j === "object" && (j.quotaGb !== undefined || j.usedBytes !== undefined || j.expiry !== undefined)) {
-      const expire = j.expiry ? Math.floor(Date.parse(`${j.expiry}T23:59:59+03:00`) / 1000) : 0;
-      return {
-        upload: 0,
-        download: Math.max(0, Number(j.usedBytes) || 0),
-        total: Math.max(0, (Number(j.quotaGb) || 0) * 1024 * 1024 * 1024),
-        expire: Number.isFinite(expire) && expire > 0 ? expire : 0,
-      };
+    if (j && typeof j === "object") {
+      const hasQuota = j.quotaGb !== undefined || j.usedBytes !== undefined || j.expiry !== undefined;
+      if (hasQuota) {
+        const dst = ensure();
+        if (!base) {
+          const expire = j.expiry ? Math.floor(Date.parse(`${j.expiry}T23:59:59+03:00`) / 1000) : 0;
+          dst.upload = 0;
+          dst.download = Math.max(0, Number(j.usedBytes) || 0);
+          dst.total = Math.max(0, (Number(j.quotaGb) || 0) * 1024 * 1024 * 1024);
+          dst.expire = Number.isFinite(expire) && expire > 0 ? expire : 0;
+        }
+      }
+      const spdJ = Number(j.speedLimitMbps);
+      if (Number.isFinite(spdJ) && spdJ > 0 && !ensure().speedLimitMbps) ensure().speedLimitMbps = Math.round(spdJ);
+      if (typeof j.warpMode === "string") {
+        const w = j.warpMode.trim().toLowerCase();
+        if ((w === "domains" || w === "all") && !(info && info.warpMode)) ensure().warpMode = w;
+      }
+      const userJ = typeof j.user === "string" ? j.user.trim() : (typeof j.userName === "string" ? j.userName.trim() : "");
+      if (userJ && !(info && info.userName)) ensure().userName = userJ;
+      if (typeof j.notice === "string" && j.notice.trim() && !(info && info.notice)) ensure().notice = j.notice.trim();
+      if (typeof j.status === "string" && j.status.trim() && !(info && info.status)) ensure().status = j.status.trim().toLowerCase();
+      if (typeof j.quotaReset === "string") {
+        const qr = j.quotaReset.trim().toLowerCase();
+        if (qr && qr !== "none" && !(info && info.quotaReset)) ensure().quotaReset = qr;
+      }
     }
   } catch { /* json degil */ }
-  return null;
+
+  if (!info) return null;
+  return {
+    upload: Math.max(0, Number(info.upload) || 0),
+    download: Math.max(0, Number(info.download) || 0),
+    total: Math.max(0, Number(info.total) || 0),
+    expire: Math.max(0, Number(info.expire) || 0),
+    speedLimitMbps: Math.max(0, Number(info.speedLimitMbps) || 0),
+    warpMode: info.warpMode || "",
+    userName: info.userName || "",
+    notice: info.notice || "",
+    status: info.status || "",
+    quotaReset: info.quotaReset || "",
+  };
 }
 
 async function pullSubscription() {
@@ -1693,10 +1876,19 @@ async function pullSubscription() {
       const remote = parseSubscription(res.body);
       const subInfo = extractSubInfo(res.headers, res.body);
       const fresh = loadStore();
+      if (!fresh.subscription) {
+        return { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network, subInfo: fresh.subInfo };
+      }
       fresh.profiles = remote.concat(fresh.profiles.filter((p) => p.source === "local"));
+      const validIds = new Set(fresh.profiles.map((p) => p.id));
+      fresh.favorites = (fresh.favorites || []).filter((id) => validIds.has(id));
+      if (fresh.selectedId && !validIds.has(fresh.selectedId)) {
+        fresh.selectedId = fresh.profiles[0] ? fresh.profiles[0].id : null;
+      }
       fresh.remoteAt = new Date().toISOString();
       fresh.subInfo = subInfo;
       saveStore(fresh);
+      updateTrayMenu();
       return { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network, subInfo: fresh.subInfo };
     } catch (e) {
       lastErr = e;
@@ -1958,6 +2150,10 @@ function stageExecForRoot(bin, mounts, label) {
     if (isMountNoExec(c, mounts)) continue;
     try {
       fs.mkdirSync(c, { recursive: true, mode: 0o700 });
+      const lst = fs.lstatSync(c);
+      if (!lst.isDirectory() || lst.isSymbolicLink() || (typeof process.getuid === "function" && lst.uid !== uid)) {
+        continue;
+      }
       fs.chmodSync(c, 0o700);
       dir = c;
       break;
@@ -2006,6 +2202,10 @@ function prepareRootCorePaths(bin, cfgPath) {
       if (needsRootStaging(c, mounts)) continue;
       try {
         fs.mkdirSync(c, { recursive: true, mode: 0o700 });
+        const lst = fs.lstatSync(c);
+        if (!lst.isDirectory() || lst.isSymbolicLink() || (typeof process.getuid === "function" && lst.uid !== uid)) {
+          continue;
+        }
         fs.chmodSync(c, 0o700);
         dir = c;
         break;
@@ -2059,12 +2259,12 @@ function allocateLoopbackPort() {
   });
 }
 
-function isPortFree(port) {
+function isPortFree(port, allowLan = false) {
   return new Promise((resolve) => {
     const srv = net.createServer();
     srv.unref();
     srv.once("error", () => resolve(false));
-    srv.listen(port, "127.0.0.1", () => srv.close(() => resolve(true)));
+    srv.listen(port, allowLan ? "0.0.0.0" : "127.0.0.1", () => srv.close(() => resolve(true)));
   });
 }
 
@@ -2072,9 +2272,10 @@ function probeOne(url, viaProxy = true) {
   return new Promise((resolve, reject) => {
     const started = Date.now();
     const u = new URL(url);
+    const port = effectiveLocalPort();
     const opts = viaProxy
       ? {
-        host: "127.0.0.1", port: LOCAL_PORT, path: url, method: "GET",
+        host: "127.0.0.1", port, path: url, method: "GET",
         headers: { Host: u.host, Connection: "close", "User-Agent": "Aether" }, timeout: 4500,
       }
       : {
@@ -2153,7 +2354,7 @@ function waitPort(port, ms, alive, proc = null) {
 
 async function waitForTunnel(proc, seq, isTun = false) {
   let last = new Error("tunel yok");
-  await waitPort(LOCAL_PORT, CORE_PORT_TIMEOUT_MS, () => child === proc && seq === connectSeq, proc);
+  await waitPort(effectiveLocalPort(), CORE_PORT_TIMEOUT_MS, () => child === proc && seq === connectSeq, proc);
   let proxyResult = null;
   for (let i = 0; i < 4; i++) {
     if (seq !== connectSeq) throw Object.assign(new Error("iptal edildi"), { cancelled: true });
@@ -2266,8 +2467,14 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
       xrayChild = null;
       if (!child) return;
       const errMsg = extractCoreError(xrayBuf) || `xray cikis ${code ?? signal ?? "?"}`;
-      stopCore().then(() => {
-        send("status", statusPayload({ lastError: explain(friendlyErr(errMsg)) }));
+      const st = loadStore().settings || DEFAULT_SETTINGS;
+      const ks = Boolean(st.killSwitch);
+      const wantReconnect = (st.autoReconnect !== false || ks) && Boolean(lastConnectArgs);
+      if (ks) killSwitchActive = true;
+      stopCore({ preserveKillSwitch: ks }).then(() => {
+        const msg = explain(friendlyErr(errMsg));
+        send("status", statusPayload({ lastError: msg }));
+        if (wantReconnect) scheduleAutoReconnect(msg, ks);
       });
     });
 
@@ -2275,7 +2482,8 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
       await waitPort(xrayPort, 7000, () => xrayChild === xproc && seq === connectSeq, xproc);
     } catch (e) {
       if (seq !== connectSeq) {
-        await stopCore();
+        if (xrayChild === xproc) xrayChild = null;
+        await terminateChild(xproc, false);
         throw Object.assign(new Error("iptal edildi"), { cancelled: true });
       }
       const errMsg = extractCoreError(xrayBuf);
@@ -2283,14 +2491,17 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
       throw new Error(errMsg ? explain(friendlyErr(errMsg)) : explain(friendlyErr(e)));
     }
     if (seq !== connectSeq) {
-      await stopCore();
+      if (xrayChild === xproc) xrayChild = null;
+      await terminateChild(xproc, false);
       throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     }
   }
 
-  if (!(await isPortFree(LOCAL_PORT))) {
+  const currentSettings = loadStore().settings || DEFAULT_SETTINGS;
+  const localPort = effectiveLocalPort();
+  if (!(await isPortFree(localPort, Boolean(currentSettings.allowLan)))) {
     await stopCore();
-    throw Object.assign(new Error(`Yerel proxy portu (${LOCAL_PORT}) başka bir uygulama tarafından kullanılıyor.`), { fatal: true });
+    throw Object.assign(new Error(`Yerel proxy portu (${localPort}) başka bir uygulama tarafından kullanılıyor.`), { fatal: true });
   }
 
   const ipv6Enabled = isTun ? isHostIpv6Enabled() : true;
@@ -2300,12 +2511,11 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   const apiPort = await allocateLoopbackPort().catch(() => 0);
   const apiSecret = apiPort ? crypto.randomBytes(12).toString("hex") : "";
   const realXbin = viaXray ? safeRealpath(xrayBinActual) : xrayBinActual;
-  const currentSettings = loadStore().settings || DEFAULT_SETTINGS;
   const cfg = buildCoreConfig(profile.outbound, {
     tun: isTun,
     insecure,
     uplink,
-    localPort: LOCAL_PORT,
+    localPort,
     xrayPort,
     xrayProcess: path.basename(realXbin),
     xrayPath: realXbin,
@@ -2407,13 +2617,23 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     if (xproc) terminateChild(xproc, false);
     try { fs.unlinkSync(pidPath()); } catch { /* yok */ }
     try { fs.unlinkSync(xrayPidPath()); } catch { /* yok */ }
-    clearSystemProxy();
+    const st = loadStore().settings || DEFAULT_SETTINGS;
+    const ks = unexpected && startupSettled && Boolean(st.killSwitch);
+    const wantReconnect = unexpected && startupSettled && (st.autoReconnect !== false || ks) && Boolean(lastConnectArgs);
+    if (ks) {
+      killSwitchActive = true;
+      // Proxy kapaliydiysa (TUN) bile tarayicilarin sizmasini onlemek icin olu yerel proxy'yi kurulu tut
+      applySystemProxyAsync().catch(() => {});
+    } else {
+      clearSystemProxy();
+    }
     // Baslangic asamasinda hata bildirimi try/catch tarafindan temizce yapilir; erken ham hata basma.
     if (!startupSettled) return;
     const lastError = unexpected
       ? explain(friendlyErr(rawErr || `cekirdek kapandi (${code ?? signal})`))
       : "";
     send("status", statusPayload({ lastError }));
+    if (wantReconnect) scheduleAutoReconnect(lastError, ks);
   });
 
   try {
@@ -2439,7 +2659,8 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
         if (cancelPoll) clearInterval(cancelPoll);
       }
       if (seq !== connectSeq || child !== proc) {
-        await stopCore();
+        if (child === proc) child = null;
+        await terminateChild(proc, isTun && usePkexec);
         throw Object.assign(new Error("iptal edildi"), { cancelled: true });
       }
       // Yetki alindi: kabuga cekirdegi baslatma komutunu gonder ve port zaman asimini SIMDI baslat.
@@ -2453,7 +2674,8 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
 
     const r = await waitForTunnel(proc, seq, isTun);
     if (seq !== connectSeq) {
-      await stopCore();
+      if (child === proc) child = null;
+      await terminateChild(proc, isTun && usePkexec);
       throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     }
     if (child !== proc) {
@@ -2461,6 +2683,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
       throw new Error(explain(friendlyErr(rawErr || "cekirdek kapandi")));
     }
     startupSettled = true;
+    killSwitchActive = false;
     lastExitIp = r.ip;
     lastLatencyMs = r.ms;
     startTrafficMonitor(apiPort, apiSecret, proc);
@@ -2476,11 +2699,13 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   } catch (e) {
     startupSettled = true;
     if (e && e.cancelled) {
-      await stopCore();
+      if (child === proc) child = null;
+      await terminateChild(proc, isTun && usePkexec);
       throw e;
     }
     if (seq !== connectSeq) {
-      await stopCore();
+      if (child === proc) child = null;
+      await terminateChild(proc, isTun && usePkexec);
       throw Object.assign(new Error("iptal edildi"), { cancelled: true });
     }
     const rawErr = extractCoreError(coreBuf) || extractCoreError(xrayBuf);
@@ -2496,8 +2721,39 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
   }
 }
 
+function scheduleAutoReconnect(initialErr, ks, attempt = 1) {
+  cancelAutoReconnect();
+  const maxTries = ks ? 5 : 3;
+  if (!lastConnectArgs || attempt > maxTries || quitting) {
+    send("status", statusPayload({ lastError: initialErr, connectingNote: "" }));
+    return;
+  }
+  const delayMs = (ks ? 1500 : 2500) * attempt;
+  pushLog("watchdog", `otomatik yeniden baglanti denemesi ${attempt}/${maxTries} (${delayMs}ms)`);
+  send("status", statusPayload({
+    lastError: initialErr,
+    connectingNote: `Yeniden bağlanıyor… (${attempt}/${maxTries})`,
+  }));
+  reconnectTimer = setTimeout(async () => {
+    reconnectTimer = null;
+    if (quitting || child || !lastConnectArgs) return;
+    try {
+      await startCore(lastConnectArgs.id, lastConnectArgs.transport);
+    } catch (e) {
+      if (e && (e.cancelled || String(e.message || "").includes("iptal"))) return;
+      scheduleAutoReconnect((e && e.message) || initialErr, ks, attempt + 1);
+    }
+  }, delayMs);
+}
+
 async function startCore(id, transport) {
-  if (child || xrayChild) await stopCore();
+  cancelAutoReconnect();
+  lastConnectArgs = { id, transport: typeof transport === "string" ? transport : "auto" };
+  return runSerialized(() => startCoreImpl(id, typeof transport === "string" ? transport : "auto"));
+}
+
+async function startCoreImpl(id, transport) {
+  if (child || xrayChild) await stopCore({ preserveKillSwitch: killSwitchActive });
   const seq = ++connectSeq;
   const store = loadStore();
   const bin = corePath();
@@ -2631,18 +2887,27 @@ function createWindow() {
       send("vlist-error", { message: startupVlistErr });
       startupVlistErr = null;
     }
-    if (autoConnectOnLaunch && isElevated()) {
-      const s = loadStore();
+    const s = loadStore();
+    const wantAuto = (autoConnectOnLaunch && isElevated())
+      || (Boolean(s.settings && s.settings.autoConnect) && (!s.tunMode || isElevated()));
+    if (wantAuto) {
       const target = (s.selectedId && s.profiles.some((p) => p.id === s.selectedId) && s.selectedId)
         || (s.profiles[0] && s.profiles[0].id);
       if (target) {
-        startCore(target, s.selectedProto || "auto").catch((e) => {
+        startCore(target, s.autoNode !== false ? "auto" : "exact").catch((e) => {
           send("status", statusPayload({ lastError: e.message || String(e), connectingNote: "" }));
         });
       }
     }
   });
-  win.on("close", () => stopCoreSync());
+  win.on("close", (e) => {
+    if (!quitting && child && tray) {
+      e.preventDefault();
+      win.hide();
+      return;
+    }
+    stopCoreSync();
+  });
   win.on("session-end", () => shutdownAllSync());
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (e) => e.preventDefault());
@@ -2650,12 +2915,58 @@ function createWindow() {
 
 function updateTrayMenu() {
   if (!tray) return;
-  const en = loadStore().locale === "en";
+  const store = loadStore();
+  const en = store.locale === "en";
+  const isUp = Boolean(child);
+  const statusLbl = isUp
+    ? (lastExitIp ? `${en ? "Connected" : "Bağlı"} · ${lastExitIp}` : (en ? "Connected" : "Bağlı"))
+    : (killSwitchActive ? (en ? "Kill Switch Active" : "Kill Switch Aktif") : (en ? "Disconnected" : "Bağlı değil"));
+  const quickNodes = (store.profiles || []).slice(0, 6).map((p) => ({
+    label: `${p.id === activeId && isUp ? "✓ " : ""}${String(p.name || "").slice(0, 34)}`,
+    click: () => {
+      const s = loadStore();
+      s.autoNode = false;
+      s.selectedId = p.id;
+      saveStore(s);
+      startCore(p.id, "exact").catch((e) => {
+        send("status", statusPayload({ lastError: e.message || String(e) }));
+      });
+    },
+  }));
+  const targetId = (store.selectedId && store.profiles.some((p) => p.id === store.selectedId) && store.selectedId)
+    || (store.profiles[0] && store.profiles[0].id);
+  tray.setToolTip(`Aether — ${statusLbl}`);
   tray.setContextMenu(Menu.buildFromTemplate([
-    { label: child ? (en ? "Connected" : "Bağlı") : (en ? "Disconnected" : "Bağlı değil"), enabled: false },
-    { label: en ? "Show" : "Göster", click: () => { if (win) { win.show(); win.focus(); } } },
-    { label: en ? "Disconnect" : "Bağlantıyı kes", enabled: Boolean(child), click: () => { stopCore(); } },
+    { label: statusLbl, enabled: false },
+    {
+      label: isUp ? (en ? "Disconnect" : "Bağlantıyı Kes") : (en ? "Connect" : "Bağlan"),
+      enabled: isUp || Boolean(targetId),
+      click: () => {
+        if (isUp) stopCore();
+        else if (targetId) {
+          startCore(targetId, store.autoNode !== false ? "auto" : "exact").catch((e) => {
+            send("status", statusPayload({ lastError: e.message || String(e) }));
+          });
+        }
+      },
+    },
+    {
+      label: store.tunMode ? (en ? "Mode: Full VPN (TUN)" : "Mod: Tam VPN (TUN)") : (en ? "Mode: System Proxy" : "Mod: Sistem Proxy"),
+      click: async () => {
+        const s = loadStore();
+        s.tunMode = !s.tunMode;
+        saveStore(s);
+        send("status", statusPayload());
+        if (isUp && activeId) {
+          startCore(activeId, s.autoNode !== false ? "auto" : "exact").catch((e) => {
+            send("status", statusPayload({ lastError: e.message || String(e) }));
+          });
+        }
+      },
+    },
+    ...(quickNodes.length ? [{ label: en ? "Quick Nodes" : "Hızlı Sunucular", submenu: quickNodes }] : []),
     { type: "separator" },
+    { label: en ? "Show Window" : "Pencereyi Göster", click: () => { if (win) { win.show(); win.focus(); } } },
     { label: en ? "Quit" : "Çıkış", click: () => { shutdownAllSync(); app.quit(); } },
   ]));
 }
@@ -2692,13 +3003,59 @@ app.on("second-instance", () => {
   }
 });
 
+function scheduleSubRefresh() {
+  if (subRefreshTimer) {
+    clearInterval(subRefreshTimer);
+    subRefreshTimer = null;
+  }
+  const s = loadStore();
+  const hrs = Number(s.settings && s.settings.subRefreshHours) || 0;
+  if (hrs <= 0 || !s.subscription) return;
+  subRefreshTimer = setInterval(() => {
+    const cur = loadStore();
+    if (!cur.subscription) return;
+    pullSubscription().then((r) => send("vlist", r)).catch(() => {});
+  }, hrs * 3600 * 1000);
+  if (subRefreshTimer.unref) subRefreshTimer.unref();
+}
+
+function applyLinuxAutostart(enable) {
+  if (process.platform !== "linux") return;
+  try {
+    const dir = path.join(app.getPath("home"), ".config", "autostart");
+    const file = path.join(dir, "aether-vpn.desktop");
+    if (enable) {
+      fs.mkdirSync(dir, { recursive: true });
+      const execPath = process.env.APPIMAGE || process.execPath;
+      const content = [
+        "[Desktop Entry]",
+        "Type=Application",
+        "Name=Aether VPN",
+        `Exec="${execPath}"`,
+        "X-GNOME-Autostart-enabled=true",
+        "Terminal=false",
+        "",
+      ].join("\n");
+      fs.writeFileSync(file, content, { encoding: "utf8", mode: 0o644 });
+    } else if (fs.existsSync(file)) {
+      fs.unlinkSync(file);
+    }
+  } catch (e) {
+    pushLog("autostart", `Linux autostart guncellenemedi: ${e.message}`);
+  }
+}
+
 app.whenReady().then(() => {
+  try {
+    session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
+  } catch { /* yoksay */ }
   killStale();
   try { clearSystemProxy(); } catch { /* yok */ }
   createWindow();
   createTray();
   const store = loadStore();
   saveStore(store);
+  scheduleSubRefresh();
   if (store.subscription) {
     pullSubscription()
       .then((r) => send("vlist", r))
@@ -2716,6 +3073,7 @@ try {
   powerMonitor.on("shutdown", shutdownAllSync);
   powerMonitor.on("resume", () => {
     // Uyku sonrasi ag degismis olabilir (okul <-> ev); eski MITM onbellegini temizle.
+    netProbeCache.clear();
     const store = loadStore();
     if (store.network) {
       store.network = null;
@@ -2726,10 +3084,15 @@ try {
 } catch { /* desteklenmiyor */ }
 process.on("SIGINT", () => { shutdownAllSync(); app.quit(); });
 process.on("SIGTERM", () => { shutdownAllSync(); app.quit(); });
+process.on("unhandledRejection", (reason) => {
+  const msg = reason && reason.message ? reason.message : String(reason);
+  pushLog("fatal", `unhandledRejection: ${msg}`);
+});
 process.on("uncaughtException", (e) => {
   console.error(e);
   pushLog("fatal", e.message || String(e));
   try { stopCoreSync(); } catch { /* yok */ }
+  process.exit(1);
 });
 
 // ---------------------------------------------------------------------------
@@ -2795,13 +3158,19 @@ ipcMain.handle("set-selection", (_e, selectedId, autoNode) => {
 
 ipcMain.handle("save-settings", (_e, next) => {
   const store = loadStore();
+  const prevAuto = Boolean(store.settings && store.settings.autostart);
   store.settings = normalizeSettings(Object.assign({}, store.settings, next || {}));
   saveStore(store);
-  try {
-    if (typeof app.setLoginItemSettings === "function" && (process.platform === "win32" || process.platform === "darwin")) {
-      app.setLoginItemSettings({ openAtLogin: Boolean(store.settings.autostart) });
-    }
-  } catch { /* yoksay */ }
+  if (Boolean(store.settings.autostart) !== prevAuto) {
+    try {
+      if (process.platform === "linux") {
+        applyLinuxAutostart(Boolean(store.settings.autostart));
+      } else if (typeof app.setLoginItemSettings === "function" && (process.platform === "win32" || process.platform === "darwin")) {
+        app.setLoginItemSettings({ openAtLogin: Boolean(store.settings.autostart) });
+      }
+    } catch { /* yoksay */ }
+  }
+  scheduleSubRefresh();
   return store.settings;
 });
 
@@ -2846,36 +3215,91 @@ ipcMain.handle("ping-one", async (_e, id) => {
 ipcMain.handle("ping-all", async () => {
   const store = loadStore();
   const list = store.profiles || [];
-  const results = await Promise.all(
-    list.map(async (p) => ({
-      profileId: p.id,
-      latencyMs: await tcpPingHost(p.outbound && p.outbound.server, p.outbound && p.outbound.server_port),
-    })),
-  );
+  const results = new Array(list.length);
+  let cursor = 0;
+  const workers = Array.from({ length: Math.min(8, Math.max(1, list.length)) }, async () => {
+    while (cursor < list.length) {
+      const i = cursor++;
+      const p = list[i];
+      results[i] = {
+        profileId: p.id,
+        latencyMs: await tcpPingHost(p.outbound && p.outbound.server, p.outbound && p.outbound.server_port),
+      };
+    }
+  });
+  await Promise.all(workers);
   return results;
 });
+
+function testIpv6Reachable(timeoutMs = 1800) {
+  return new Promise((resolve) => {
+    const sock = net.createConnection({ host: "2606:4700:4700::1111", port: 443 });
+    let done = false;
+    const finish = (ok) => {
+      if (done) return;
+      done = true;
+      try { sock.destroy(); } catch { /* yok */ }
+      resolve(ok);
+    };
+    sock.setTimeout(timeoutMs);
+    sock.once("connect", () => finish(true));
+    sock.once("timeout", () => finish(false));
+    sock.once("error", () => finish(false));
+  });
+}
 
 ipcMain.handle("run-diagnostics", async () => {
   const running = Boolean(child);
   const store = loadStore();
+  const en = store.locale === "en";
   const dnsPreset = (store.settings && store.settings.dnsPreset) || "cloudflare";
-  let dnsOk = false;
-  try {
-    await new Promise((res, rej) => dns.lookup("cloudflare.com", { family: 4 }, (err) => (err ? rej(err) : res())));
-    dnsOk = true;
-  } catch {
-    dnsOk = false;
+  const ipv6Enabled = Boolean(store.settings && store.settings.ipv6Enabled);
+
+  const [tunnelRes, dnsOk, ipv6Leak] = await Promise.all([
+    running
+      ? probeViaProxy().catch(() => null)
+      : probeDirect().catch(() => null),
+    dns.promises.resolve4("cloudflare.com").then(() => true).catch(() =>
+      new Promise((res) => dns.lookup("cloudflare.com", { family: 4 }, (err) => res(!err)))),
+    running && !ipv6Enabled ? testIpv6Reachable(1800) : Promise.resolve(false),
+  ]);
+
+  const tunnelOk = running ? Boolean(tunnelRes && tunnelRes.ip) : false;
+  const exitIp = (tunnelRes && tunnelRes.ip) || lastExitIp || "";
+  const latencyMs = (tunnelRes && tunnelRes.ms) || lastLatencyMs || 0;
+  const dnsResolver = running
+    ? (dnsPreset === "system"
+      ? (en ? "System DNS" : "Sistem DNS")
+      : (tunActive ? `VPN TUN DNS (${dnsPreset})` : `Proxy DNS (${dnsPreset})`))
+    : (en ? "System DNS" : "Sistem DNS");
+
+  let summary;
+  if (!running) {
+    summary = en
+      ? `VPN disconnected. Direct IP: ${exitIp || "—"}.`
+      : `VPN bağlantısı kapalı. Doğrudan IP: ${exitIp || "—"}.`;
+  } else if (!tunnelOk) {
+    summary = en
+      ? "Tunnel is running but did not respond to live probe."
+      : "Tünel çalışıyor ancak canlı yoklamaya yanıt vermedi.";
+  } else if (ipv6Leak) {
+    summary = en
+      ? `Tunnel active (${exitIp}, ${latencyMs} ms) — IPv6 leak detected!`
+      : `Tünel aktif (${exitIp}, ${latencyMs} ms) — IPv6 sızıntısı tespit edildi!`;
+  } else {
+    summary = en
+      ? `Tunnel healthy (${tunActive ? "TUN" : "Proxy"}), exit IP ${exitIp} (${latencyMs} ms).`
+      : `Tünel sağlıklı (${tunActive ? "TUN" : "Proxy"}), çıkış IP ${exitIp} (${latencyMs} ms).`;
   }
+
   return {
-    tunnelOk: running,
-    exitIp: lastExitIp || "",
-    latencyMs: lastLatencyMs || 0,
+    tunnelOk,
+    exitIp,
+    latencyMs,
     dnsOk,
-    dnsResolver: dnsPreset,
-    ipv6Leak: false,
-    summary: running
-      ? `Tünel aktif (${tunActive ? "TUN" : "Proxy"}), çıkış IP ${lastExitIp || "—"}.`
-      : "VPN bağlantısı kapalı.",
+    dnsResolver,
+    ipv6Leak,
+    summary,
   };
 });
 
@@ -2941,7 +3365,14 @@ ipcMain.handle("clear-subscription", async () => {
   store.subInfo = null;
   store.remoteAt = null;
   store.profiles = store.profiles.filter((p) => p.source === "local");
+  const validIds = new Set(store.profiles.map((p) => p.id));
+  store.favorites = (store.favorites || []).filter((id) => validIds.has(id));
+  if (store.selectedId && !validIds.has(store.selectedId)) {
+    store.selectedId = store.profiles[0] ? store.profiles[0].id : null;
+  }
   saveStore(store);
+  scheduleSubRefresh();
+  send("status", statusPayload());
   return { profiles: store.profiles, subscription: "", subInfo: null };
 });
 
@@ -2962,7 +3393,7 @@ ipcMain.handle("launch-browser", () => {
   const exe = findBrowser();
   if (!exe) return { ok: false, error: "Chrome/Edge bulunamadı" };
   const args = [
-    `--proxy-server=http://127.0.0.1:${LOCAL_PORT}`,
+    `--proxy-server=http://127.0.0.1:${effectiveLocalPort()}`,
     `--user-data-dir=${dataPath("browser-profile")}`,
     "--no-first-run",
     "--no-default-browser-check",
@@ -2997,7 +3428,7 @@ ipcMain.handle("install-tun-service", async () => {
 });
 
 ipcMain.handle("relaunch-admin", async () => {
-  if (process.platform !== "win32") return false;
+  if (process.platform !== "win32" || isElevated()) return false;
   const prevStore = loadStore();
   const prevTunMode = Boolean(prevStore.tunMode);
   await stopCore();
@@ -3008,13 +3439,20 @@ ipcMain.handle("relaunch-admin", async () => {
     .slice(1)
     .filter((a) => !a.startsWith("--aether-data-dir=") && a !== "--aether-auto-connect");
   forwarded.push(`--aether-data-dir=${userDataDir}`, "--aether-auto-connect");
-  const argList = formatPowerShellArgList(forwarded);
-  const wd = path.dirname(process.execPath).replace(/'/g, "''");
-  const exe = process.execPath.replace(/'/g, "''");
-  const cmd = `Start-Process -FilePath '${exe}' -WorkingDirectory '${wd}' -Verb RunAs -ArgumentList ${argList}`;
+  // Pass dynamic paths/args via env vars to prevent PowerShell Unicode quote injection
+  const ps = "$a = ConvertFrom-Json $env:AETHER_RELAUNCH_ARGS; Start-Process -FilePath $env:AETHER_RELAUNCH_EXE -WorkingDirectory $env:AETHER_RELAUNCH_WD -Verb RunAs -ArgumentList $a";
   app.releaseSingleInstanceLock();
   try {
-    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", cmd], { windowsHide: true, timeout: 60000 });
+    execFileSync("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", ps], {
+      windowsHide: true,
+      timeout: 60000,
+      env: {
+        ...process.env,
+        AETHER_RELAUNCH_EXE: process.execPath,
+        AETHER_RELAUNCH_WD: path.dirname(process.execPath),
+        AETHER_RELAUNCH_ARGS: JSON.stringify(forwarded),
+      },
+    });
   } catch {
     const s = loadStore();
     s.tunMode = prevTunMode;

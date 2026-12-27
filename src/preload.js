@@ -27,15 +27,23 @@ contextBridge.exposeInMainWorld("aether", {
   installTunService: () => ipcRenderer.invoke("install-tun-service"),
   relaunchAdmin: () => ipcRenderer.invoke("relaunch-admin"),
   onStatus: (fn) => {
-    ipcRenderer.on("status", (_e, payload) => fn(payload));
+    const h = (_e, payload) => fn(payload);
+    ipcRenderer.on("status", h);
+    return () => ipcRenderer.removeListener("status", h);
   },
   onTraffic: (fn) => {
-    ipcRenderer.on("traffic", (_e, payload) => fn(payload));
+    const h = (_e, payload) => fn(payload);
+    ipcRenderer.on("traffic", h);
+    return () => ipcRenderer.removeListener("traffic", h);
   },
   onVlist: (fn) => {
-    ipcRenderer.on("vlist", (_e, payload) => fn(payload));
+    const h = (_e, payload) => fn(payload);
+    ipcRenderer.on("vlist", h);
+    return () => ipcRenderer.removeListener("vlist", h);
   },
   onVlistError: (fn) => {
-    ipcRenderer.on("vlist-error", (_e, payload) => fn(payload));
+    const h = (_e, payload) => fn(payload);
+    ipcRenderer.on("vlist-error", h);
+    return () => ipcRenderer.removeListener("vlist-error", h);
   },
 });

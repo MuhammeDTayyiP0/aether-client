@@ -85,6 +85,7 @@ fn truncate_label(s: &str, max_chars: usize) -> String {
     format!("{}…", prefix.trim_end())
 }
 
+#[allow(dead_code)]
 fn format_speed_down(down_bps: u64) -> Option<String> {
     if down_bps < 1024 {
         return None;
@@ -125,10 +126,6 @@ fn format_status_header(snap: &TraySnapshot, locale: &str) -> String {
     if !snap.exit_ip.trim().is_empty() {
         line.push_str(" · ");
         line.push_str(snap.exit_ip.trim());
-    }
-    if let Some(spd) = format_speed_down(snap.down_bps) {
-        line.push_str(" · ");
-        line.push_str(&spd);
     }
     line
 }

@@ -559,9 +559,14 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
 
   const { domains: customDomains, cidrs: customCidrs } = parseBypassEntries(st.bypassDomains || "");
   const customApps = parseBypassApps(st.bypassApps || "");
+  const mode = st.routingMode || "global";
+  const applyCustomBypass = mode === "smart_tr" || mode === "bypass";
+  const baseDirect = mode === "smart_tr"
+    ? SMART_TR_DOMAINS
+    : (mode === "bypass" ? DIRECT_DOMAINS : ["msftconnecttest.com", "msftncsi.com"]);
   const directSuffixes = Array.from(new Set([
-    ...(st.routingMode === "smart_tr" ? SMART_TR_DOMAINS : DIRECT_DOMAINS),
-    ...customDomains,
+    ...baseDirect,
+    ...(applyCustomBypass ? customDomains : []),
   ]));
   const ipv6Traffic = Boolean(st.ipv6Enabled);
   const dnsStrategy = ipv6Traffic ? "prefer_ipv4" : "ipv4_only";
@@ -572,7 +577,7 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     { ip_is_private: true, outbound: "direct" },
     { domain_suffix: directSuffixes, outbound: "direct" },
   ];
-  if (customCidrs.length) rules.push({ ip_cidr: customCidrs, outbound: "direct" });
+  if (applyCustomBypass && customCidrs.length) rules.push({ ip_cidr: customCidrs, outbound: "direct" });
   let findProcess = false;
   if (customApps.length) {
     findProcess = true;
@@ -618,7 +623,8 @@ function buildCoreConfig(outbound, { tun, insecure, uplink, localPort, xrayPort,
     cfg.route.rules.push({ network: "udp", port: 443, action: "reject" });
   }
   if (tun) {
-    const stack = "gvisor";
+    // Windows'ta Wintun + Guvenlik Duvari uyumu icin gvisor; Linux'ta daha yuksek TCP hizi icin mixed.
+    const stack = platform === "win32" ? "gvisor" : "mixed";
     const tunAddress = ipv6 === false
       ? ["198.18.0.1/30"]
       : ["198.18.0.1/30", "fdfe:dcba:9876::1/126"];

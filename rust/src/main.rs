@@ -63,10 +63,39 @@ fn install_signal_handlers() {
         libc::signal(libc::SIGINT, handle_unix_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGHUP, handle_unix_signal as *const () as libc::sighandler_t);
     }
+    // Wake the egui event loop even if the window is hidden to tray or minimized,
+    // and fall back to clearing system proxy directly if the GUI doesn't exit promptly.
+    let _ = std::thread::Builder::new()
+        .name("aether-sigwatch".into())
+        .spawn(|| {
+            while !SHUTDOWN_REQUESTED.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+            }
+            if let Some(lock) = ACTIVE_EGUI_CTX.get() {
+                if let Ok(g) = lock.lock() {
+                    if let Some(ctx) = g.as_ref() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        ctx.request_repaint();
+                    }
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(1500));
+            crate::sysproxy::clear_system_proxy();
+            std::process::exit(0);
+        });
 }
 
 #[cfg(not(unix))]
 fn install_signal_handlers() {}
+
+fn install_panic_cleanup_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        // Runs before abort even with panic = "abort": never leave system proxy stuck!
+        crate::sysproxy::clear_system_proxy();
+        prev(info);
+    }));
+}
 
 struct SingleInstanceGuard {
     #[cfg(unix)]
@@ -102,6 +131,17 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
 
     let _ = std::fs::create_dir_all(data_dir());
     let sock_path = data_path("aether.sock");
+    let update_restart = std::env::args().any(|a| a == "--update-restart");
+
+    if update_restart {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
+        while std::time::Instant::now() < deadline {
+            if UnixStream::connect(&sock_path).is_err() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(120));
+        }
+    }
 
     if let Ok(mut stream) = UnixStream::connect(&sock_path) {
         let _ = stream.write_all(b"SHOW\n");
@@ -213,6 +253,7 @@ fn main() -> eframe::Result {
     let Some(_instance_guard) = acquire_single_instance() else {
         return Ok(());
     };
+    install_panic_cleanup_hook();
     install_signal_handlers();
 
     let first = eframe::run_native(

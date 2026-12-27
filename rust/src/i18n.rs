@@ -215,6 +215,13 @@ pub struct Strings {
     pub session_duration: &'static str,
     pub disconnect_btn: &'static str,
     pub cancel_connect_btn: &'static str,
+    pub pkg_quota: &'static str,
+    pub pkg_speed: &'static str,
+    pub pkg_expiry: &'static str,
+    pub pkg_speed_unlimited: &'static str,
+    pub pkg_akk: &'static str,
+    pub pkg_reset_daily: &'static str,
+    pub pkg_reset_monthly: &'static str,
 }
 
 pub const TR: Strings = Strings {
@@ -410,6 +417,13 @@ pub const TR: Strings = Strings {
     session_duration: "Süre",
     disconnect_btn: "Bağlantıyı Kes",
     cancel_connect_btn: "İptal Et",
+    pkg_quota: "KOTA",
+    pkg_speed: "HIZ LİMİTİ",
+    pkg_expiry: "BİTİŞ",
+    pkg_speed_unlimited: "Limitsiz",
+    pkg_akk: "AKK",
+    pkg_reset_daily: "Günlük sıfırlanır",
+    pkg_reset_monthly: "Aylık sıfırlanır",
 };
 
 pub const EN: Strings = Strings {
@@ -605,6 +619,13 @@ pub const EN: Strings = Strings {
     session_duration: "Duration",
     disconnect_btn: "Disconnect",
     cancel_connect_btn: "Cancel",
+    pkg_quota: "QUOTA",
+    pkg_speed: "SPEED LIMIT",
+    pkg_expiry: "EXPIRY",
+    pkg_speed_unlimited: "Unlimited",
+    pkg_akk: "FUP",
+    pkg_reset_daily: "Resets daily",
+    pkg_reset_monthly: "Resets monthly",
 };
 
 pub fn strings(locale: &str) -> &'static Strings {

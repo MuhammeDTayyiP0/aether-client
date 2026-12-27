@@ -403,7 +403,8 @@ pub fn draw_qr_btn(ui: &mut Ui, id: Id, pal: &Palette, tip: &str) -> egui::Respo
     resp
 }
 
-/// Renders calm server-provided metadata pills (WARP mode, Speed Limit) and admin notice card.
+/// Renders calm server-provided metadata pills (WARP mode) and admin notice card.
+/// Speed limit is displayed directly inside the Package Summary Card above.
 pub fn draw_server_meta_badges(
     ui: &mut Ui,
     width: f32,
@@ -412,45 +413,34 @@ pub fn draw_server_meta_badges(
     t: &Strings,
 ) {
     let warp_label = match info.warp_mode.trim().to_ascii_lowercase().as_str() {
-        "domains" => Some(t.server_warp_domains),
+        "domains" | "cloudflare" => Some(t.server_warp_domains),
         "all" => Some(t.server_warp_all),
         _ => None,
     };
-    let has_speed = info.speed_limit_mbps > 0;
     let notice = info.notice.trim();
     let has_notice = !notice.is_empty();
 
-    if warp_label.is_none() && !has_speed && !has_notice {
+    if warp_label.is_none() && !has_notice {
         return;
     }
 
     let box_w = width.max(120.0);
 
-    if warp_label.is_some() || has_speed {
+    if let Some(lbl) = warp_label {
         ui.allocate_ui(Vec2::new(box_w, 0.0), |ui| {
             ui.set_width(box_w);
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
-
-                if let Some(lbl) = warp_label {
-                    let bg = with_alpha(pal.c1, if pal.light > 0.5 { 30 } else { 24 });
-                    let bd = with_alpha(pal.c1, if pal.light > 0.5 { 95 } else { 75 });
-                    let fg = if pal.light > 0.5 { pal.text } else { pal.c1 };
-                    meta_badge_pill(ui, lbl, Some(pal.c1), bg, bd, fg);
-                }
-
-                if has_speed {
-                    let lbl = format!("{}: {} Mbps", t.server_speed_limit, info.speed_limit_mbps);
-                    let bg = with_alpha(pal.warn, if pal.light > 0.5 { 26 } else { 22 });
-                    let bd = with_alpha(pal.warn, if pal.light > 0.5 { 88 } else { 72 });
-                    meta_badge_pill(ui, &lbl, None, bg, bd, pal.warn);
-                }
+                let bg = with_alpha(pal.c1, if pal.light > 0.5 { 30 } else { 24 });
+                let bd = with_alpha(pal.c1, if pal.light > 0.5 { 95 } else { 75 });
+                let fg = if pal.light > 0.5 { pal.text } else { pal.c1 };
+                meta_badge_pill(ui, lbl, Some(pal.c1), bg, bd, fg);
             });
         });
     }
 
     if has_notice {
-        if warp_label.is_some() || has_speed {
+        if warp_label.is_some() {
             ui.add_space(6.0);
         }
         let inner_w = (box_w - 24.0).max(90.0);
@@ -640,17 +630,20 @@ pub fn draw_settings_page(
             .show(ui, |ui| {
                 ui.set_width((card_w - 28.0).max(160.0));
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new(t.settings_apply_note)
-                            .font(font_reg(11.5))
-                            .color(pal.text),
-                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pill_btn(ui, t.reconnect_now_btn, pal.accent, pal.on_accent, None)
                             .clicked()
                         {
                             actions.push(PageAction::ReconnectNow);
                         }
+                        ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            ui.label(
+                                RichText::new(t.settings_apply_note)
+                                    .font(font_reg(11.5))
+                                    .color(pal.text),
+                            );
+                        });
                     });
                 });
             });
@@ -902,9 +895,13 @@ pub fn draw_settings_page(
                         || (te.has_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                     {
                         if let Ok(p) = state.port_input.trim().parse::<u16>() {
-                            if p >= 1024 && p != state.settings.local_port {
-                                state.settings.local_port = p;
-                                dirty = true;
+                            if p >= 1024 {
+                                if p != state.settings.local_port {
+                                    state.settings.local_port = p;
+                                    dirty = true;
+                                }
+                            } else {
+                                *state.port_input = state.settings.local_port.to_string();
                             }
                         } else {
                             *state.port_input = state.settings.local_port.to_string();

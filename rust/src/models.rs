@@ -63,6 +63,14 @@ pub struct SubInfo {
     pub status: String,
     #[serde(default)]
     pub quota_reset: String,
+    #[serde(default)]
+    pub plan: String,
+    #[serde(default)]
+    pub devices_used: u32,
+    #[serde(default)]
+    pub max_devices: u32,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -233,6 +241,10 @@ pub struct Store {
     pub network: Option<NetworkInfo>,
     #[serde(default)]
     pub settings: VpnSettings,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
 }
 
 fn default_locale() -> String { "tr".into() }
@@ -258,6 +270,8 @@ impl Default for Store {
             remote_at: None,
             network: None,
             settings: VpnSettings::default(),
+            device_id: String::new(),
+            mirrors: Vec::new(),
         }
     }
 }

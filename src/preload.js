@@ -16,6 +16,8 @@ contextBridge.exposeInMainWorld("aether", {
   disconnect: () => ipcRenderer.invoke("disconnect"),
   launchBrowser: () => ipcRenderer.invoke("launch-browser"),
   refreshVlist: () => ipcRenderer.invoke("refresh-vlist"),
+  refreshMeta: () => ipcRenderer.invoke("refresh-meta"),
+  redeemCoupon: (code) => ipcRenderer.invoke("redeem-coupon", code),
   pingAll: () => ipcRenderer.invoke("ping-all"),
   pingOne: (id) => ipcRenderer.invoke("ping-one", id),
   runDiagnostics: () => ipcRenderer.invoke("run-diagnostics"),

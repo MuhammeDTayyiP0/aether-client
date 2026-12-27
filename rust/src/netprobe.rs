@@ -16,8 +16,8 @@ use url::Url;
 use x509_parser::prelude::FromDer;
 
 use crate::links::{
-    is_reality, parse_aether_headers, parse_ip, parse_sub_userinfo, parse_subscription,
-    parse_subscription_meta,
+    is_reality, parse_aether_headers, parse_ip, parse_mirrors_list, parse_sub_userinfo,
+    parse_subscription, parse_subscription_meta,
 };
 use crate::models::{
     DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, SubInfo, UplinkProxy,
@@ -376,6 +376,7 @@ async fn read_http_response<R: AsyncRead + Unpin>(
     stream: &mut R,
     max_bytes: usize,
     max_wait: Duration,
+    is_head: bool,
 ) -> Result<Vec<u8>, String> {
     timeout(max_wait, async {
         let mut raw = Vec::with_capacity(4096);
@@ -401,6 +402,10 @@ async fn read_http_response<R: AsyncRead + Unpin>(
                 if let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                     let end = sep + 4;
                     header_end = Some(end);
+                    if is_head {
+                        raw.truncate(end);
+                        break;
+                    }
                     let head_str = String::from_utf8_lossy(&raw[..sep]);
                     for line in head_str.lines().skip(1) {
                         if let Some((k, v)) = line.split_once(':') {
@@ -438,19 +443,52 @@ async fn read_http_response<R: AsyncRead + Unpin>(
     .map_err(|_| "zaman asimi".to_string())?
 }
 
-pub struct HttpFetchResult {
-    pub body: String,
-    pub headers: HashMap<String, String>,
-    pub network: Option<NetworkInfo>,
+#[derive(Debug, Clone, Default)]
+pub struct DeviceHeaders {
+    pub device_id: String,
+    pub device_name: String,
+    pub client: String,
 }
 
-pub async fn fetch_https(
+impl DeviceHeaders {
+    fn to_pairs(&self) -> Vec<(String, String)> {
+        let mut out = Vec::with_capacity(3);
+        let clean = |s: &str| s.replace(['\r', '\n'], "").trim().to_string();
+        let id = clean(&self.device_id);
+        if !id.is_empty() {
+            out.push(("X-Aether-Device-Id".into(), id));
+        }
+        let name = clean(&self.device_name);
+        if !name.is_empty() {
+            out.push(("X-Aether-Device-Name".into(), name));
+        }
+        let client = clean(&self.client);
+        if !client.is_empty() {
+            out.push(("X-Aether-Client".into(), client));
+        }
+        out
+    }
+}
+
+struct RawHttpResponse {
+    status_code: u16,
+    body: String,
+    headers: HashMap<String, String>,
+    network: Option<NetworkInfo>,
+}
+
+async fn send_https_request(
+    method: &str,
     url_str: &str,
+    body_opt: Option<&str>,
+    extra_headers: &[(String, String)],
     uplink: Option<&UplinkProxy>,
     via_local_vpn: bool,
     skip_network_record: bool,
     version: &str,
-) -> Result<HttpFetchResult, String> {
+) -> Result<RawHttpResponse, String> {
+    let is_head = method.eq_ignore_ascii_case("HEAD");
+    let allow_redirect = method.eq_ignore_ascii_case("GET") || is_head;
     let mut current = url_str.to_string();
     for _hop in 0..=5 {
         let u = Url::parse(&current).map_err(|e| e.to_string())?;
@@ -477,14 +515,27 @@ pub async fn fetch_https(
         } else {
             open_probing_tls(&host, &host, port, uplink).await?
         };
-        let req = format!(
-            "GET {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: AetherClient/{version}\r\nAccept: application/json, text/plain, */*\r\nConnection: close\r\n\r\n"
+        let mut req = format!(
+            "{method} {path_q} HTTP/1.1\r\nHost: {host_hdr}\r\nUser-Agent: AetherClient/{version}\r\nAccept: application/json, text/plain, */*\r\n"
         );
+        for (k, v) in extra_headers {
+            if !k.is_empty() && !v.is_empty() {
+                req.push_str(&format!("{k}: {v}\r\n"));
+            }
+        }
+        if let Some(body) = body_opt {
+            req.push_str("Content-Type: application/json\r\n");
+            req.push_str(&format!("Content-Length: {}\r\n", body.len()));
+        }
+        req.push_str("Connection: close\r\n\r\n");
+        if let Some(body) = body_opt {
+            req.push_str(body);
+        }
         tls.write_all(req.as_bytes())
             .await
             .map_err(|e| format!("istek yazilamadi: {e}"))?;
 
-        let raw = read_http_response(&mut tls, 2_500_000, Duration::from_secs(12)).await?;
+        let raw = read_http_response(&mut tls, 2_500_000, Duration::from_secs(12), is_head).await?;
 
         let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
             return Err("gecersiz HTTP yaniti".into());
@@ -504,38 +555,35 @@ pub async fn fetch_https(
             }
         }
 
-        if (300..400).contains(&status_code) {
+        if allow_redirect && (300..400).contains(&status_code) {
             if let Some(loc) = headers.get("location") {
                 current = u.join(loc).map_err(|e| e.to_string())?.to_string();
                 continue;
             }
         }
 
-        let body_raw = &raw[sep + 4..];
-        let body_bytes = if headers
-            .get("transfer-encoding")
-            .map(|v| v.to_ascii_lowercase().contains("chunked"))
-            .unwrap_or(false)
-        {
-            decode_chunked(body_raw)
+        let body = if is_head {
+            String::new()
         } else {
-            body_raw.to_vec()
-        };
-        let body = String::from_utf8_lossy(&body_bytes).to_string();
-        if status_code != 200 {
-            let msg = body.trim().chars().take(120).collect::<String>();
-            return Err(if msg.is_empty() {
-                format!("HTTP {status_code}")
+            let body_raw = &raw[sep + 4..];
+            let body_bytes = if headers
+                .get("transfer-encoding")
+                .map(|v| v.to_ascii_lowercase().contains("chunked"))
+                .unwrap_or(false)
+            {
+                decode_chunked(body_raw)
             } else {
-                msg
-            });
-        }
+                body_raw.to_vec()
+            };
+            String::from_utf8_lossy(&body_bytes).to_string()
+        };
         let network = if !skip_network_record {
             cap.map(|c| chain_to_network_info(&host, c))
         } else {
             None
         };
-        return Ok(HttpFetchResult {
+        return Ok(RawHttpResponse {
+            status_code,
             body,
             headers,
             network,
@@ -544,14 +592,18 @@ pub async fn fetch_https(
     Err("cok fazla yonlendirme".into())
 }
 
-pub fn subscription_candidates(raw_url: &str) -> Result<Vec<String>, String> {
+pub fn subscription_candidates(
+    raw_url: &str,
+    extra_mirrors: &[String],
+    include_format_json: bool,
+) -> Result<Vec<String>, String> {
     let mut primary = Url::parse(raw_url).map_err(|e| e.to_string())?;
-    let pairs: Vec<(String, String)> = primary
-        .query_pairs()
-        .filter(|(k, _)| k != "format")
-        .map(|(k, v)| (k.into_owned(), v.into_owned()))
-        .collect();
-    {
+    if include_format_json {
+        let pairs: Vec<(String, String)> = primary
+            .query_pairs()
+            .filter(|(k, _)| k != "format")
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
         let mut qp = primary.query_pairs_mut();
         qp.clear();
         for (k, v) in pairs {
@@ -565,13 +617,27 @@ pub fn subscription_candidates(raw_url: &str) -> Result<Vec<String>, String> {
         || LEGACY_SERVERS
             .iter()
             .any(|l| l.eq_ignore_ascii_case(&host));
+
+    let mut mirror_hosts: Vec<String> = Vec::new();
     if is_own {
-        for mirror in SUB_MIRRORS {
-            if !mirror.eq_ignore_ascii_case(&host) {
-                let mut m = primary.clone();
-                if m.set_host(Some(mirror)).is_ok() {
-                    list.push(m.to_string());
-                }
+        for m in SUB_MIRRORS {
+            let ml = m.to_ascii_lowercase();
+            if ml != host && !mirror_hosts.contains(&ml) {
+                mirror_hosts.push(ml);
+            }
+        }
+    }
+    for m in parse_mirrors_list(extra_mirrors) {
+        if m != host && !mirror_hosts.contains(&m) {
+            mirror_hosts.push(m);
+        }
+    }
+    for mirror in mirror_hosts {
+        let mut m = primary.clone();
+        if m.set_host(Some(&mirror)).is_ok() {
+            let s = m.to_string();
+            if !list.contains(&s) {
+                list.push(s);
             }
         }
     }
@@ -622,6 +688,16 @@ pub fn extract_sub_info(headers: &HashMap<String, String>, body: &str) -> Option
         if !jm.quota_reset.is_empty() {
             info.quota_reset = jm.quota_reset;
         }
+        if !jm.plan.is_empty() {
+            info.plan = jm.plan;
+        }
+        if jm.devices_used > 0 || jm.max_devices > 0 {
+            info.devices_used = jm.devices_used;
+            info.max_devices = jm.max_devices;
+        }
+        if !jm.mirrors.is_empty() {
+            info.mirrors = jm.mirrors;
+        }
         has_any = true;
     }
 
@@ -636,6 +712,9 @@ pub fn extract_sub_info(headers: &HashMap<String, String>, body: &str) -> Option
                 | "x-aether-status"
                 | "x-aether-quota-reset"
                 | "x-aether-quotareset"
+                | "x-aether-plan"
+                | "x-aether-devices"
+                | "x-aether-mirrors"
         )
     });
     if has_aether_hdr {
@@ -650,21 +729,170 @@ pub fn extract_sub_info(headers: &HashMap<String, String>, body: &str) -> Option
     }
 }
 
+pub struct PullSubError {
+    pub message: String,
+    pub sub_info: Option<SubInfo>,
+    pub network: Option<NetworkInfo>,
+}
+
+fn extract_error_msg(status_code: u16, body: &str) -> String {
+    let trimmed = body.trim();
+    if trimmed.starts_with('{') {
+        if let Ok(v) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            if let Some(msg) = v.get("error").or_else(|| v.get("message")).and_then(|s| s.as_str()) {
+                let clean = msg.trim();
+                if !clean.is_empty() {
+                    return clean.chars().take(180).collect();
+                }
+            }
+        }
+    }
+    let msg: String = trimmed.chars().take(160).collect();
+    if msg.is_empty() {
+        format!("HTTP {status_code}")
+    } else {
+        msg
+    }
+}
+
 pub async fn pull_remote_subscription(
     sub_url: &str,
+    extra_mirrors: &[String],
+    dev_headers: &DeviceHeaders,
     uplink: Option<&UplinkProxy>,
     via_local_vpn: bool,
     skip_network_record: bool,
     version: &str,
-) -> Result<(Vec<Profile>, Option<SubInfo>, Option<NetworkInfo>), String> {
-    let candidates = subscription_candidates(sub_url)?;
+) -> Result<(Vec<Profile>, Option<SubInfo>, Option<NetworkInfo>), PullSubError> {
+    let candidates = subscription_candidates(sub_url, extra_mirrors, true).map_err(|e| PullSubError {
+        message: e,
+        sub_info: None,
+        network: None,
+    })?;
+    let hdr_pairs = dev_headers.to_pairs();
     let mut last_err = "abonelik alinamadi".to_string();
     for cand in candidates {
-        match fetch_https(&cand, uplink, via_local_vpn, skip_network_record, version).await {
-            Ok(res) => {
-                let profiles = parse_subscription(&res.body)?;
+        match send_https_request(
+            "GET",
+            &cand,
+            None,
+            &hdr_pairs,
+            uplink,
+            via_local_vpn,
+            skip_network_record,
+            version,
+        )
+        .await
+        {
+            Ok(res) if res.status_code == 200 => {
+                let profiles = parse_subscription(&res.body).map_err(|e| PullSubError {
+                    message: e,
+                    sub_info: extract_sub_info(&res.headers, &res.body),
+                    network: res.network.clone(),
+                })?;
                 let sub_info = extract_sub_info(&res.headers, &res.body);
                 return Ok((profiles, sub_info, res.network));
+            }
+            Ok(res) if res.status_code == 403 => {
+                let sub_info = extract_sub_info(&res.headers, &res.body);
+                let message = extract_error_msg(res.status_code, &res.body);
+                return Err(PullSubError {
+                    message,
+                    sub_info,
+                    network: res.network,
+                });
+            }
+            Ok(res) if res.status_code == 404 => {
+                return Err(PullSubError {
+                    message: extract_error_msg(res.status_code, &res.body),
+                    sub_info: None,
+                    network: res.network,
+                });
+            }
+            Ok(res) => {
+                last_err = extract_error_msg(res.status_code, &res.body);
+            }
+            Err(e) => last_err = e,
+        }
+    }
+    Err(PullSubError {
+        message: last_err,
+        sub_info: None,
+        network: None,
+    })
+}
+
+pub async fn head_subscription_meta(
+    sub_url: &str,
+    extra_mirrors: &[String],
+    dev_headers: &DeviceHeaders,
+    uplink: Option<&UplinkProxy>,
+    via_local_vpn: bool,
+    version: &str,
+) -> Option<SubInfo> {
+    let candidates = subscription_candidates(sub_url, extra_mirrors, false).ok()?;
+    let hdr_pairs = dev_headers.to_pairs();
+    for cand in candidates {
+        if let Ok(res) = send_https_request(
+            "HEAD",
+            &cand,
+            None,
+            &hdr_pairs,
+            uplink,
+            via_local_vpn,
+            true,
+            version,
+        )
+        .await
+        {
+            if res.status_code == 200 || res.status_code == 403 {
+                if let Some(info) = extract_sub_info(&res.headers, "") {
+                    return Some(info);
+                }
+            }
+            if res.status_code == 404 {
+                return None;
+            }
+        }
+    }
+    None
+}
+
+pub async fn post_redeem_coupon(
+    url_str: &str,
+    extra_mirrors: &[String],
+    body_json: &str,
+    dev_headers: &DeviceHeaders,
+    uplink: Option<&UplinkProxy>,
+    via_local_vpn: bool,
+    version: &str,
+) -> Result<serde_json::Value, String> {
+    let candidates = subscription_candidates(url_str, extra_mirrors, false)?;
+    let hdr_pairs = dev_headers.to_pairs();
+    let mut last_err = "Kupon uygulanamadı".to_string();
+    for cand in candidates {
+        match send_https_request(
+            "POST",
+            &cand,
+            Some(body_json),
+            &hdr_pairs,
+            uplink,
+            via_local_vpn,
+            true,
+            version,
+        )
+        .await
+        {
+            Ok(res) if (200..300).contains(&res.status_code) => {
+                let parsed: serde_json::Value = serde_json::from_str(&res.body)
+                    .unwrap_or_else(|_| serde_json::json!({ "ok": true }));
+                return Ok(parsed);
+            }
+            Ok(res) if (400..500).contains(&res.status_code) => {
+                return Err(extract_error_msg(res.status_code, &res.body));
+            }
+            Ok(res) => {
+                last_err = extract_error_msg(res.status_code, &res.body);
             }
             Err(e) => last_err = e,
         }
@@ -704,7 +932,7 @@ async fn probe_http_ip(url_str: &str, via_proxy: bool) -> Result<(String, u64), 
         .write_all(req.as_bytes())
         .await
         .map_err(|e| e.to_string())?;
-    let raw = read_http_response(&mut stream, 65_536, Duration::from_secs(4))
+    let raw = read_http_response(&mut stream, 65_536, Duration::from_secs(4), false)
         .await
         .map_err(|_| "tunel zaman asimi".to_string())?;
     let Some(sep) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
@@ -1076,7 +1304,7 @@ async fn fetch_json_endpoint(
                 "GET {path_q} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Aether\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
             );
             tls.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
-            read_http_response(&mut tls, 131_072, limit).await
+            read_http_response(&mut tls, 131_072, limit, false).await
         } else {
             let mut stream = if via_proxy {
                 TcpStream::connect(("127.0.0.1", proxy_port))
@@ -1096,7 +1324,7 @@ async fn fetch_json_endpoint(
                 "GET {target} HTTP/1.1\r\nHost: {host}\r\nUser-Agent: Aether\r\nAccept: application/json\r\nConnection: close\r\n\r\n"
             );
             stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
-            read_http_response(&mut stream, 131_072, limit).await
+            read_http_response(&mut stream, 131_072, limit, false).await
         }
     })
     .await

@@ -989,6 +989,53 @@ function formatPowerShellArgList(args) {
     .join(",");
 }
 
+function isCouponCode(raw) {
+  return /^AETH-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(String(raw || "").trim());
+}
+
+function parseDeepLink(raw) {
+  const s = String(raw || "").trim();
+  if (!/^aether:\/\//i.test(s)) return null;
+  try {
+    const u = new URL(s);
+    const host = (u.hostname || "").toLowerCase();
+    const rawPath = (u.pathname || "").replace(/^\/+/, "");
+    if (host === "sub") {
+      const target = safeDecode(rawPath).trim();
+      if (!target) return null;
+      return target;
+    }
+    if (host === "import") {
+      const qUrl = (u.searchParams.get("url") || "").trim();
+      if (qUrl) return qUrl;
+      const target = safeDecode(rawPath).trim();
+      if (target) return target;
+    }
+  } catch { /* fallback */ }
+  const m = /^aether:\/\/sub\/(.+)$/i.exec(s);
+  if (m && m[1]) return safeDecode(m[1]).trim() || null;
+  return null;
+}
+
+function parseDevicesHeader(raw) {
+  const m = /^\s*(\d+)\s*\/\s*(\d+)\s*$/.exec(String(raw || ""));
+  if (!m) return null;
+  return { devicesUsed: Number(m[1]) || 0, maxDevices: Number(m[2]) || 0 };
+}
+
+function parseMirrorsHeader(raw) {
+  const list = Array.isArray(raw) ? raw : String(raw || "").split(/[\s,;]+/);
+  const out = [];
+  for (const item of list) {
+    const h = String(item || "").trim().toLowerCase().replace(/^https?:\/\//, "").replace(/\/.*$/, "");
+    if (h && /^[a-z0-9.-]{1,253}$/.test(h) && h.includes(".") && !out.includes(h)) {
+      out.push(h);
+      if (out.length >= 10) break;
+    }
+  }
+  return out;
+}
+
 module.exports = {
   AD_BLOCK_DOMAINS,
   DIRECT_DOMAINS,
@@ -1004,6 +1051,7 @@ module.exports = {
   formatBypassCidrs,
   formatPowerShellArgList,
   hasLinkScheme,
+  isCouponCode,
   isMountNoExec,
   isReality,
   makeProfile,
@@ -1014,8 +1062,11 @@ module.exports = {
   normalizeSubscription,
   parseBypassApps,
   parseBypassEntries,
+  parseDeepLink,
+  parseDevicesHeader,
   parseIp,
   parseLink,
+  parseMirrorsHeader,
   parseProcMounts,
   parseSubUserinfo,
   parseSubscription,

@@ -16,12 +16,13 @@ use crate::drawer_panels::{
 };
 use crate::i18n::{mitm_desc, strings};
 use crate::links::{
-    has_link_scheme, make_profile, migrate_subscription_url, normalize_subscription, parse_link,
-    parse_subscription,
+    has_link_scheme, is_coupon_code, make_profile, migrate_subscription_url,
+    normalize_subscription, parse_deep_link, parse_link, parse_subscription,
 };
 use crate::models::{
     DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, StatusPayload, SubInfo,
-    Subscription, SystemProxyInfo, UpdateInfo, VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
+    Subscription, SystemProxyInfo, UpdateInfo, VlistPayload, VpnSettings, DEFAULT_SERVER,
+    LEGACY_SERVERS,
 };
 use crate::qr::{draw_qr_modal, profile_to_share_uri, QrModalAction};
 use crate::shader::{GpuShaders, SilkUniforms};
@@ -68,6 +69,8 @@ enum UiResult {
     UpdateChecked(Option<UpdateInfo>),
     UpdateApplied(Result<String, String>),
     ExtraSubRemoved(Vec<Profile>, Vec<Subscription>),
+    MetaRefreshDone(Option<VlistPayload>),
+    CouponDone(Result<(String, VlistPayload), String>),
 }
 
 pub struct AetherApp {
@@ -120,6 +123,11 @@ pub struct AetherApp {
     updating: bool,
     update_status: Option<(String, Instant)>,
     last_sub_refresh: Instant,
+    last_meta_refresh: Instant,
+    meta_refreshing: bool,
+    coupon_input: String,
+    coupon_busy: bool,
+    coupon_feedback: Option<(String, bool, Instant)>,
 
     // Navigation & UI state
     page: AppPage,
@@ -347,6 +355,11 @@ impl AetherApp {
             updating: false,
             update_status: None,
             last_sub_refresh: Instant::now(),
+            last_meta_refresh: Instant::now(),
+            meta_refreshing: false,
+            coupon_input: String::new(),
+            coupon_busy: false,
+            coupon_feedback: None,
             page: AppPage::Connect,
             server_filter: ServerFilter::All,
             focus_server_search: false,
@@ -680,11 +693,21 @@ impl AetherApp {
     }
 
     fn trigger_import(&mut self, ctx: &egui::Context) {
-        if self.importing {
+        let raw = self.import_text.trim().to_string();
+        self.trigger_import_raw(ctx, raw);
+    }
+
+    fn trigger_import_raw(&mut self, ctx: &egui::Context, input: String) {
+        let trimmed = input.trim();
+        if trimmed.is_empty() {
             return;
         }
-        let raw = self.import_text.trim().to_string();
-        if raw.is_empty() {
+        let raw = parse_deep_link(trimmed).unwrap_or_else(|| trimmed.to_string());
+        if is_coupon_code(&raw) {
+            self.trigger_redeem_coupon_code(ctx, raw);
+            return;
+        }
+        if self.importing {
             return;
         }
         self.clear_error();
@@ -815,6 +838,43 @@ impl AetherApp {
                 }
             };
             let _ = tx.send(UiResult::ImportDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_meta_refresh(&mut self, ctx: &egui::Context) {
+        if self.meta_refreshing || self.refreshing || self.subscription.is_empty() {
+            return;
+        }
+        self.meta_refreshing = true;
+        self.last_meta_refresh = Instant::now();
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.refresh_sub_metadata().await;
+            let _ = tx.send(UiResult::MetaRefreshDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_redeem_coupon(&mut self, ctx: &egui::Context) {
+        let code = self.coupon_input.trim().to_string();
+        self.trigger_redeem_coupon_code(ctx, code);
+    }
+
+    fn trigger_redeem_coupon_code(&mut self, ctx: &egui::Context, code: String) {
+        if self.coupon_busy || code.trim().is_empty() {
+            return;
+        }
+        self.clear_error();
+        self.coupon_busy = true;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.redeem_coupon(&code).await;
+            let _ = tx.send(UiResult::CouponDone(res));
             c.request_repaint();
         });
     }
@@ -1148,6 +1208,11 @@ impl AetherApp {
     }
 
     fn pump_events(&mut self, ctx: &egui::Context) {
+        for link in crate::take_pending_deep_links() {
+            self.page = AppPage::Servers;
+            self.trigger_import_raw(ctx, link);
+        }
+
         while let Ok(ev) = self.ev_rx.try_recv() {
             match ev {
                 AppEvent::Status(s) => self.apply_status(s),
@@ -1240,7 +1305,12 @@ impl AetherApp {
                         self.busy = false;
                         self.connecting_note.clear();
                         match res {
-                            Ok(st) => self.apply_status(st),
+                            Ok(st) => {
+                                self.apply_status(st);
+                                if !self.subscription.is_empty() {
+                                    self.trigger_meta_refresh(ctx);
+                                }
+                            }
                             Err(e) => {
                                 self.running = false;
                                 if !e.contains("iptal edildi") {
@@ -1263,7 +1333,12 @@ impl AetherApp {
                         self.busy = false;
                         self.connecting_note.clear();
                         match res {
-                            Ok(st) => self.apply_status(st),
+                            Ok(st) => {
+                                self.apply_status(st);
+                                if !self.subscription.is_empty() {
+                                    self.trigger_meta_refresh(ctx);
+                                }
+                            }
                             Err(e) => {
                                 self.set_error(&e);
                                 let st = self.mgr.status_payload(None, None);
@@ -1440,6 +1515,54 @@ impl AetherApp {
                     }
                     self.sync_tray();
                 }
+                UiResult::MetaRefreshDone(opt) => {
+                    self.meta_refreshing = false;
+                    if let Some(v) = opt {
+                        self.sub_info = v.sub_info;
+                    }
+                }
+                UiResult::CouponDone(res) => {
+                    self.coupon_busy = false;
+                    match res {
+                        Ok((msg, v)) => {
+                            self.profiles = v.profiles;
+                            self.sub_info = v.sub_info;
+                            self.remote_at = v.remote_at;
+                            if v.network.is_some() {
+                                self.network = v.network;
+                            }
+                            let latest = load_store();
+                            self.subscription = latest
+                                .subscription
+                                .as_ref()
+                                .map(|s| mask_subscription(&s.url))
+                                .unwrap_or_default();
+                            self.extra_subscriptions = latest.extra_subscriptions;
+                            self.last_sub_refresh = Instant::now();
+                            self.last_meta_refresh = Instant::now();
+                            self.coupon_input.clear();
+                            self.import_text.clear();
+                            self.import_open = false;
+                            if !self
+                                .selected_id
+                                .as_deref()
+                                .map(|id| self.profiles.iter().any(|p| p.id == id))
+                                .unwrap_or(false)
+                            {
+                                self.selected_id = self.profiles.first().map(|p| p.id.clone());
+                            }
+                            self.coupon_feedback =
+                                Some((msg, true, Instant::now() + Duration::from_secs(5)));
+                            self.save_ui_prefs();
+                            self.sync_tray();
+                        }
+                        Err(e) => {
+                            self.coupon_feedback =
+                                Some((e.clone(), false, Instant::now() + Duration::from_secs(6)));
+                            self.set_error(&e);
+                        }
+                    }
+                }
             }
         }
     }
@@ -1462,6 +1585,15 @@ impl AetherApp {
             if now.duration_since(self.last_sub_refresh) >= interval {
                 self.trigger_refresh(ctx);
             }
+        }
+
+        // Lightweight HEAD metadata sync every 5 minutes to keep plan/speed/status/devices fresh
+        if !self.meta_refreshing
+            && !self.refreshing
+            && !self.subscription.is_empty()
+            && now.duration_since(self.last_meta_refresh) >= Duration::from_secs(300)
+        {
+            self.trigger_meta_refresh(ctx);
         }
 
         if let Some(pos) = ctx.pointer_hover_pos() {
@@ -1575,6 +1707,14 @@ impl AetherApp {
             .unwrap_or(false)
         {
             self.update_status = None;
+        }
+        if self
+            .coupon_feedback
+            .as_ref()
+            .map(|(_, _, t)| now >= *t)
+            .unwrap_or(false)
+        {
+            self.coupon_feedback = None;
         }
     }
 
@@ -1811,7 +1951,14 @@ impl AetherApp {
                 let (quota_str, exp_str, pct, has_total) = format_quota_info(info, t);
                 let (speed_str, has_speed_limit) = format_speed_limit(info, t);
                 let user_name = info.user_name.trim();
-                let has_user = !user_name.is_empty();
+                let plan_name = info.plan.trim();
+                let header_line = match (user_name.is_empty(), plan_name.is_empty()) {
+                    (false, false) => format!("{user_name} · {plan_name}"),
+                    (false, true) => user_name.to_string(),
+                    (true, false) => plan_name.to_string(),
+                    (true, true) => String::new(),
+                };
+                let has_user = !header_line.is_empty();
                 let q_h = 44.0
                     + if has_user { 15.0 } else { 0.0 }
                     + if has_total { 11.0 } else { 0.0 };
@@ -1834,7 +1981,7 @@ impl AetherApp {
                     if has_user {
                         let ug = layout_single_line_ellipsis(
                             p,
-                            user_name,
+                            &header_line,
                             font_semi(10.4),
                             pal.text,
                             q_rect.width() - 18.0,
@@ -2031,6 +2178,32 @@ impl AetherApp {
                                 });
                             }
                         }
+                    });
+                ui.add_space(8.0);
+            }
+        }
+
+        // Smart Package Alert Banner (quota / expiry / suspended / device_limit / AKK)
+        if let Some(ref info) = self.sub_info {
+            if let Some((alert_msg, is_critical)) = compute_package_alert(info, t) {
+                let (bg, border, dot_col, txt_col) = if is_critical {
+                    (pal.err_bg, pal.err_border, pal.err, pal.text)
+                } else {
+                    (pal.card_bg, pal.warn_border, pal.warn, pal.text)
+                };
+                egui::Frame::NONE
+                    .fill(bg)
+                    .stroke(st(1.0, border))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(egui::Margin::symmetric(14, 7))
+                    .show(ui, |ui| {
+                        ui.set_width((width - 28.0).max(160.0));
+                        ui.horizontal(|ui| {
+                            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                            let (dot_r, _) = ui.allocate_exact_size(Vec2::splat(10.0), Sense::hover());
+                            ui.painter().circle_filled(dot_r.center(), 3.2, dot_col);
+                            ui.label(RichText::new(alert_msg).font(font_semi(11.4)).color(txt_col));
+                        });
                     });
                 ui.add_space(8.0);
             }
@@ -2747,15 +2920,55 @@ impl AetherApp {
                     p.rect_filled(card_rect, CornerRadius::same(12), pal.card_bg);
                     p.rect_stroke(card_rect, CornerRadius::same(12), st(1.0, pal.border), StrokeKind::Inside);
 
-                    // Top row: Account name (or masked sub) | Unlink
+                    // Top row: Account name (or masked sub) + Plan pill + Devices pill | Unlink
                     let acct = if !info.user_name.trim().is_empty() {
                         info.user_name.trim()
                     } else {
                         self.subscription.as_str()
                     };
-                    let acct_max_w = (box_w - lbl_gal.size().x - 36.0).max(80.0);
+                    let plan_lbl = info.plan.trim();
+                    let dev_lbl = if info.max_devices > 0 {
+                        format!("{}/{} {}", info.devices_used, info.max_devices, t.pkg_devices_unit)
+                    } else if info.devices_used > 0 {
+                        format!("{} {}", info.devices_used, t.pkg_devices_unit)
+                    } else {
+                        String::new()
+                    };
+                    let mut badges_w = 0.0;
+                    if !plan_lbl.is_empty() {
+                        let pg = p.layout_no_wrap(plan_lbl.into(), font_mono(9.5), pal.accent);
+                        badges_w += pg.size().x + 18.0;
+                    }
+                    if !dev_lbl.is_empty() {
+                        let dg = p.layout_no_wrap(dev_lbl.clone(), font_mono(9.5), pal.sub);
+                        badges_w += dg.size().x + 18.0;
+                    }
+                    let acct_max_w = (box_w - lbl_gal.size().x - badges_w - 42.0).max(70.0);
                     let agal = layout_single_line_ellipsis(p, acct, font_semi(11.6), pal.text, acct_max_w);
+                    let mut pill_x = card_rect.left() + 13.0 + agal.size().x + 8.0;
                     p.galley(Pos2::new(card_rect.left() + 13.0, card_rect.top() + 8.5), agal, pal.text);
+
+                    if !plan_lbl.is_empty() {
+                        let pg = p.layout_no_wrap(plan_lbl.into(), font_mono(9.4), pal.accent);
+                        let pw = pg.size().x + 12.0;
+                        let pr = Rect::from_min_size(Pos2::new(pill_x, card_rect.top() + 7.5), Vec2::new(pw, 17.0));
+                        p.rect_filled(pr, CornerRadius::same(7), with_alpha(pal.accent, 24));
+                        p.rect_stroke(pr, CornerRadius::same(7), st(1.0, with_alpha(pal.accent, 80)), StrokeKind::Inside);
+                        p.galley(Pos2::new(pr.left() + 6.0, pr.center().y - pg.size().y * 0.5), pg, pal.accent);
+                        pill_x += pw + 6.0;
+                    }
+                    if !dev_lbl.is_empty() {
+                        let dev_full = info.max_devices > 0 && info.devices_used >= info.max_devices;
+                        let dc = if dev_full { pal.err } else { pal.sub };
+                        let dg = p.layout_no_wrap(dev_lbl, font_mono(9.4), dc);
+                        let dw = dg.size().x + 12.0;
+                        let dr = Rect::from_min_size(Pos2::new(pill_x, card_rect.top() + 7.5), Vec2::new(dw, 17.0));
+                        let bg = if dev_full { pal.err_bg } else { pal.well };
+                        let bd = if dev_full { pal.err_border } else { pal.border };
+                        p.rect_filled(dr, CornerRadius::same(7), bg);
+                        p.rect_stroke(dr, CornerRadius::same(7), st(1.0, bd), StrokeKind::Inside);
+                        p.galley(Pos2::new(dr.left() + 6.0, dr.center().y - dg.size().y * 0.5), dg, dc);
+                    }
 
                     p.text(
                         Pos2::new(link_rect.right(), link_rect.center().y),
@@ -2876,6 +3089,49 @@ impl AetherApp {
                     }
                 }
             }
+            ui.add_space(6.0);
+
+            // Compact inline Coupon Redeem bar (top-up / plan upgrade)
+            egui::Frame::NONE
+                .fill(pal.card_bg)
+                .stroke(st(1.0, pal.border))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(egui::Margin::symmetric(10, 6))
+                .show(ui, |ui| {
+                    let inner_w = (box_w - 20.0).max(160.0);
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        let btn_lbl = if self.coupon_busy { t.coupon_busy } else { t.coupon_btn };
+                        let te_w = (inner_w - 92.0).max(110.0);
+                        let resp = ui.add(
+                            TextEdit::singleline(&mut self.coupon_input)
+                                .desired_width(te_w)
+                                .font(font_mono(11.0))
+                                .hint_text(t.coupon_placeholder),
+                        );
+                        let enter_hit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                        let clicked = pill_btn(
+                            ui,
+                            btn_lbl,
+                            if self.coupon_busy { pal.well } else { pal.accent },
+                            if self.coupon_busy { pal.muted } else { pal.on_accent },
+                            None,
+                        )
+                        .clicked();
+                        if (clicked || enter_hit) && !self.coupon_busy {
+                            let c = ui.ctx().clone();
+                            self.trigger_redeem_coupon(&c);
+                        }
+                    });
+                    if let Some((ref msg, ok, _)) = self.coupon_feedback {
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(msg)
+                                .font(font_reg(10.6))
+                                .color(if ok { pal.ok } else { pal.err }),
+                        );
+                    }
+                });
             ui.add_space(8.0);
         }
 
@@ -3597,7 +3853,8 @@ impl eframe::App for AetherApp {
             || self.qr_copied_until.is_some()
             || self.confirm_clear_until.is_some()
             || self.browser_feedback.is_some()
-            || self.update_status.is_some();
+            || self.update_status.is_some()
+            || self.coupon_feedback.is_some();
         let focused = ctx.input(|i| i.focused);
         if (self.settings.ambient_bg || self.busy) && focused {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -3606,14 +3863,15 @@ impl eframe::App for AetherApp {
             || self.diag_running
             || self.repairing_net
             || self.updating
+            || self.coupon_busy
             || has_timed_feedback
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else if self.running && focused && self.page == AppPage::Connect {
             // Update session duration clock smoothly while on Connect page
             ctx.request_repaint_after(Duration::from_millis(1000));
-        } else if self.settings.sub_refresh_hours > 0 && !self.subscription.is_empty() {
-            // Low-frequency wake only for periodic auto-refresh timer
+        } else if !self.subscription.is_empty() {
+            // Low-frequency wake for 5-min HEAD metadata sync & periodic auto-refresh timer
             ctx.request_repaint_after(Duration::from_secs(60));
         }
     }
@@ -3775,4 +4033,57 @@ fn format_quota_reset(info: &SubInfo, t: &crate::i18n::Strings) -> Option<&'stat
         "monthly" => Some(t.pkg_reset_monthly),
         _ => None,
     }
+}
+
+fn compute_package_alert(info: &SubInfo, t: &crate::i18n::Strings) -> Option<(String, bool)> {
+    match info.status.trim().to_ascii_lowercase().as_str() {
+        "quota" => return Some((t.alert_quota.to_string(), true)),
+        "expired" => return Some((t.alert_expired.to_string(), true)),
+        "suspended" => return Some((t.alert_suspended.to_string(), true)),
+        "device_limit" => {
+            let msg = if info.max_devices > 0 {
+                format!(
+                    "{} ({}/{})",
+                    t.alert_device_limit_prefix, info.devices_used, info.max_devices
+                )
+            } else {
+                t.alert_device_limit_prefix.to_string()
+            };
+            return Some((msg, true));
+        }
+        "akk" => {
+            let msg = if info.speed_limit_mbps > 0 {
+                format!("{} ({} Mbps)", t.alert_akk_prefix, info.speed_limit_mbps)
+            } else {
+                t.alert_akk_prefix.to_string()
+            };
+            return Some((msg, false));
+        }
+        _ => {}
+    }
+
+    let used = info.upload.saturating_add(info.download);
+    if info.total > 0 {
+        let ratio = used as f64 / info.total as f64;
+        if ratio >= 0.85 {
+            let pct = ((ratio * 100.0).round() as u32).min(100);
+            return Some((format!("{} ({pct}%)", t.alert_quota_near_prefix), false));
+        }
+    }
+
+    if info.expire > 0 {
+        let now_s = Utc::now().timestamp().max(0) as u64;
+        if info.expire > now_s {
+            let rem = info.expire - now_s;
+            if rem <= 3 * 86_400 {
+                if rem < 86_400 {
+                    return Some((t.alert_expiry_near_one.to_string(), false));
+                }
+                let days = ((rem as f64) / 86_400.0).ceil() as u64;
+                return Some((format!("{days} {}", t.alert_expiry_near_suffix), false));
+            }
+        }
+    }
+
+    None
 }

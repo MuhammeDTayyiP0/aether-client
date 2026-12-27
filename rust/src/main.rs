@@ -25,6 +25,40 @@ use crate::ui::AetherApp;
 
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static ACTIVE_EGUI_CTX: OnceLock<Mutex<Option<egui::Context>>> = OnceLock::new();
+static PENDING_DEEP_LINKS: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+
+fn find_deep_link_arg() -> Option<String> {
+    std::env::args()
+        .skip(1)
+        .find(|a| a.len() >= 9 && a[..9].eq_ignore_ascii_case("aether://"))
+}
+
+fn push_pending_deep_link(link: String) {
+    let trimmed = link.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let lock = PENDING_DEEP_LINKS.get_or_init(|| Mutex::new(Vec::new()));
+    if let Ok(mut q) = lock.lock() {
+        q.push(trimmed.to_string());
+    }
+    if let Some(ctx_lock) = ACTIVE_EGUI_CTX.get() {
+        if let Ok(g) = ctx_lock.lock() {
+            if let Some(ctx) = g.as_ref() {
+                ctx.request_repaint();
+            }
+        }
+    }
+}
+
+pub fn take_pending_deep_links() -> Vec<String> {
+    let Some(lock) = PENDING_DEEP_LINKS.get() else {
+        return Vec::new();
+    };
+    lock.lock()
+        .map(|mut q| std::mem::take(&mut *q))
+        .unwrap_or_default()
+}
 
 pub fn is_shutdown_requested() -> bool {
     SHUTDOWN_REQUESTED.load(Ordering::Relaxed)
@@ -126,12 +160,13 @@ impl Drop for SingleInstanceGuard {
 
 #[cfg(unix)]
 fn acquire_single_instance() -> Option<SingleInstanceGuard> {
-    use std::io::Write;
+    use std::io::{Read, Write};
     use std::os::unix::net::{UnixListener, UnixStream};
 
     let _ = std::fs::create_dir_all(data_dir());
     let sock_path = data_path("aether.sock");
     let update_restart = std::env::args().any(|a| a == "--update-restart");
+    let deep_link = find_deep_link_arg();
 
     if update_restart {
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(6);
@@ -144,7 +179,12 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     }
 
     if let Ok(mut stream) = UnixStream::connect(&sock_path) {
-        let _ = stream.write_all(b"SHOW\n");
+        if let Some(ref link) = deep_link {
+            let clean = link.replace(['\r', '\n'], "");
+            let _ = stream.write_all(format!("IMPORT {clean}\n").as_bytes());
+        } else {
+            let _ = stream.write_all(b"SHOW\n");
+        }
         let _ = stream.flush();
         return None;
     }
@@ -161,7 +201,19 @@ fn acquire_single_instance() -> Option<SingleInstanceGuard> {
     let _ = std::thread::Builder::new()
         .name("aether-ipc".into())
         .spawn(move || {
-            for conn in listener.incoming().flatten() {
+            for mut conn in listener.incoming().flatten() {
+                let _ = conn.set_read_timeout(Some(std::time::Duration::from_millis(500)));
+                let mut buf = [0u8; 2048];
+                if let Ok(n) = conn.read(&mut buf) {
+                    if n > 0 {
+                        let msg = String::from_utf8_lossy(&buf[..n]);
+                        for line in msg.lines() {
+                            if let Some(arg) = line.trim().strip_prefix("IMPORT ") {
+                                push_pending_deep_link(arg.trim().to_string());
+                            }
+                        }
+                    }
+                }
                 drop(conn);
                 focus_registered_window();
             }
@@ -253,6 +305,9 @@ fn main() -> eframe::Result {
     let Some(_instance_guard) = acquire_single_instance() else {
         return Ok(());
     };
+    if let Some(link) = find_deep_link_arg() {
+        push_pending_deep_link(link);
+    }
     install_panic_cleanup_hook();
     install_signal_handlers();
 

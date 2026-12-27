@@ -118,6 +118,12 @@
           </div>
         </section>
 
+        <section class="banner warn-banner" id="pkgAlertBanner" hidden role="status">
+          <div class="banner-row">
+            <span class="banner-title" id="pkgAlertText"></span>
+          </div>
+        </section>
+
         <!-- PAGE 1: CONNECT -->
         <section class="page page-connect active" id="page-connect" role="tabpanel">
           <div class="connect-stack">
@@ -204,7 +210,11 @@
 
           <div class="pkg-card" id="subStrip" hidden>
             <div class="pkg-head">
-              <span class="pkg-acct" id="subStripInfo">—</span>
+              <div class="pkg-acct-wrap">
+                <span class="pkg-acct" id="subStripInfo">—</span>
+                <span class="pkg-plan-pill" id="pkgPlanBadge" hidden></span>
+                <span class="pkg-dev-pill mono" id="pkgDevicesBadge" hidden></span>
+              </div>
               <button type="button" class="link-danger" id="clearSubBtn">Aboneliği Kaldır</button>
             </div>
             <div class="pkg-grid" id="pkgGrid" hidden>
@@ -222,6 +232,11 @@
                 <span class="pkg-k mono" id="pkgExpiryLbl">BİTİŞ</span>
                 <span class="pkg-v" id="pkgExpiryVal">—</span>
               </div>
+            </div>
+            <div class="pkg-coupon-bar">
+              <input type="text" class="coupon-input mono" id="couponInput" maxlength="20" spellcheck="false" placeholder="AETH-XXXX-XXXX" />
+              <button type="button" class="btn-soft-sm" id="couponBtn">Kupon Kullan</button>
+              <span class="coupon-msg" id="couponMsg" hidden></span>
             </div>
           </div>
 

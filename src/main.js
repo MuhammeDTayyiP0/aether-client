@@ -11,6 +11,7 @@ const {
 } = require("electron");
 const path = require("path");
 const fs = require("fs");
+const os = require("os");
 const http = require("http");
 const net = require("net");
 const dns = require("dns");
@@ -27,6 +28,7 @@ const {
   fallbackCandidates,
   formatPowerShellArgList,
   hasLinkScheme,
+  isCouponCode,
   isMountNoExec,
   isReality,
   makeProfile,
@@ -34,8 +36,11 @@ const {
   needsRootStaging,
   needsXray,
   normalizeSubscription,
+  parseDeepLink,
+  parseDevicesHeader,
   parseIp,
   parseLink,
+  parseMirrorsHeader,
   parseProcMounts,
   parseSubUserinfo,
   parseSubscription,
@@ -93,6 +98,8 @@ let killSwitchActive = false;
 let lastConnectArgs = null;
 let reconnectTimer = null;
 let subRefreshTimer = null;
+let metaRefreshTimer = null;
+let pendingDeepLink = process.argv.find((a) => /^aether:\/\//i.test(String(a || "").trim())) || null;
 let storeCache = null;
 let opQueue = Promise.resolve();
 const netProbeCache = new Map();
@@ -236,6 +243,10 @@ function migrateStore(s) {
     subInfo: s.subInfo || null,
     remoteAt: s.remoteAt || null,
     network: s.network || null,
+    deviceId: typeof s.deviceId === "string" && /^[a-f0-9]{16,64}$/i.test(s.deviceId.trim())
+      ? s.deviceId.trim().toLowerCase()
+      : crypto.randomBytes(12).toString("hex"),
+    mirrors: parseMirrorsHeader(s.mirrors),
     settings: normalizeSettings(s.settings),
   };
   if (store.subscription && store.subscription.url) {
@@ -1696,7 +1707,28 @@ function probeNetwork(host, servername, port = 443, seq = null) {
   });
 }
 
-function fetchText(url, timeoutMs = 12000, hops = 0, { withMeta = false } = {}) {
+function shortDeviceName() {
+  const osLabel = process.platform === "win32" ? "Windows" : (process.platform === "darwin" ? "macOS" : "Linux");
+  let host = "";
+  try { host = String(os.hostname() || "").trim().slice(0, 32); } catch { host = ""; }
+  return host ? `${osLabel} · ${host}` : osLabel;
+}
+
+function deviceHeaders(store) {
+  const s = store || loadStore();
+  return {
+    "X-Aether-Device-Id": s.deviceId || "",
+    "X-Aether-Device-Name": shortDeviceName(),
+    "X-Aether-Client": `AetherElectron/${app.getVersion()}`,
+  };
+}
+
+function fetchText(
+  url,
+  timeoutMs = 12000,
+  hops = 0,
+  { withMeta = false, method = "GET", bodyPayload = null, extraHeaders = null, allowStatus = false } = {},
+) {
   return new Promise((resolve, reject) => {
     if (hops > 5) return reject(new Error("cok fazla yonlendirme"));
     let u;
@@ -1717,17 +1749,36 @@ function fetchText(url, timeoutMs = 12000, hops = 0, { withMeta = false } = {}) 
     openTls(u.hostname, port, uplink, (err, socket) => {
       if (err) return reject(err);
       let aborted = false;
+      const bodyStr = bodyPayload !== null && bodyPayload !== undefined
+        ? (typeof bodyPayload === "string" ? bodyPayload : JSON.stringify(bodyPayload))
+        : "";
+      const reqHeaders = {
+        Host: u.host,
+        "User-Agent": `AetherClient/${app.getVersion()}`,
+        Accept: "application/json, text/plain, */*",
+        Connection: "close",
+        ...(extraHeaders || {}),
+      };
+      if (bodyStr) {
+        reqHeaders["Content-Type"] = "application/json; charset=utf-8";
+        reqHeaders["Content-Length"] = String(Buffer.byteLength(bodyStr, "utf8"));
+      }
       const req = http.request({
-        host: u.hostname, port, path: `${u.pathname}${u.search}`, method: "GET",
+        host: u.hostname, port, path: `${u.pathname}${u.search}`, method,
         createConnection: () => socket,
-        headers: { Host: u.host, "User-Agent": `AetherClient/${app.getVersion()}`, Accept: "application/json, text/plain, */*", Connection: "close" },
+        headers: reqHeaders,
         timeout: timeoutMs,
       }, (res) => {
         if (!viaTunnel && hops === 0) recordNetwork(u.hostname, socket);
         const loc = res.headers.location;
-        if (res.statusCode >= 300 && res.statusCode < 400 && loc) {
+        if (res.statusCode >= 300 && res.statusCode < 400 && loc && (method === "GET" || method === "HEAD")) {
           res.resume();
-          return fetchText(new URL(loc, url).href, timeoutMs, hops + 1, { withMeta }).then(resolve, reject);
+          return fetchText(
+            new URL(loc, url).href,
+            timeoutMs,
+            hops + 1,
+            { withMeta, method, bodyPayload, extraHeaders, allowStatus },
+          ).then(resolve, reject);
         }
         let body = "";
         let totalBytes = 0;
@@ -1743,6 +1794,9 @@ function fetchText(url, timeoutMs = 12000, hops = 0, { withMeta = false } = {}) 
         });
         res.on("end", () => {
           if (aborted) return;
+          if (allowStatus) {
+            return resolve({ statusCode: res.statusCode || 0, body, headers: res.headers || {} });
+          }
           if (res.statusCode !== 200) return reject(new Error(body.trim().slice(0, 120) || `HTTP ${res.statusCode}`));
           resolve(withMeta ? { body, headers: res.headers || {} } : body);
         });
@@ -1752,6 +1806,7 @@ function fetchText(url, timeoutMs = 12000, hops = 0, { withMeta = false } = {}) 
         aborted = true;
         req.destroy(new Error("zaman asimi"));
       });
+      if (bodyStr) req.write(bodyStr);
       req.end();
     }, u.hostname, { verifyTls: viaTunnel });
   });
@@ -1761,19 +1816,27 @@ function fetchText(url, timeoutMs = 12000, hops = 0, { withMeta = false } = {}) 
 // Abonelik
 // ---------------------------------------------------------------------------
 
-function subscriptionCandidates(url) {
+function subscriptionCandidates(url, extraMirrors = [], { includeFormatJson = true } = {}) {
   const u = new URL(url);
   const primary = new URL(u.href);
-  primary.searchParams.set("format", "json");
+  if (includeFormatJson) primary.searchParams.set("format", "json");
   const list = [primary.href];
+  const seenHosts = new Set([u.hostname.toLowerCase()]);
   const ownHosts = [DEFAULT_SERVER, ...LEGACY_SERVERS].map((h) => h.toLowerCase());
+  const mirrorsToTry = [];
   if (ownHosts.includes(u.hostname.toLowerCase())) {
-    for (const mirror of SUB_MIRRORS) {
-      if (mirror.toLowerCase() === u.hostname.toLowerCase()) continue;
-      const m = new URL(primary.href);
-      m.hostname = mirror;
-      list.push(m.href);
-    }
+    mirrorsToTry.push(...SUB_MIRRORS);
+  }
+  for (const m of parseMirrorsHeader(extraMirrors)) {
+    mirrorsToTry.push(m);
+  }
+  for (const mirror of mirrorsToTry) {
+    const low = mirror.toLowerCase();
+    if (seenHosts.has(low)) continue;
+    seenHosts.add(low);
+    const m = new URL(primary.href);
+    m.hostname = mirror;
+    list.push(m.href);
   }
   return list;
 }
@@ -1819,6 +1882,15 @@ function extractSubInfo(headers, body) {
   if (statusHdr) ensure().status = statusHdr;
   const resetHdr = (getHeaderCI(headers, "x-aether-quota-reset") || getHeaderCI(headers, "x-aether-quotareset")).trim().toLowerCase();
   if (resetHdr && resetHdr !== "none") ensure().quotaReset = resetHdr;
+  const planHdr = decodeHeaderB64(getHeaderCI(headers, "x-aether-plan"));
+  if (planHdr) ensure().plan = planHdr;
+  const devHdr = parseDevicesHeader(getHeaderCI(headers, "x-aether-devices"));
+  if (devHdr) {
+    ensure().devicesUsed = devHdr.devicesUsed;
+    ensure().maxDevices = devHdr.maxDevices;
+  }
+  const mirrorsHdr = parseMirrorsHeader(getHeaderCI(headers, "x-aether-mirrors"));
+  if (mirrorsHdr.length) ensure().mirrors = mirrorsHdr;
 
   try {
     const j = JSON.parse(String(body || ""));
@@ -1838,7 +1910,7 @@ function extractSubInfo(headers, body) {
       if (Number.isFinite(spdJ) && spdJ > 0 && !ensure().speedLimitMbps) ensure().speedLimitMbps = Math.round(spdJ);
       if (typeof j.warpMode === "string") {
         const w = j.warpMode.trim().toLowerCase();
-        if ((w === "domains" || w === "all") && !(info && info.warpMode)) ensure().warpMode = w;
+        if ((w === "domains" || w === "all" || w === "cloudflare") && !(info && info.warpMode)) ensure().warpMode = w;
       }
       const userJ = typeof j.user === "string" ? j.user.trim() : (typeof j.userName === "string" ? j.userName.trim() : "");
       if (userJ && !(info && info.userName)) ensure().userName = userJ;
@@ -1847,6 +1919,17 @@ function extractSubInfo(headers, body) {
       if (typeof j.quotaReset === "string") {
         const qr = j.quotaReset.trim().toLowerCase();
         if (qr && qr !== "none" && !(info && info.quotaReset)) ensure().quotaReset = qr;
+      }
+      if (typeof j.plan === "string" && j.plan.trim() && !(info && info.plan)) ensure().plan = j.plan.trim();
+      if (j.devicesUsed !== undefined && !(info && info.devicesUsed !== undefined)) {
+        ensure().devicesUsed = Math.max(0, Number(j.devicesUsed) || 0);
+      }
+      if (j.maxDevices !== undefined && !(info && info.maxDevices !== undefined)) {
+        ensure().maxDevices = Math.max(0, Number(j.maxDevices) || 0);
+      }
+      if (Array.isArray(j.mirrors) && !(info && info.mirrors && info.mirrors.length)) {
+        const mj = parseMirrorsHeader(j.mirrors);
+        if (mj.length) ensure().mirrors = mj;
       }
     }
   } catch { /* json degil */ }
@@ -1863,16 +1946,37 @@ function extractSubInfo(headers, body) {
     notice: info.notice || "",
     status: info.status || "",
     quotaReset: info.quotaReset || "",
+    plan: info.plan || "",
+    devicesUsed: Math.max(0, Number(info.devicesUsed) || 0),
+    maxDevices: Math.max(0, Number(info.maxDevices) || 0),
+    mirrors: Array.isArray(info.mirrors) ? info.mirrors : [],
   };
 }
 
 async function pullSubscription() {
   const store = loadStore();
   if (!store.subscription) throw new Error("Abonelik kodu girilmedi");
+  const extraHeaders = deviceHeaders(store);
   let lastErr = null;
-  for (const url of subscriptionCandidates(store.subscription.url)) {
+  for (const url of subscriptionCandidates(store.subscription.url, store.mirrors || [])) {
     try {
-      const res = await fetchText(url, 12000, 0, { withMeta: true });
+      const res = await fetchText(url, 12000, 0, { withMeta: true, extraHeaders, allowStatus: true });
+      if (res.statusCode === 403) {
+        const subInfo = extractSubInfo(res.headers, res.body);
+        if (subInfo) {
+          const fresh = loadStore();
+          if (fresh.subscription) {
+            fresh.subInfo = subInfo;
+            if (subInfo.mirrors && subInfo.mirrors.length) fresh.mirrors = subInfo.mirrors;
+            saveStore(fresh);
+            send("vlist", { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network, subInfo: fresh.subInfo });
+          }
+        }
+        throw new Error(res.body.trim().slice(0, 160) || "Hesap aktif değil (HTTP 403)");
+      }
+      if (res.statusCode !== 200) {
+        throw new Error(res.body.trim().slice(0, 120) || `HTTP ${res.statusCode}`);
+      }
       const remote = parseSubscription(res.body);
       const subInfo = extractSubInfo(res.headers, res.body);
       const fresh = loadStore();
@@ -1887,14 +1991,114 @@ async function pullSubscription() {
       }
       fresh.remoteAt = new Date().toISOString();
       fresh.subInfo = subInfo;
+      if (subInfo && subInfo.mirrors && subInfo.mirrors.length) {
+        fresh.mirrors = subInfo.mirrors;
+      }
       saveStore(fresh);
       updateTrayMenu();
       return { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network, subInfo: fresh.subInfo };
     } catch (e) {
       lastErr = e;
+      if (e && /403|limiti|kotası|süresi|askıya/i.test(String(e.message || ""))) break;
     }
   }
   throw lastErr || new Error("abonelik alinamadi");
+}
+
+async function refreshSubMetadata() {
+  const store = loadStore();
+  if (!store.subscription || !store.subscription.url) return null;
+  const extraHeaders = deviceHeaders(store);
+  for (const url of subscriptionCandidates(store.subscription.url, store.mirrors || [], { includeFormatJson: false })) {
+    try {
+      const res = await fetchText(url, 8000, 0, { method: "HEAD", extraHeaders, allowStatus: true });
+      if (res.statusCode !== 200 && res.statusCode !== 403) continue;
+      const subInfo = extractSubInfo(res.headers, "");
+      if (!subInfo) continue;
+      const fresh = loadStore();
+      if (!fresh.subscription) return null;
+      fresh.subInfo = subInfo;
+      if (subInfo.mirrors && subInfo.mirrors.length) fresh.mirrors = subInfo.mirrors;
+      saveStore(fresh);
+      const payload = { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network, subInfo: fresh.subInfo };
+      send("vlist", payload);
+      return payload;
+    } catch { /* sonraki aynayi dene */ }
+  }
+  return null;
+}
+
+async function redeemCoupon(rawCode) {
+  const code = String(rawCode || "").trim().toUpperCase();
+  if (!isCouponCode(code)) throw new Error("Geçerli bir kupon kodu girin (örn: AETH-XXXX-XXXX)");
+  const store = loadStore();
+  const extraHeaders = deviceHeaders(store);
+
+  if (store.subscription && store.subscription.url) {
+    const baseUrl = new URL(store.subscription.url);
+    baseUrl.search = "";
+    baseUrl.hash = "";
+    const redeemBase = `${baseUrl.origin}${baseUrl.pathname.replace(/\/+$/, "")}/redeem`;
+    const candidates = subscriptionCandidates(redeemBase, store.mirrors || [], { includeFormatJson: false });
+    let lastErr = null;
+    for (const url of candidates) {
+      try {
+        const res = await fetchText(url, 12000, 0, {
+          method: "POST",
+          bodyPayload: { code },
+          extraHeaders,
+          allowStatus: true,
+        });
+        let data = null;
+        try { data = JSON.parse(res.body || "{}"); } catch { data = null; }
+        if (res.statusCode >= 200 && res.statusCode < 300) {
+          const pulled = await pullSubscription();
+          return {
+            ok: true,
+            message: (data && data.message) || "Kupon uygulandı!",
+            ...pulled,
+          };
+        }
+        const msg = (data && data.error) || res.body.trim().slice(0, 160) || `HTTP ${res.statusCode}`;
+        lastErr = new Error(msg);
+        if (res.statusCode >= 400 && res.statusCode < 500) break;
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    throw lastErr || new Error("Kupon uygulanamadı");
+  }
+
+  // Abonelik yoksa aktivasyon kuponu olarak yeni hesap olustur
+  const candidates = subscriptionCandidates(`https://${DEFAULT_SERVER}/redeem`, store.mirrors || [], { includeFormatJson: false });
+  let lastErr = null;
+  for (const url of candidates) {
+    try {
+      const res = await fetchText(url, 12000, 0, {
+        method: "POST",
+        bodyPayload: { code, name: shortDeviceName() },
+        extraHeaders,
+        allowStatus: true,
+      });
+      let data = null;
+      try { data = JSON.parse(res.body || "{}"); } catch { data = null; }
+      if (res.statusCode >= 200 && res.statusCode < 300 && data && (data.subUrl || data.token)) {
+        const target = data.subUrl || data.token;
+        const pulled = await setSubscription(target);
+        return {
+          ok: true,
+          message: data.message || "Hesabınız aktifleştirildi!",
+          ...pulled,
+        };
+      }
+      const msg = (data && data.error) || res.body.trim().slice(0, 160) || `HTTP ${res.statusCode}`;
+      lastErr = new Error(msg);
+      if (res.statusCode >= 400 && res.statusCode < 500) break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error("Kupon aktifleştirilemedi");
 }
 
 async function setSubscription(input) {
@@ -1904,7 +2108,10 @@ async function setSubscription(input) {
   store.subscription = { url };
   saveStore(store);
   try {
-    return await pullSubscription();
+    const res = await pullSubscription();
+    scheduleSubRefresh();
+    scheduleMetaRefresh();
+    return res;
   } catch (e) {
     const s = loadStore();
     s.subscription = previous;
@@ -1917,6 +2124,13 @@ function addFromText(raw) {
   const text = String(raw || "").trim();
   if (!text) throw new Error("Boş");
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
+  if (lines.length === 1 && isCouponCode(text)) {
+    return redeemCoupon(text).then((r) => r.profiles);
+  }
+  if (lines.length === 1) {
+    const deep = parseDeepLink(text);
+    if (deep) return setSubscription(deep).then((r) => r.profiles);
+  }
   if (lines.length === 1 && (/^https?:\/\//i.test(text) || /^(sub\/)?[A-Za-z0-9_-]{8,64}$/.test(text))) {
     return setSubscription(text).then((r) => r.profiles);
   }
@@ -2695,6 +2909,7 @@ async function startSingleProfile(profile, { seq, isTun, usePkexec, bin, xbin, u
     const payload = statusPayload({ activeId: profile.id, connectingNote: "" });
     activeId = profile.id;
     send("status", payload);
+    setTimeout(() => { refreshSubMetadata().catch(() => {}); }, 2500);
     return payload;
   } catch (e) {
     startupSettled = true;
@@ -2995,13 +3210,57 @@ function shutdownAllSync() {
 // Uygulama yasam dongusu
 // ---------------------------------------------------------------------------
 
-app.on("second-instance", () => {
-  if (win) {
+function focusMainWindow() {
+  if (win && !win.isDestroyed()) {
     if (win.isMinimized()) win.restore();
     win.show();
     win.focus();
   }
+}
+
+function handleDeepLink(rawUrl) {
+  const target = parseDeepLink(rawUrl);
+  if (!target) return;
+  focusMainWindow();
+  pushLog("deeplink", `aether:// içe aktarılıyor`);
+  setSubscription(target)
+    .then((r) => {
+      send("vlist", r);
+      send("status", statusPayload());
+    })
+    .catch((e) => {
+      const msg = friendlyErr(e);
+      if (win && !win.isDestroyed() && !win.webContents.isLoading()) send("vlist-error", { message: msg });
+      else startupVlistErr = msg;
+    });
+}
+
+app.on("second-instance", (_ev, argv) => {
+  focusMainWindow();
+  const link = Array.isArray(argv) ? argv.find((a) => /^aether:\/\//i.test(String(a || "").trim())) : null;
+  if (link) handleDeepLink(link);
 });
+
+app.on("open-url", (ev, url) => {
+  ev.preventDefault();
+  if (app.isReady()) handleDeepLink(url);
+  else pendingDeepLink = url;
+});
+
+function scheduleMetaRefresh() {
+  if (metaRefreshTimer) {
+    clearInterval(metaRefreshTimer);
+    metaRefreshTimer = null;
+  }
+  const s = loadStore();
+  if (!s.subscription) return;
+  metaRefreshTimer = setInterval(() => {
+    const cur = loadStore();
+    if (!cur.subscription) return;
+    refreshSubMetadata().catch(() => {});
+  }, 5 * 60 * 1000);
+  if (metaRefreshTimer.unref) metaRefreshTimer.unref();
+}
 
 function scheduleSubRefresh() {
   if (subRefreshTimer) {
@@ -3047,6 +3306,13 @@ function applyLinuxAutostart(enable) {
 
 app.whenReady().then(() => {
   try {
+    if (process.defaultApp && process.argv.length >= 2) {
+      app.setAsDefaultProtocolClient("aether", process.execPath, [path.resolve(process.argv[1])]);
+    } else {
+      app.setAsDefaultProtocolClient("aether");
+    }
+  } catch { /* desteklenmiyor */ }
+  try {
     session.defaultSession.setPermissionRequestHandler((_wc, _perm, cb) => cb(false));
   } catch { /* yoksay */ }
   killStale();
@@ -3056,7 +3322,12 @@ app.whenReady().then(() => {
   const store = loadStore();
   saveStore(store);
   scheduleSubRefresh();
-  if (store.subscription) {
+  scheduleMetaRefresh();
+  if (pendingDeepLink) {
+    const link = pendingDeepLink;
+    pendingDeepLink = null;
+    handleDeepLink(link);
+  } else if (store.subscription) {
     pullSubscription()
       .then((r) => send("vlist", r))
       .catch((e) => {
@@ -3372,6 +3643,7 @@ ipcMain.handle("clear-subscription", async () => {
   }
   saveStore(store);
   scheduleSubRefresh();
+  scheduleMetaRefresh();
   send("status", statusPayload());
   return { profiles: store.profiles, subscription: "", subInfo: null };
 });
@@ -3404,6 +3676,8 @@ ipcMain.handle("launch-browser", () => {
 });
 
 ipcMain.handle("refresh-vlist", () => pullSubscription());
+ipcMain.handle("refresh-meta", () => refreshSubMetadata());
+ipcMain.handle("redeem-coupon", (_e, code) => redeemCoupon(code));
 
 ipcMain.handle("copy", (_e, text) => {
   clipboard.writeText(String(text || ""));

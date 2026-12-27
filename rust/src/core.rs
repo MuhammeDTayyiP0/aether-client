@@ -18,21 +18,23 @@ use tokio::time::sleep;
 #[cfg(target_os = "linux")]
 use crate::links::build_tun_install_script;
 use crate::links::{
-    build_core_config, build_pkexec_wrapper, build_xray_config, is_reality, needs_xray,
-    pick_profile, smart_auto_candidates, xray_pins, CoreConfigOpts, PKEXEC_AUTH_MARKER,
+    build_core_config, build_pkexec_wrapper, build_xray_config, is_coupon_code, is_reality,
+    migrate_subscription_url, needs_xray, normalize_subscription, pick_profile,
+    smart_auto_candidates, xray_pins, CoreConfigOpts, PKEXEC_AUTH_MARKER,
 };
 use crate::models::{
-    DiagnosticReport, ExitGeoInfo, NodePingResult, Profile, StatusPayload, TrafficPayload,
-    UplinkProxy, VlistPayload, VpnSettings,
+    DiagnosticReport, ExitGeoInfo, NodePingResult, Profile, StatusPayload, Store, Subscription,
+    TrafficPayload, UplinkProxy, VlistPayload, VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
 };
 use crate::netprobe::{
-    ping_all_profiles as probe_ping_all, ping_profile as probe_ping_single, probe_exit_geo,
-    probe_exit_ip, probe_network, pull_remote_subscription, resolve_host_ipv4,
-    run_diagnostics_probe, warm_tls_cache,
+    head_subscription_meta, ping_all_profiles as probe_ping_all,
+    ping_profile as probe_ping_single, post_redeem_coupon, probe_exit_geo, probe_exit_ip,
+    probe_network, pull_remote_subscription, resolve_host_ipv4, run_diagnostics_probe,
+    warm_tls_cache, DeviceHeaders,
 };
 use crate::store::{
-    data_path, effective_local_port, load_store, mask_subscription, update_store, update_store_bg,
-    write_atomic,
+    data_path, device_display_name, effective_local_port, load_store, mask_subscription,
+    update_store, update_store_bg, write_atomic,
 };
 use crate::sysproxy::{
     apply_system_proxy_async, clear_system_proxy, clear_system_proxy_async, detect_desktop_env,
@@ -967,8 +969,18 @@ impl CoreManager {
         }
     }
 
+    fn build_device_headers(store: &Store) -> DeviceHeaders {
+        DeviceHeaders {
+            device_id: store.device_id.clone(),
+            device_name: device_display_name(),
+            client: format!("AetherClient/{}", app_version()),
+        }
+    }
+
     pub async fn pull_subscription(&self) -> Result<VlistPayload, String> {
         let st = load_store();
+        let dev_headers = Self::build_device_headers(&st);
+        let extra_mirrors = st.mirrors.clone();
         let primary_sub = st.subscription.filter(|s| !s.url.trim().is_empty());
         let extra_subs: Vec<_> = st
             .extra_subscriptions
@@ -1016,23 +1028,54 @@ impl CoreManager {
                     .and_then(|u| u.host_str().map(|h| h.to_string()))
                     .unwrap_or_else(|| mask_subscription(&sub.url))
             };
-            let (remote, p_info, p_net) = pull_remote_subscription(
+            match pull_remote_subscription(
                 &sub.url,
+                &extra_mirrors,
+                &dev_headers,
                 uplink.as_ref(),
                 running,
                 skip_network_record,
                 app_version(),
             )
-            .await?;
-            for mut p in remote {
-                p.sub_name = sub_label.clone();
-                if seen_ids.insert(p.id.clone()) {
-                    merged_remote.push(p);
+            .await
+            {
+                Ok((remote, p_info, p_net)) => {
+                    for mut p in remote {
+                        p.sub_name = sub_label.clone();
+                        if seen_ids.insert(p.id.clone()) {
+                            merged_remote.push(p);
+                        }
+                    }
+                    sub_info = p_info;
+                    net_info = p_net;
+                    succeeded_any = true;
+                }
+                Err(err) => {
+                    // Even on HTTP 403 (quota / expired / suspended / device_limit), persist SubInfo
+                    // so the UI renders the exact status and alert banner rather than a generic error.
+                    if err.sub_info.is_some() || err.network.is_some() {
+                        if let Ok(saved) = update_store(|fresh| {
+                            if let Some(ref info) = err.sub_info {
+                                if !info.mirrors.is_empty() {
+                                    fresh.mirrors = info.mirrors.clone();
+                                }
+                                fresh.sub_info = Some(info.clone());
+                            }
+                            if let Some(ref net) = err.network {
+                                fresh.network = Some(net.clone());
+                            }
+                        }) {
+                            self.emit(AppEvent::Vlist(VlistPayload {
+                                profiles: saved.profiles,
+                                remote_at: saved.remote_at,
+                                network: saved.network,
+                                sub_info: saved.sub_info,
+                            }));
+                        }
+                    }
+                    return Err(err.message);
                 }
             }
-            sub_info = p_info;
-            net_info = p_net;
-            succeeded_any = true;
         }
 
         for extra in extra_subs {
@@ -1049,6 +1092,8 @@ impl CoreManager {
             };
             match pull_remote_subscription(
                 &extra.url,
+                &[],
+                &dev_headers,
                 uplink.as_ref(),
                 running,
                 skip_network_record,
@@ -1077,8 +1122,8 @@ impl CoreManager {
                     } else {
                         extra.name.clone()
                     };
-                    self.push_log("sub", &format!("ek abonelik alinamadi ({label}): {e}"));
-                    last_extra_err = Some(e);
+                    self.push_log("sub", &format!("ek abonelik alinamadi ({label}): {}", e.message));
+                    last_extra_err = Some(e.message);
                 }
             }
         }
@@ -1112,6 +1157,11 @@ impl CoreManager {
             }
             fresh.profiles = merged;
             fresh.remote_at = Some(Utc::now().to_rfc3339());
+            if let Some(ref info) = sub_info {
+                if !info.mirrors.is_empty() {
+                    fresh.mirrors = info.mirrors.clone();
+                }
+            }
             fresh.sub_info = sub_info;
             if let Some(n) = net_info {
                 fresh.network = Some(n);
@@ -1123,6 +1173,152 @@ impl CoreManager {
             network: fresh.network,
             sub_info: fresh.sub_info,
         })
+    }
+
+    pub async fn refresh_sub_metadata(&self) -> Option<VlistPayload> {
+        let st = load_store();
+        let sub = st.subscription.as_ref().filter(|s| !s.url.trim().is_empty())?;
+        let dev_headers = Self::build_device_headers(&st);
+        let (running, tun_active) = self
+            .inner
+            .lock()
+            .map(|s| (s.child.is_some(), s.tun_active))
+            .unwrap_or((false, false));
+        let via_local_proxy = running && !tun_active;
+        let uplink = if via_local_proxy {
+            Some(UplinkProxy {
+                server: "127.0.0.1".into(),
+                server_port: effective_local_port(),
+            })
+        } else {
+            tokio::task::spawn_blocking(detect_uplink)
+                .await
+                .ok()
+                .flatten()
+        };
+        let info = head_subscription_meta(
+            &sub.url,
+            &st.mirrors,
+            &dev_headers,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await?;
+        let fresh = update_store(|fresh| {
+            if !info.mirrors.is_empty() {
+                fresh.mirrors = info.mirrors.clone();
+            }
+            fresh.sub_info = Some(info);
+        })
+        .ok()?;
+        Some(VlistPayload {
+            profiles: fresh.profiles,
+            remote_at: fresh.remote_at,
+            network: fresh.network,
+            sub_info: fresh.sub_info,
+        })
+    }
+
+    pub async fn redeem_coupon(&self, raw_code: &str) -> Result<(String, VlistPayload), String> {
+        let code = raw_code.trim().to_ascii_uppercase();
+        if !is_coupon_code(&code) {
+            return Err("Geçersiz kupon kodu biçimi (AETH-XXXX-XXXX).".into());
+        }
+        let st = load_store();
+        let dev_headers = Self::build_device_headers(&st);
+        let (running, tun_active) = self
+            .inner
+            .lock()
+            .map(|s| (s.child.is_some(), s.tun_active))
+            .unwrap_or((false, false));
+        let via_local_proxy = running && !tun_active;
+        let uplink = if via_local_proxy {
+            Some(UplinkProxy {
+                server: "127.0.0.1".into(),
+                server_port: effective_local_port(),
+            })
+        } else {
+            tokio::task::spawn_blocking(detect_uplink)
+                .await
+                .ok()
+                .flatten()
+        };
+
+        if let Some(sub) = st.subscription.as_ref().filter(|s| !s.url.trim().is_empty()) {
+            let mut u = url::Url::parse(&sub.url).map_err(|_| "Geçersiz abonelik adresi".to_string())?;
+            u.set_query(None);
+            u.set_fragment(None);
+            let clean_path = u.path().trim_end_matches('/').to_string();
+            u.set_path(&format!("{clean_path}/redeem"));
+            let body = serde_json::json!({ "code": code }).to_string();
+            let resp = post_redeem_coupon(
+                u.as_str(),
+                &st.mirrors,
+                &body,
+                &dev_headers,
+                uplink.as_ref(),
+                running,
+                app_version(),
+            )
+            .await?;
+            let vlist = match self.pull_subscription().await {
+                Ok(v) => v,
+                Err(_) => {
+                    let cur = load_store();
+                    VlistPayload {
+                        profiles: cur.profiles,
+                        remote_at: cur.remote_at,
+                        network: cur.network,
+                        sub_info: cur.sub_info,
+                    }
+                }
+            };
+            let msg = resp
+                .get("message")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "Kupon başarıyla uygulandı.".to_string());
+            Ok((msg, vlist))
+        } else {
+            let redeem_url = format!("https://{DEFAULT_SERVER}/redeem");
+            let body = serde_json::json!({
+                "code": code,
+                "name": device_display_name()
+            })
+            .to_string();
+            let resp = post_redeem_coupon(
+                &redeem_url,
+                &st.mirrors,
+                &body,
+                &dev_headers,
+                uplink.as_ref(),
+                running,
+                app_version(),
+            )
+            .await?;
+            let raw_sub = resp
+                .get("subUrl")
+                .and_then(|v| v.as_str())
+                .map(|s| s.to_string())
+                .or_else(|| {
+                    resp.get("token")
+                        .and_then(|v| v.as_str())
+                        .map(|t| format!("https://{DEFAULT_SERVER}/sub/{t}"))
+                })
+                .ok_or_else(|| "Sunucudan abonelik bilgisi alınamadı.".to_string())?;
+            let norm = normalize_subscription(&raw_sub, DEFAULT_SERVER)?;
+            let url = migrate_subscription_url(&norm, DEFAULT_SERVER, LEGACY_SERVERS);
+            update_store(|fresh| {
+                fresh.subscription = Some(Subscription {
+                    url,
+                    name: String::new(),
+                });
+            })?;
+            let vlist = self.pull_subscription().await?;
+            Ok(("Kupon aktive edildi ve abonelik bağlandı.".into(), vlist))
+        }
     }
 
     async fn stop_children_unlocked(

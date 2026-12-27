@@ -1,3 +1,4 @@
+use rand::Rng;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -7,7 +8,7 @@ use std::sync::{Mutex, OnceLock, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-use crate::links::migrate_subscription_url;
+use crate::links::{migrate_subscription_url, parse_mirrors_list};
 use crate::models::{Store, DEFAULT_SERVER, LEGACY_SERVERS, LOCAL_PORT};
 
 static DATA_DIR_CACHE: OnceLock<PathBuf> = OnceLock::new();
@@ -100,6 +101,39 @@ pub fn write_atomic(file: &Path, content: &str) -> Result<(), String> {
     Err(last_err)
 }
 
+fn generate_device_id() -> String {
+    let mut bytes = [0u8; 12];
+    rand::thread_rng().fill(&mut bytes);
+    hex::encode(bytes)
+}
+
+pub fn device_display_name() -> String {
+    let os = if cfg!(target_os = "windows") {
+        "Windows"
+    } else if cfg!(target_os = "macos") {
+        "macOS"
+    } else {
+        "Linux"
+    };
+    let host = std::env::var("HOSTNAME")
+        .or_else(|_| std::env::var("COMPUTERNAME"))
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| {
+            fs::read_to_string("/etc/hostname")
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_default();
+    let label = if host.is_empty() {
+        os.to_string()
+    } else {
+        format!("{os} · {}", host.trim())
+    };
+    label.chars().take(48).collect()
+}
+
 pub fn migrate_store(mut store: Store) -> Store {
     if store.locale != "en" {
         store.locale = "tr".into();
@@ -156,6 +190,13 @@ pub fn migrate_store(mut store: Store) -> Store {
     if !matches!(store.settings.sub_refresh_hours, 0 | 6 | 12 | 24) {
         store.settings.sub_refresh_hours = 12;
     }
+    let valid_dev_id = store.device_id.len() >= 16
+        && store.device_id.len() <= 64
+        && store.device_id.chars().all(|c| c.is_ascii_hexdigit());
+    if !valid_dev_id {
+        store.device_id = generate_device_id();
+    }
+    store.mirrors = parse_mirrors_list(&store.mirrors);
     store
 }
 
@@ -168,7 +209,7 @@ fn load_store_from_disk() -> Store {
     let path = data_path("profiles.json");
     let raw = match fs::read_to_string(&path) {
         Ok(s) => s,
-        Err(_) => return Store::default(),
+        Err(_) => return migrate_store(Store::default()),
     };
     let parsed: Store = match serde_json::from_str(&raw) {
         Ok(s) => s,

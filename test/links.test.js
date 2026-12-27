@@ -453,6 +453,27 @@ if (process.platform === "linux") {
   });
 }
 
+test("kupon kodu, aether:// deep link, cihaz ve ayna baslik ayristirma", () => {
+  assert.strictEqual(L.isCouponCode("AETH-ABCD-2345"), true);
+  assert.strictEqual(L.isCouponCode("aeth-abcd-2345"), true);
+  assert.strictEqual(L.isCouponCode("BAD-1234"), false);
+
+  assert.strictEqual(L.parseDeepLink("aether://sub/tok12345678"), "tok12345678");
+  assert.strictEqual(
+    L.parseDeepLink("aether://sub/https%3A%2F%2Fvpn.example.com%2Fsub%2Ftok12345678"),
+    "https://vpn.example.com/sub/tok12345678",
+  );
+  assert.strictEqual(L.parseDeepLink("https://vpn.example.com/sub/tok12345678"), null);
+
+  assert.deepStrictEqual(L.parseDevicesHeader("2/5"), { devicesUsed: 2, maxDevices: 5 });
+  assert.strictEqual(L.parseDevicesHeader("invalid"), null);
+
+  assert.deepStrictEqual(
+    L.parseMirrorsHeader("vlist.example.com, https://b.example.org/path, invalid"),
+    ["vlist.example.com", "b.example.org"],
+  );
+});
+
 (async () => {
   for (const t of asyncTests) {
     try {

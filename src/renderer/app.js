@@ -27,7 +27,7 @@ const copy = {
     addBtn: "+ Ekle",
     fetching: "güncelleniyor…",
     importLabel: "Abonelik kodu veya profil linki",
-    importPlaceholder: "Abonelik kodu, https://…/sub/… veya vless:// / trojan:// / vmess:// linkleri",
+    importPlaceholder: "Abonelik kodu, AETH-XXXX-XXXX kupon, https://…/sub/… veya vless:// / trojan:// / vmess://",
     importAction: "İçe Aktar",
     cancelBtn: "İptal",
     clearSub: "Aboneliği Kaldır",
@@ -61,6 +61,16 @@ const copy = {
     pkgAkk: "AKK",
     pkgResetDaily: "Her gün sıfırlanır",
     pkgResetMonthly: "Her ay sıfırlanır",
+    pkgDevicesUnit: "cihaz",
+    couponBtn: "Kupon Kullan",
+    couponBusy: "Uygulanıyor…",
+    alertQuota: "Kota doldu — bağlantı kapalı. Kupon yükleyebilir veya yöneticiyle iletişime geçebilirsiniz.",
+    alertExpired: "Abonelik süresi doldu — devam etmek için kupon kullanın veya yenileyin.",
+    alertSuspended: "Hesap yönetici tarafından askıya alınmış.",
+    alertDeviceLimit: (u, m) => `Cihaz limiti doldu (${u}/${m}). Web portalından eski bir cihazı kaldırın.`,
+    alertAkk: (sp) => `Kota doldu · AKK aktif${sp ? ` (${sp} Mbps)` : ""}.`,
+    alertQuotaNear: (pct) => `Kota kullanımınız %${pct} seviyesine ulaştı.`,
+    alertExpiryNear: (days) => (days <= 1 ? "Aboneliğinizin bitmesine 1 günden az kaldı." : `Aboneliğinizin bitmesine ${days} gün kaldı.`),
     serverWarpDomains: "WARP · Bölgesel",
     serverWarpAll: "WARP · Tüm Trafik",
     serverNoticeLabel: "Sunucu Duyurusu",
@@ -161,7 +171,7 @@ const copy = {
     addBtn: "+ Add",
     fetching: "updating…",
     importLabel: "Subscription code or profile links",
-    importPlaceholder: "Subscription code, https://…/sub/… or vless:// / trojan:// / vmess:// links",
+    importPlaceholder: "Subscription code, AETH-XXXX-XXXX coupon, https://…/sub/… or vless:// / trojan:// / vmess://",
     importAction: "Import",
     cancelBtn: "Cancel",
     clearSub: "Unlink Subscription",
@@ -195,6 +205,16 @@ const copy = {
     pkgAkk: "FUP",
     pkgResetDaily: "Resets daily",
     pkgResetMonthly: "Resets monthly",
+    pkgDevicesUnit: "devices",
+    couponBtn: "Redeem",
+    couponBusy: "Redeeming…",
+    alertQuota: "Quota exhausted — access paused. Redeem a coupon or contact your admin.",
+    alertExpired: "Subscription expired — redeem a coupon or renew to continue.",
+    alertSuspended: "Account has been suspended by the administrator.",
+    alertDeviceLimit: (u, m) => `Device limit reached (${u}/${m}). Remove an old device from the web portal.`,
+    alertAkk: (sp) => `Quota reached · FUP active${sp ? ` (${sp} Mbps)` : ""}.`,
+    alertQuotaNear: (pct) => `Quota usage reached ${pct}%.`,
+    alertExpiryNear: (days) => (days <= 1 ? "Subscription expires in less than 1 day." : `Subscription expires in ${days} days.`),
     serverWarpDomains: "WARP · Selective",
     serverWarpAll: "WARP · All Traffic",
     serverNoticeLabel: "Server Notice",
@@ -478,22 +498,54 @@ function fmtQuotaReset(info, T) {
   return "";
 }
 
+function computePackageAlert(info, T) {
+  if (!info) return null;
+  const st = String(info.status || "").toLowerCase();
+  if (st === "device_limit") {
+    return { tone: "err", text: T.alertDeviceLimit(info.devicesUsed || 0, info.maxDevices || 0) };
+  }
+  if (st === "suspended") return { tone: "err", text: T.alertSuspended };
+  if (st === "expired") return { tone: "err", text: T.alertExpired };
+  if (st === "quota") return { tone: "err", text: T.alertQuota };
+  if (st === "akk") return { tone: "warn", text: T.alertAkk(info.speedLimitMbps || 0) };
+
+  const used = (info.upload || 0) + (info.download || 0);
+  const total = info.total || 0;
+  if (total > 0) {
+    const pct = Math.min(100, Math.round((used / total) * 100));
+    if (pct >= 85) return { tone: "warn", text: T.alertQuotaNear(pct) };
+  }
+  if (info.expire > 0) {
+    const remMs = info.expire * 1000 - Date.now();
+    if (remMs <= 0) return { tone: "err", text: T.alertExpired };
+    const remDays = Math.ceil(remMs / 86400000);
+    if (remDays <= 3) return { tone: "warn", text: T.alertExpiryNear(remDays) };
+  }
+  return null;
+}
+
 function renderQuota(T) {
   const sq = $("sidebarQuota");
   const strip = $("subStrip");
   const grid = $("pkgGrid");
   const metaWrap = $("serverMetaWrap");
+  const alertBanner = $("pkgAlertBanner");
   if (!subscription) {
     sq.hidden = true;
     strip.hidden = true;
     metaWrap.hidden = true;
+    if (alertBanner) alertBanner.hidden = true;
     return;
   }
   strip.hidden = false;
+  if ($("couponBtn") && !$("couponBtn").disabled) $("couponBtn").textContent = T.couponBtn;
   if (!subInfo) {
     sq.hidden = true;
     grid.hidden = true;
     metaWrap.hidden = true;
+    if (alertBanner) alertBanner.hidden = true;
+    if ($("pkgPlanBadge")) $("pkgPlanBadge").hidden = true;
+    if ($("pkgDevicesBadge")) $("pkgDevicesBadge").hidden = true;
     $("subStripInfo").textContent = `${subscription} · ${profiles.length}`;
     return;
   }
@@ -511,12 +563,26 @@ function renderQuota(T) {
   const spd = fmtSpeedLimit(subInfo, T);
   const resetTxt = fmtQuotaReset(subInfo, T);
   const userName = String(subInfo.userName || "").trim();
+  const planName = String(subInfo.plan || "").trim();
+  const devUsed = Number(subInfo.devicesUsed) || 0;
+  const maxDev = Number(subInfo.maxDevices) || 0;
   const barCls = pct >= 90 ? "err" : (pct >= 75 ? "warn" : "");
+
+  // Smart package alert banner
+  if (alertBanner) {
+    const alert = computePackageAlert(subInfo, T);
+    alertBanner.hidden = !alert;
+    if (alert) {
+      alertBanner.className = `banner ${alert.tone === "err" ? "err-banner" : "warn-banner"}`;
+      $("pkgAlertText").textContent = alert.text;
+    }
+  }
 
   // Sidebar compact package card
   sq.hidden = false;
-  $("sqUser").hidden = !userName;
-  $("sqUser").textContent = userName;
+  const sideLabel = [userName, planName].filter(Boolean).join(" · ");
+  $("sqUser").hidden = !sideLabel;
+  $("sqUser").textContent = sideLabel;
   $("sqText").textContent = qStr;
   $("sqTrack").hidden = total <= 0;
   $("sqFill").style.width = `${pct}%`;
@@ -525,8 +591,22 @@ function renderQuota(T) {
   $("sqSpeed").classList.toggle("limited", spd.limited);
   $("sqExpire").textContent = eStr;
 
-  // Servers page 3-column package summary card
+  // Servers page package summary card
   $("subStripInfo").textContent = userName || subscription;
+  if ($("pkgPlanBadge")) {
+    $("pkgPlanBadge").hidden = !planName;
+    $("pkgPlanBadge").textContent = planName;
+  }
+  if ($("pkgDevicesBadge")) {
+    const showDev = maxDev > 0 || devUsed > 0;
+    $("pkgDevicesBadge").hidden = !showDev;
+    if (showDev) {
+      $("pkgDevicesBadge").textContent = maxDev > 0
+        ? `${devUsed}/${maxDev} ${T.pkgDevicesUnit}`
+        : `${devUsed} ${T.pkgDevicesUnit}`;
+      $("pkgDevicesBadge").classList.toggle("err", maxDev > 0 && devUsed >= maxDev);
+    }
+  }
   grid.hidden = false;
   $("pkgQuotaLbl").textContent = T.pkgQuota;
   $("pkgQuotaVal").textContent = qStr;
@@ -1191,6 +1271,37 @@ $("clearSubBtn").addEventListener("click", async () => {
   subInfo = null;
   paint();
 });
+const runCouponRedeem = async () => {
+  const input = $("couponInput");
+  const btn = $("couponBtn");
+  const msg = $("couponMsg");
+  const code = (input.value || "").trim().toUpperCase();
+  if (!code) return;
+  btn.disabled = true;
+  btn.textContent = L().couponBusy;
+  msg.hidden = false;
+  msg.className = "coupon-msg";
+  msg.textContent = "…";
+  try {
+    const res = await window.aether.redeemCoupon(code);
+    input.value = "";
+    msg.className = "coupon-msg ok";
+    msg.textContent = (res && res.message) || "OK";
+    await refresh();
+  } catch (e) {
+    msg.className = "coupon-msg err";
+    msg.textContent = String((e && e.message) || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
+  } finally {
+    btn.disabled = false;
+    btn.textContent = L().couponBtn;
+  }
+};
+if ($("couponBtn")) $("couponBtn").addEventListener("click", runCouponRedeem);
+if ($("couponInput")) {
+  $("couponInput").addEventListener("keydown", (e) => {
+    if (e.key === "Enter") { e.preventDefault(); runCouponRedeem(); }
+  });
+}
 $("nodeSearch").addEventListener("input", (e) => { nodeSearch = e.target.value; renderServers(L()); });
 $("pingAllBtn").addEventListener("click", async () => {
   if (pingingAll || !profiles.length) return;

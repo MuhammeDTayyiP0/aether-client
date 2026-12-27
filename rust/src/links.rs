@@ -1125,6 +1125,107 @@ pub fn parse_sub_userinfo(header: &str) -> Option<SubInfo> {
     })
 }
 
+pub fn is_coupon_code(input: &str) -> bool {
+    let t = input.trim().to_ascii_uppercase();
+    let bytes = t.as_bytes();
+    if bytes.len() != 14 {
+        return false;
+    }
+    &bytes[0..5] == b"AETH-"
+        && bytes[9] == b'-'
+        && bytes[5..9].iter().all(|b| b.is_ascii_alphanumeric())
+        && bytes[10..14].iter().all(|b| b.is_ascii_alphanumeric())
+}
+
+pub fn parse_deep_link(input: &str) -> Option<String> {
+    let raw = input.trim();
+    if raw.len() < 9 || !raw[..9].eq_ignore_ascii_case("aether://") {
+        return None;
+    }
+    let rest = &raw[9..];
+    let (head, query) = match rest.split_once('?') {
+        Some((h, q)) => (h, Some(q)),
+        None => (rest, None),
+    };
+    let head = head.trim_start_matches('/');
+    let mut parts = head.splitn(2, '/');
+    let host = parts.next().unwrap_or("").to_ascii_lowercase();
+    let tail = parts.next().unwrap_or("").trim();
+
+    if host == "sub" {
+        let val = percent_decode(tail).trim().to_string();
+        if !val.is_empty() {
+            return Some(val);
+        }
+    }
+    if host == "import" || host == "sub" {
+        if let Some(q) = query {
+            let map = parse_raw_query(Some(q));
+            if let Some(val) = map
+                .get("url")
+                .or_else(|| map.get("token"))
+                .or_else(|| map.get("code"))
+            {
+                let trimmed = val.trim();
+                if !trimmed.is_empty() {
+                    return Some(trimmed.to_string());
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_devices_header(raw: &str) -> Option<(u32, u32)> {
+    let (u, m) = raw.trim().split_once('/')?;
+    let used = u.trim().parse::<u32>().ok()?;
+    let max = m.trim().parse::<u32>().ok()?;
+    Some((used, max))
+}
+
+fn is_valid_mirror_host(host: &str) -> bool {
+    let h = host.trim().to_ascii_lowercase();
+    if h.len() < 4 || h.len() > 253 || !h.contains('.') {
+        return false;
+    }
+    if h.starts_with('.') || h.ends_with('.') || h.contains("..") {
+        return false;
+    }
+    h.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'-')
+}
+
+pub fn parse_mirrors_list(items: &[String]) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in items {
+        let clean = item
+            .trim()
+            .trim_start_matches("https://")
+            .trim_start_matches("http://")
+            .split('/')
+            .next()
+            .unwrap_or("")
+            .trim()
+            .to_ascii_lowercase();
+        if is_valid_mirror_host(&clean) && !out.contains(&clean) {
+            out.push(clean);
+            if out.len() >= 10 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+pub fn parse_mirrors_str(raw: &str) -> Vec<String> {
+    let parts: Vec<String> = raw
+        .split(|c: char| c == ',' || c == ';' || c.is_whitespace())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .collect();
+    parse_mirrors_list(&parts)
+}
+
 pub fn parse_aether_headers(headers: &HashMap<String, String>, info: &mut SubInfo) {
     for (k, v) in headers {
         let key = k.trim().to_ascii_lowercase();
@@ -1160,9 +1261,28 @@ pub fn parse_aether_headers(headers: &HashMap<String, String>, info: &mut SubInf
                     info.notice = dec.trim().to_string();
                 }
             }
+            "x-aether-plan" => {
+                if val.is_empty() {
+                    info.plan.clear();
+                } else if let Ok(dec) = decode_base64_flexible(val) {
+                    info.plan = dec.trim().to_string();
+                }
+            }
+            "x-aether-devices" => {
+                if let Some((used, max)) = parse_devices_header(val) {
+                    info.devices_used = used;
+                    info.max_devices = max;
+                }
+            }
+            "x-aether-mirrors" => {
+                info.mirrors = parse_mirrors_str(val);
+            }
             "x-aether-status" => {
                 let s = val.to_ascii_lowercase();
-                if matches!(s.as_str(), "active" | "akk" | "quota" | "expired" | "suspended") {
+                if matches!(
+                    s.as_str(),
+                    "active" | "akk" | "quota" | "expired" | "suspended" | "device_limit"
+                ) {
                     info.status = s;
                 }
             }
@@ -1191,7 +1311,11 @@ pub fn parse_subscription_meta(body: &str) -> Option<SubInfo> {
         || j.get("notice").is_some()
         || j.get("user").is_some()
         || j.get("status").is_some()
-        || j.get("quotaReset").is_some();
+        || j.get("quotaReset").is_some()
+        || j.get("plan").is_some()
+        || j.get("devicesUsed").is_some()
+        || j.get("maxDevices").is_some()
+        || j.get("mirrors").is_some();
     if !has_usage && !has_aether {
         return None;
     }
@@ -1236,9 +1360,28 @@ pub fn parse_subscription_meta(body: &str) -> Option<SubInfo> {
     if let Some(u) = j.get("user").and_then(|v| v.as_str()) {
         info.user_name = u.trim().to_string();
     }
+    if let Some(p) = j.get("plan").and_then(|v| v.as_str()) {
+        info.plan = p.trim().to_string();
+    }
+    if let Some(du) = j.get("devicesUsed").and_then(|v| v.as_u64()) {
+        info.devices_used = du.min(u32::MAX as u64) as u32;
+    }
+    if let Some(md) = j.get("maxDevices").and_then(|v| v.as_u64()) {
+        info.max_devices = md.min(u32::MAX as u64) as u32;
+    }
+    if let Some(arr) = j.get("mirrors").and_then(|v| v.as_array()) {
+        let raw_list: Vec<String> = arr
+            .iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .collect();
+        info.mirrors = parse_mirrors_list(&raw_list);
+    }
     if let Some(st) = j.get("status").and_then(|v| v.as_str()) {
         let s = st.trim().to_ascii_lowercase();
-        if matches!(s.as_str(), "active" | "akk" | "quota" | "expired" | "suspended") {
+        if matches!(
+            s.as_str(),
+            "active" | "akk" | "quota" | "expired" | "suspended" | "device_limit"
+        ) {
             info.status = s;
         }
     }
@@ -2259,6 +2402,10 @@ mod tests {
         headers.insert("X-Aether-Warp".into(), "domains".into());
         headers.insert("X-Aether-User".into(), STANDARD.encode("Ahmet Yılmaz"));
         headers.insert("X-Aether-Notice".into(), STANDARD.encode("Bakım bu gece 03:00'te"));
+        headers.insert("X-Aether-Plan".into(), STANDARD.encode("Pro Paket"));
+        headers.insert("X-Aether-Devices".into(), "2/3".into());
+        headers.insert("X-Aether-Mirrors".into(), "m1.example.com, m2.example.com, invalid".into());
+        headers.insert("X-Aether-Status".into(), "device_limit".into());
 
         let mut info = SubInfo::default();
         parse_aether_headers(&headers, &mut info);
@@ -2266,6 +2413,25 @@ mod tests {
         assert_eq!(info.warp_mode, "domains");
         assert_eq!(info.user_name, "Ahmet Yılmaz");
         assert_eq!(info.notice, "Bakım bu gece 03:00'te");
+        assert_eq!(info.plan, "Pro Paket");
+        assert_eq!(info.devices_used, 2);
+        assert_eq!(info.max_devices, 3);
+        assert_eq!(info.mirrors, vec!["m1.example.com", "m2.example.com"]);
+        assert_eq!(info.status, "device_limit");
+
+        assert!(is_coupon_code("AETH-9K2M-7P4Q"));
+        assert!(is_coupon_code("aeth-1234-abcd"));
+        assert!(!is_coupon_code("AETH-123-ABCD"));
+        assert!(!is_coupon_code("https://example.com/sub/abcdef12"));
+        assert_eq!(
+            parse_deep_link("aether://sub/myToken_123456"),
+            Some("myToken_123456".to_string())
+        );
+        assert_eq!(
+            parse_deep_link("aether://import?url=https%3A%2F%2Fvpn.example.com%2Fsub%2Fabc12345"),
+            Some("https://vpn.example.com/sub/abc12345".to_string())
+        );
+        assert_eq!(parse_deep_link("https://example.com/sub/abc12345"), None);
 
         // JSON subscription meta + raw_uri preservation (links & nodes.uri)
         let uri1 = format!("vless://{UUID}@{D}:443?encryption=none&type=ws&host={D}&path=%2Fp&security=tls&sni={D}#WS1");
@@ -2278,6 +2444,10 @@ mod tests {
             "speedLimitMbps": 15,
             "warpMode": "all",
             "notice": "Hoş geldiniz",
+            "plan": "Standart",
+            "devicesUsed": 1,
+            "maxDevices": 3,
+            "mirrors": ["mirror1.example.com", "bad"],
             "links": [uri1, uri2]
         })
         .to_string();
@@ -2289,6 +2459,10 @@ mod tests {
         assert_eq!(meta.speed_limit_mbps, 15);
         assert_eq!(meta.warp_mode, "all");
         assert_eq!(meta.notice, "Hoş geldiniz");
+        assert_eq!(meta.plan, "Standart");
+        assert_eq!(meta.devices_used, 1);
+        assert_eq!(meta.max_devices, 3);
+        assert_eq!(meta.mirrors, vec!["mirror1.example.com"]);
 
         let profs = parse_subscription(&json_sub).expect("parse ok");
         assert_eq!(profs.len(), 2);

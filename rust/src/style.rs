@@ -1030,3 +1030,15 @@ pub fn draw_chevron_right(painter: &egui::Painter, center: Pos2, size: f32, col:
     ];
     painter.add(Shape::line(pts, st(1.5, col)));
 }
+
+/// Crisp user profile icon for Account nav
+pub fn draw_account_icon(painter: &egui::Painter, center: Pos2, size: f32, col: Color32) {
+    let head_r = size * 0.23;
+    let head_c = Pos2::new(center.x, center.y - size * 0.21);
+    painter.circle_stroke(head_c, head_r, st(1.4, col));
+    let arc_c = Pos2::new(center.x, center.y + size * 0.48);
+    let arc_r = size * 0.44;
+    let start = -std::f32::consts::PI * 0.84;
+    let sweep = std::f32::consts::PI * 0.68;
+    draw_rounded_arc(painter, arc_c, arc_r, start, sweep, 14, 1.4, col);
+}

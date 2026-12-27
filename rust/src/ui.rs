@@ -10,9 +10,10 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::core::{app_version, AppEvent, CoreManager};
 use crate::drawer_panels::{
-    draw_diagnostics_page, draw_extra_subs_list, draw_node_row_ping_badge, draw_nodes_search_bar,
-    draw_nodes_toolbar, draw_qr_btn, draw_server_meta_badges, draw_settings_page, draw_star_btn,
-    AppPage, PageAction, ServerFilter, SettingsViewState,
+    draw_account_page, draw_diagnostics_page, draw_extra_subs_list, draw_node_row_ping_badge,
+    draw_nodes_search_bar, draw_nodes_toolbar, draw_qr_btn, draw_server_meta_badges,
+    draw_settings_page, draw_star_btn, AccountViewState, AppPage, AuthTab, PageAction,
+    ServerFilter, SettingsViewState,
 };
 use crate::i18n::{mitm_desc, strings};
 use crate::links::{
@@ -20,9 +21,9 @@ use crate::links::{
     normalize_subscription, parse_deep_link, parse_link, parse_subscription,
 };
 use crate::models::{
-    DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, StatusPayload, SubInfo,
-    Subscription, SystemProxyInfo, UpdateInfo, VlistPayload, VpnSettings, DEFAULT_SERVER,
-    LEGACY_SERVERS,
+    AccountMePayload, AccountSession, AuthConfig, DiagnosticReport, ExitGeoInfo, NetworkInfo,
+    NodePingResult, Profile, SessionItem, StatusPayload, SubInfo, Subscription, SystemProxyInfo,
+    UpdateInfo, VlistPayload, VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
 };
 use crate::qr::{draw_qr_modal, profile_to_share_uri, QrModalAction};
 use crate::shader::{GpuShaders, SilkUniforms};
@@ -33,12 +34,12 @@ use crate::store::{
     effective_local_port, load_store, mask_subscription, update_store, update_store_bg,
 };
 use crate::style::{
-    build_palette, draw_chevron_right, draw_copy_glyph, draw_diag_icon, draw_gradient_circle,
-    draw_power_icon, draw_rounded_arc, draw_servers_icon, draw_settings_icon,
-    draw_shield_icon, draw_sparkline, font_mono, font_reg, font_semi, icon_x_btn, install_fonts,
-    layout_single_line_ellipsis, mood_def, paint_accent_pill, paint_gradient_bar, paint_pillow,
-    paint_vertical_fade_rect, pill_btn, seg_btn, silk_target_intensity, silk_target_wave_alpha, st,
-    Palette,
+    build_palette, draw_account_icon, draw_chevron_right, draw_copy_glyph, draw_diag_icon,
+    draw_gradient_circle, draw_power_icon, draw_rounded_arc, draw_servers_icon,
+    draw_settings_icon, draw_shield_icon, draw_sparkline, font_mono, font_reg, font_semi,
+    icon_x_btn, install_fonts, layout_single_line_ellipsis, mood_def, paint_accent_pill,
+    paint_gradient_bar, paint_pillow, paint_vertical_fade_rect, pill_btn, seg_btn,
+    silk_target_intensity, silk_target_wave_alpha, st, Palette,
 };
 use crate::sysproxy::{
     clear_system_proxy_async, is_autostart_enabled, launch_isolated_browser, set_autostart,
@@ -71,6 +72,13 @@ enum UiResult {
     ExtraSubRemoved(Vec<Profile>, Vec<Subscription>),
     MetaRefreshDone(Option<VlistPayload>),
     CouponDone(Result<(String, VlistPayload), String>),
+    AuthConfigDone(Result<AuthConfig, String>),
+    AuthSessionDone(Result<(AccountMePayload, VlistPayload), String>),
+    AccountMeDone(Result<AccountMePayload, String>),
+    AccountLogoutDone(Result<Vec<Profile>, String>),
+    AccountSessionsDone(Result<Vec<SessionItem>, String>),
+    AccountPasswordDone(Result<Vec<SessionItem>, String>),
+    AccountRotateMobileDone(Result<String, String>),
 }
 
 pub struct AetherApp {
@@ -128,6 +136,29 @@ pub struct AetherApp {
     coupon_input: String,
     coupon_busy: bool,
     coupon_feedback: Option<(String, bool, Instant)>,
+
+    // Account system state (Seçenek 1)
+    auth: Option<AccountSession>,
+    auth_config: Option<AuthConfig>,
+    auth_sessions: Vec<SessionItem>,
+    auth_tab: AuthTab,
+    auth_server: String,
+    auth_server_open: bool,
+    auth_username: String,
+    auth_password: String,
+    auth_email: String,
+    auth_coupon: String,
+    auth_recovery_in: String,
+    auth_show_pw: bool,
+    auth_busy: bool,
+    auth_feedback: Option<(String, bool, Instant)>,
+    recovery_banner: Option<String>,
+    recovery_copied_until: Option<Instant>,
+    mobile_copied_until: Option<Instant>,
+    pw_cur: String,
+    pw_new: String,
+    pw_revoke_others: bool,
+    pw_busy: bool,
 
     // Navigation & UI state
     page: AppPage,
@@ -272,9 +303,11 @@ impl AetherApp {
         };
         let tun_mode = store.tun_mode;
 
-        // Background startup: reap orphaned cores, clear stale proxy, warm TLS/caps, refresh sub, check updates
+        // Background startup: reap orphaned cores, clear stale proxy, warm TLS/caps, refresh sub/account, check updates
         let mgr_bg = mgr.clone();
-        let has_sub = store.subscription.is_some() || !store.extra_subscriptions.is_empty();
+        let has_auth = store.auth.is_some();
+        let has_sub =
+            has_auth || store.subscription.is_some() || !store.extra_subscriptions.is_empty();
         let res_tx_upd = res_tx.clone();
         let ctx_upd = cc.egui_ctx.clone();
         rt.spawn(async move {
@@ -291,6 +324,15 @@ impl AetherApp {
                     Ok(v) => mgr_bg.emit(AppEvent::Vlist(v)),
                     Err(e) => mgr_bg.emit(AppEvent::VlistError(e)),
                 }
+            }
+            if has_auth {
+                let me = mgr_bg.account_refresh_me().await;
+                let _ = res_tx_upd.send(UiResult::AccountMeDone(me));
+                ctx_upd.request_repaint();
+            } else {
+                let cfg = mgr_bg.fetch_auth_config(DEFAULT_SERVER).await;
+                let _ = res_tx_upd.send(UiResult::AuthConfigDone(cfg));
+                ctx_upd.request_repaint();
             }
             let upd = check_for_update(app_version(), None).await;
             let _ = res_tx_upd.send(UiResult::UpdateChecked(upd));
@@ -360,6 +402,32 @@ impl AetherApp {
             coupon_input: String::new(),
             coupon_busy: false,
             coupon_feedback: None,
+            auth_server: store
+                .auth
+                .as_ref()
+                .map(|a| a.server.clone())
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or_else(|| DEFAULT_SERVER.to_string()),
+            auth: store.auth,
+            auth_config: None,
+            auth_sessions: Vec::new(),
+            auth_tab: AuthTab::Login,
+            auth_server_open: false,
+            auth_username: String::new(),
+            auth_password: String::new(),
+            auth_email: String::new(),
+            auth_coupon: String::new(),
+            auth_recovery_in: String::new(),
+            auth_show_pw: false,
+            auth_busy: false,
+            auth_feedback: None,
+            recovery_banner: None,
+            recovery_copied_until: None,
+            mobile_copied_until: None,
+            pw_cur: String::new(),
+            pw_new: String::new(),
+            pw_revoke_others: true,
+            pw_busy: false,
             page: AppPage::Connect,
             server_filter: ServerFilter::All,
             focus_server_search: false,
@@ -843,7 +911,10 @@ impl AetherApp {
     }
 
     fn trigger_meta_refresh(&mut self, ctx: &egui::Context) {
-        if self.meta_refreshing || self.refreshing || self.subscription.is_empty() {
+        if self.meta_refreshing
+            || self.refreshing
+            || (self.auth.is_none() && self.subscription.is_empty())
+        {
             return;
         }
         self.meta_refreshing = true;
@@ -854,6 +925,191 @@ impl AetherApp {
         self.rt.spawn(async move {
             let res = mgr.refresh_sub_metadata().await;
             let _ = tx.send(UiResult::MetaRefreshDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_fetch_auth_config(&mut self, ctx: &egui::Context) {
+        let srv = self.auth_server.clone();
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.fetch_auth_config(&srv).await;
+            let _ = tx.send(UiResult::AuthConfigDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_login(&mut self, ctx: &egui::Context) {
+        if self.auth_busy {
+            return;
+        }
+        let srv = self.auth_server.clone();
+        let u = self.auth_username.trim().to_string();
+        let p = self.auth_password.clone();
+        if u.is_empty() || p.is_empty() {
+            self.auth_feedback = Some((
+                "Kullanıcı adı ve şifre girin.".into(),
+                false,
+                Instant::now() + Duration::from_secs(5),
+            ));
+            return;
+        }
+        self.auth_busy = true;
+        self.auth_feedback = None;
+        self.clear_error();
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_login(&srv, &u, &p).await;
+            let _ = tx.send(UiResult::AuthSessionDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_register(&mut self, ctx: &egui::Context) {
+        if self.auth_busy {
+            return;
+        }
+        let srv = self.auth_server.clone();
+        let u = self.auth_username.trim().to_string();
+        let p = self.auth_password.clone();
+        let em = self.auth_email.trim().to_string();
+        let cp = self.auth_coupon.trim().to_string();
+        self.auth_busy = true;
+        self.auth_feedback = None;
+        self.clear_error();
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_register(&srv, &u, &p, &em, &cp).await;
+            let _ = tx.send(UiResult::AuthSessionDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_recover(&mut self, ctx: &egui::Context) {
+        if self.auth_busy {
+            return;
+        }
+        let srv = self.auth_server.clone();
+        let u = self.auth_username.trim().to_string();
+        let rc = self.auth_recovery_in.trim().to_string();
+        let np = self.auth_password.clone();
+        self.auth_busy = true;
+        self.auth_feedback = None;
+        self.clear_error();
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_recover(&srv, &u, &rc, &np).await;
+            let _ = tx.send(UiResult::AuthSessionDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_refresh_me(&mut self, ctx: &egui::Context) {
+        if self.auth_busy || self.auth.is_none() {
+            return;
+        }
+        self.auth_busy = true;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let _ = mgr.pull_subscription().await.map(|v| mgr.emit(AppEvent::Vlist(v)));
+            let res = mgr.account_refresh_me().await;
+            let _ = tx.send(UiResult::AccountMeDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_logout(&mut self, ctx: &egui::Context) {
+        if self.auth_busy {
+            return;
+        }
+        self.auth_busy = true;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_logout().await;
+            let _ = tx.send(UiResult::AccountLogoutDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_logout_others(&mut self, ctx: &egui::Context) {
+        if self.auth_busy {
+            return;
+        }
+        self.auth_busy = true;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_logout_others().await;
+            let _ = tx.send(UiResult::AccountSessionsDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_revoke_session(&mut self, ctx: &egui::Context, sid: String) {
+        if self.auth_busy {
+            return;
+        }
+        self.auth_busy = true;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_revoke_session(&sid).await;
+            let _ = tx.send(UiResult::AccountSessionsDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_change_password(&mut self, ctx: &egui::Context) {
+        if self.pw_busy {
+            return;
+        }
+        let cur = self.pw_cur.clone();
+        let next = self.pw_new.clone();
+        let rev = self.pw_revoke_others;
+        if cur.is_empty() || next.len() < 6 {
+            self.auth_feedback = Some((
+                "Mevcut şifre ve en az 6 karakterli yeni şifre girin.".into(),
+                false,
+                Instant::now() + Duration::from_secs(5),
+            ));
+            return;
+        }
+        self.pw_busy = true;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_change_password(&cur, &next, rev).await;
+            let _ = tx.send(UiResult::AccountPasswordDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_rotate_mobile(&mut self, ctx: &egui::Context) {
+        if self.auth_busy {
+            return;
+        }
+        self.auth_busy = true;
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_rotate_mobile_token().await;
+            let _ = tx.send(UiResult::AccountRotateMobileDone(res));
             c.request_repaint();
         });
     }
@@ -883,8 +1139,9 @@ impl AetherApp {
         if self.refreshing {
             return;
         }
-        if self.subscription.is_empty() && self.extra_subscriptions.is_empty() {
-            self.import_open = true;
+        if self.auth.is_none() && self.subscription.is_empty() && self.extra_subscriptions.is_empty()
+        {
+            self.page = AppPage::Account;
             self.set_error(strings(&self.locale).need_sub);
             return;
         }
@@ -1257,6 +1514,11 @@ impl AetherApp {
                     self.sync_tray();
                 }
                 AppEvent::VlistError(msg) => self.set_error(&msg),
+                AppEvent::AccountExpired => {
+                    self.auth = None;
+                    self.auth_sessions.clear();
+                    self.set_error(strings(&self.locale).acct_session_expired);
+                }
                 AppEvent::ShowWindow => {
                     self.window_hidden = false;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
@@ -1307,7 +1569,7 @@ impl AetherApp {
                         match res {
                             Ok(st) => {
                                 self.apply_status(st);
-                                if !self.subscription.is_empty() {
+                                if self.auth.is_some() || !self.subscription.is_empty() {
                                     self.trigger_meta_refresh(ctx);
                                 }
                             }
@@ -1335,7 +1597,7 @@ impl AetherApp {
                         match res {
                             Ok(st) => {
                                 self.apply_status(st);
-                                if !self.subscription.is_empty() {
+                                if self.auth.is_some() || !self.subscription.is_empty() {
                                     self.trigger_meta_refresh(ctx);
                                 }
                             }
@@ -1563,6 +1825,144 @@ impl AetherApp {
                         }
                     }
                 }
+                UiResult::AuthConfigDone(res) => {
+                    if let Ok(cfg) = res {
+                        self.auth_config = Some(cfg);
+                    }
+                }
+                UiResult::AuthSessionDone(res) => {
+                    self.auth_busy = false;
+                    match res {
+                        Ok((me, v)) => {
+                            self.auth = Some(me.session);
+                            self.auth_sessions = me.sessions;
+                            if let Some(rc) = me.recovery_code {
+                                self.recovery_banner = Some(rc);
+                            }
+                            self.profiles = v.profiles;
+                            self.sub_info = v.sub_info.or(Some(me.sub_info));
+                            self.remote_at = v.remote_at;
+                            if v.network.is_some() {
+                                self.network = v.network;
+                            }
+                            self.auth_password.clear();
+                            self.auth_coupon.clear();
+                            self.auth_recovery_in.clear();
+                            self.last_sub_refresh = Instant::now();
+                            self.last_meta_refresh = Instant::now();
+                            if !self
+                                .selected_id
+                                .as_deref()
+                                .map(|id| self.profiles.iter().any(|p| p.id == id))
+                                .unwrap_or(false)
+                            {
+                                self.selected_id = self.profiles.first().map(|p| p.id.clone());
+                            }
+                            self.save_ui_prefs();
+                            self.sync_tray();
+                        }
+                        Err(e) => {
+                            self.auth_feedback =
+                                Some((e, false, Instant::now() + Duration::from_secs(7)));
+                        }
+                    }
+                }
+                UiResult::AccountMeDone(res) => {
+                    self.auth_busy = false;
+                    match res {
+                        Ok(me) => {
+                            self.auth = Some(me.session);
+                            self.auth_sessions = me.sessions;
+                            self.sub_info = Some(me.sub_info);
+                        }
+                        Err(e) => {
+                            if self.page == AppPage::Account {
+                                self.auth_feedback =
+                                    Some((e, false, Instant::now() + Duration::from_secs(5)));
+                            }
+                        }
+                    }
+                }
+                UiResult::AccountLogoutDone(res) => {
+                    self.auth_busy = false;
+                    self.auth = None;
+                    self.auth_sessions.clear();
+                    self.recovery_banner = None;
+                    if let Ok(profiles) = res {
+                        self.profiles = profiles;
+                        if self.subscription.is_empty() {
+                            self.sub_info = None;
+                            self.remote_at = None;
+                        }
+                        if !self
+                            .selected_id
+                            .as_deref()
+                            .map(|id| self.profiles.iter().any(|p| p.id == id))
+                            .unwrap_or(false)
+                        {
+                            self.selected_id = self.profiles.first().map(|p| p.id.clone());
+                        }
+                        self.save_ui_prefs();
+                        self.sync_tray();
+                    }
+                }
+                UiResult::AccountSessionsDone(res) => {
+                    self.auth_busy = false;
+                    match res {
+                        Ok(list) => {
+                            self.auth_sessions = list;
+                            self.auth_feedback = Some((
+                                "Oturum listesi güncellendi.".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(4),
+                            ));
+                        }
+                        Err(e) => {
+                            self.auth_feedback =
+                                Some((e, false, Instant::now() + Duration::from_secs(6)));
+                        }
+                    }
+                }
+                UiResult::AccountPasswordDone(res) => {
+                    self.pw_busy = false;
+                    match res {
+                        Ok(list) => {
+                            self.pw_cur.clear();
+                            self.pw_new.clear();
+                            if !list.is_empty() {
+                                self.auth_sessions = list;
+                            }
+                            self.auth_feedback = Some((
+                                "Şifreniz başarıyla güncellendi.".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(5),
+                            ));
+                        }
+                        Err(e) => {
+                            self.auth_feedback =
+                                Some((e, false, Instant::now() + Duration::from_secs(6)));
+                        }
+                    }
+                }
+                UiResult::AccountRotateMobileDone(res) => {
+                    self.auth_busy = false;
+                    match res {
+                        Ok(url) => {
+                            if let Some(ref mut a) = self.auth {
+                                a.mobile_sub_url = url;
+                            }
+                            self.auth_feedback = Some((
+                                "Mobil abonelik linki yenilendi; eski link artık geçersiz.".into(),
+                                true,
+                                Instant::now() + Duration::from_secs(5),
+                            ));
+                        }
+                        Err(e) => {
+                            self.auth_feedback =
+                                Some((e, false, Instant::now() + Duration::from_secs(6)));
+                        }
+                    }
+                }
             }
         }
     }
@@ -1579,7 +1979,9 @@ impl AetherApp {
         // Periodic background subscription refresh if enabled
         if self.settings.sub_refresh_hours > 0
             && !self.refreshing
-            && (!self.subscription.is_empty() || !self.extra_subscriptions.is_empty())
+            && (self.auth.is_some()
+                || !self.subscription.is_empty()
+                || !self.extra_subscriptions.is_empty())
         {
             let interval = Duration::from_secs(u64::from(self.settings.sub_refresh_hours) * 3600);
             if now.duration_since(self.last_sub_refresh) >= interval {
@@ -1590,7 +1992,7 @@ impl AetherApp {
         // Lightweight HEAD metadata sync every 5 minutes to keep plan/speed/status/devices fresh
         if !self.meta_refreshing
             && !self.refreshing
-            && !self.subscription.is_empty()
+            && (self.auth.is_some() || !self.subscription.is_empty())
             && now.duration_since(self.last_meta_refresh) >= Duration::from_secs(300)
         {
             self.trigger_meta_refresh(ctx);
@@ -1716,6 +2118,20 @@ impl AetherApp {
         {
             self.coupon_feedback = None;
         }
+        if self
+            .auth_feedback
+            .as_ref()
+            .map(|(_, _, t)| now >= *t)
+            .unwrap_or(false)
+        {
+            self.auth_feedback = None;
+        }
+        if self.recovery_copied_until.map(|t| now >= t).unwrap_or(false) {
+            self.recovery_copied_until = None;
+        }
+        if self.mobile_copied_until.map(|t| now >= t).unwrap_or(false) {
+            self.mobile_copied_until = None;
+        }
     }
 
     fn paint_background(&self, painter: &egui::Painter, rect: Rect, pal: &Palette) {
@@ -1810,10 +2226,11 @@ impl AetherApp {
 
         s_ui.add_space(18.0);
 
-        // 2. Primary 4 Navigation Items
-        let nav_items: [(AppPage, &str); 4] = [
+        // 2. Primary 5 Navigation Items
+        let nav_items: [(AppPage, &str); 5] = [
             (AppPage::Connect, t.nav_connect),
             (AppPage::Servers, t.nav_servers),
+            (AppPage::Account, t.nav_account),
             (AppPage::Settings, t.nav_settings),
             (AppPage::Diagnostics, t.nav_diagnostics),
         ];
@@ -1864,6 +2281,7 @@ impl AetherApp {
                 match target_page {
                     AppPage::Connect => draw_shield_icon(p, ic, 14.0, icon_col),
                     AppPage::Servers => draw_servers_icon(p, ic, 13.5, icon_col),
+                    AppPage::Account => draw_account_icon(p, ic, 14.0, icon_col),
                     AppPage::Settings => draw_settings_icon(p, ic, 14.0, icon_col),
                     AppPage::Diagnostics => draw_diag_icon(p, ic, 14.0, icon_col),
                 }
@@ -1893,6 +2311,11 @@ impl AetherApp {
                     );
                 }
 
+                // Signed-in status dot on Account
+                if target_page == AppPage::Account && self.auth.is_some() {
+                    p.circle_filled(Pos2::new(r.right() - 12.0, r.center().y), 3.4, pal.ok);
+                }
+
                 // Pending-reconnect dot on Settings
                 if target_page == AppPage::Settings && self.running && self.settings_dirty_while_running {
                     p.circle_filled(Pos2::new(r.right() - 12.0, r.center().y), 3.5, pal.warn);
@@ -1901,6 +2324,14 @@ impl AetherApp {
 
             if resp.clicked() {
                 self.page = target_page;
+                if target_page == AppPage::Account {
+                    let c = s_ui.ctx().clone();
+                    if self.auth.is_some() {
+                        self.trigger_account_refresh_me(&c);
+                    } else if self.auth_config.is_none() {
+                        self.trigger_fetch_auth_config(&c);
+                    }
+                }
             }
             s_ui.add_space(4.0);
         }
@@ -1945,12 +2376,17 @@ impl AetherApp {
             );
         }
 
-        // Compact Package & Quota card right above status pill (when subscribed)
-        if !self.subscription.is_empty() {
+        // Compact Package & Quota card right above status pill (when signed in OR subscribed)
+        if self.auth.is_some() || !self.subscription.is_empty() {
             if let Some(ref info) = self.sub_info.clone() {
                 let (quota_str, exp_str, pct, has_total) = format_quota_info(info, t);
                 let (speed_str, has_speed_limit) = format_speed_limit(info, t);
-                let user_name = info.user_name.trim();
+                let user_name_owned = if let Some(ref a) = self.auth {
+                    format!("@{}", a.username)
+                } else {
+                    info.user_name.trim().to_string()
+                };
+                let user_name = user_name_owned.as_str();
                 let plan_name = info.plan.trim();
                 let header_line = match (user_name.is_empty(), plan_name.is_empty()) {
                     (false, false) => format!("{user_name} · {plan_name}"),
@@ -2042,7 +2478,11 @@ impl AetherApp {
                     p.galley(Pos2::new(q_rect.right() - 9.0 - eg.size().x, bot_y), eg, pal.muted);
                 }
                 if q_resp.clicked() {
-                    self.page = AppPage::Servers;
+                    self.page = if self.auth.is_some() {
+                        AppPage::Account
+                    } else {
+                        AppPage::Servers
+                    };
                 }
             }
         }
@@ -2462,23 +2902,32 @@ impl AetherApp {
         let card_rect = Rect::from_center_size(Pos2::new(cx, y + card_h * 0.5), Vec2::new(card_w, card_h));
 
         if self.profiles.is_empty() {
-            // Clean empty state CTA
+            // Clean empty state CTA (points directly to Aether Account Sign-In!)
             let cta_resp = ui.interact(card_rect, Id::new("empty_server_card"), Sense::click());
             if cta_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             let p = ui.painter();
             paint_accent_pill(p, card_rect, 13.0, pal);
+            let cta_label = if self.auth.is_none() {
+                t.account_empty_cta
+            } else {
+                t.empty_cta
+            };
             p.text(
                 card_rect.center(),
                 Align2::CENTER_CENTER,
-                t.empty_cta,
+                cta_label,
                 font_semi(13.5),
                 pal.on_accent,
             );
             if cta_resp.clicked() {
-                self.page = AppPage::Servers;
-                self.import_open = true;
+                if self.auth.is_none() {
+                    self.page = AppPage::Account;
+                } else {
+                    self.page = AppPage::Servers;
+                    self.import_open = true;
+                }
             }
         } else {
             let srv_resp = ui.interact(card_rect, Id::new("active_server_card"), Sense::click());
@@ -3605,6 +4054,51 @@ impl AetherApp {
                     }
                 }
                 PageAction::RemoveExtraSub(idx) => self.trigger_remove_extra_sub(ctx, idx),
+                PageAction::AccountLogin => self.trigger_account_login(ctx),
+                PageAction::AccountRegister => self.trigger_account_register(ctx),
+                PageAction::AccountRecover => self.trigger_account_recover(ctx),
+                PageAction::AccountRefreshMe => self.trigger_account_refresh_me(ctx),
+                PageAction::AccountLogout => self.trigger_account_logout(ctx),
+                PageAction::AccountLogoutOthers => self.trigger_account_logout_others(ctx),
+                PageAction::AccountRevokeSession(sid) => self.trigger_account_revoke_session(ctx, sid),
+                PageAction::AccountChangePassword => self.trigger_account_change_password(ctx),
+                PageAction::AccountRotateMobile => self.trigger_account_rotate_mobile(ctx),
+                PageAction::AccountShowMobileQr => {
+                    if let Some(ref a) = self.auth {
+                        if !a.mobile_sub_url.trim().is_empty() {
+                            self.qr_modal = Some((
+                                format!("@{} — Mobil Abonelik", a.username),
+                                a.mobile_sub_url.clone(),
+                            ));
+                            self.qr_copied_until = None;
+                        }
+                    }
+                }
+                PageAction::AccountCopyMobileLink => {
+                    if let Some(url) = self.auth.as_ref().map(|a| a.mobile_sub_url.clone()) {
+                        if !url.trim().is_empty() {
+                            self.copy_text(ctx, url);
+                            self.mobile_copied_until =
+                                Some(Instant::now() + Duration::from_millis(1400));
+                        }
+                    }
+                }
+                PageAction::AccountCopyRecovery => {
+                    if let Some(code) = self.recovery_banner.clone() {
+                        self.copy_text(ctx, code);
+                        self.recovery_copied_until =
+                            Some(Instant::now() + Duration::from_millis(1400));
+                    }
+                }
+                PageAction::AccountDismissRecovery => {
+                    self.recovery_banner = None;
+                }
+                PageAction::AccountRedeemCoupon => self.trigger_redeem_coupon(ctx),
+                PageAction::AccountGoExternalSub => {
+                    self.page = AppPage::Servers;
+                    self.import_open = true;
+                }
+                PageAction::AccountFetchConfig => self.trigger_fetch_auth_config(ctx),
             }
         }
     }
@@ -3657,9 +4151,11 @@ impl eframe::App for AetherApp {
                     self.page = AppPage::Connect;
                 } else if i.key_pressed(Key::Num2) {
                     self.page = AppPage::Servers;
-                } else if i.key_pressed(Key::Num3) || i.key_pressed(Key::Comma) {
+                } else if i.key_pressed(Key::Num3) {
+                    self.page = AppPage::Account;
+                } else if i.key_pressed(Key::Num4) || i.key_pressed(Key::Comma) {
                     self.page = AppPage::Settings;
-                } else if i.key_pressed(Key::Num4) {
+                } else if i.key_pressed(Key::Num5) {
                     self.page = AppPage::Diagnostics;
                 } else if i.key_pressed(Key::K) {
                     self.page = AppPage::Servers;
@@ -3747,6 +4243,63 @@ impl eframe::App for AetherApp {
                             content_rect.width(),
                             content_rect.bottom(),
                             &pal,
+                            &mut actions,
+                        );
+                    }
+                    AppPage::Account => {
+                        main_ui.label(
+                            RichText::new(t.nav_account)
+                                .font(font_semi(18.0))
+                                .color(pal.text),
+                        );
+                        main_ui.label(
+                            RichText::new(t.account_subtitle)
+                                .font(font_reg(11.2))
+                                .color(pal.muted),
+                        );
+                        main_ui.add_space(12.0);
+                        let rem_h = (content_rect.bottom() - main_ui.cursor().top()).max(160.0);
+                        let auth_fb = self
+                            .auth_feedback
+                            .as_ref()
+                            .map(|(s, ok, _)| (s.as_str(), *ok));
+                        let coup_fb = self
+                            .coupon_feedback
+                            .as_ref()
+                            .map(|(s, ok, _)| (s.as_str(), *ok));
+                        draw_account_page(
+                            &mut main_ui,
+                            content_rect.width(),
+                            rem_h,
+                            AccountViewState {
+                                auth: self.auth.as_ref(),
+                                sub_info: self.sub_info.as_ref(),
+                                auth_config: self.auth_config.as_ref(),
+                                sessions: &self.auth_sessions,
+                                auth_tab: &mut self.auth_tab,
+                                server: &mut self.auth_server,
+                                server_open: &mut self.auth_server_open,
+                                username: &mut self.auth_username,
+                                password: &mut self.auth_password,
+                                email: &mut self.auth_email,
+                                coupon_reg: &mut self.auth_coupon,
+                                recovery_in: &mut self.auth_recovery_in,
+                                show_pw: &mut self.auth_show_pw,
+                                auth_busy: self.auth_busy,
+                                auth_feedback: auth_fb,
+                                recovery_banner: self.recovery_banner.as_deref(),
+                                recovery_copied: self.recovery_copied_until.is_some(),
+                                mobile_copied: self.mobile_copied_until.is_some(),
+                                coupon_input: &mut self.coupon_input,
+                                coupon_busy: self.coupon_busy,
+                                coupon_feedback: coup_fb,
+                                pw_cur: &mut self.pw_cur,
+                                pw_new: &mut self.pw_new,
+                                pw_revoke_others: &mut self.pw_revoke_others,
+                                pw_busy: self.pw_busy,
+                            },
+                            &pal,
+                            t,
                             &mut actions,
                         );
                     }
@@ -3854,7 +4407,10 @@ impl eframe::App for AetherApp {
             || self.confirm_clear_until.is_some()
             || self.browser_feedback.is_some()
             || self.update_status.is_some()
-            || self.coupon_feedback.is_some();
+            || self.coupon_feedback.is_some()
+            || self.auth_feedback.is_some()
+            || self.recovery_copied_until.is_some()
+            || self.mobile_copied_until.is_some();
         let focused = ctx.input(|i| i.focused);
         if (self.settings.ambient_bg || self.busy) && focused {
             ctx.request_repaint_after(Duration::from_millis(16));
@@ -3864,13 +4420,15 @@ impl eframe::App for AetherApp {
             || self.repairing_net
             || self.updating
             || self.coupon_busy
+            || self.auth_busy
+            || self.pw_busy
             || has_timed_feedback
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else if self.running && focused && self.page == AppPage::Connect {
             // Update session duration clock smoothly while on Connect page
             ctx.request_repaint_after(Duration::from_millis(1000));
-        } else if !self.subscription.is_empty() {
+        } else if self.auth.is_some() || !self.subscription.is_empty() {
             // Low-frequency wake for 5-min HEAD metadata sync & periodic auto-refresh timer
             ctx.request_repaint_after(Duration::from_secs(60));
         }

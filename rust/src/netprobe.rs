@@ -20,8 +20,9 @@ use crate::links::{
     parse_subscription, parse_subscription_meta,
 };
 use crate::models::{
-    DiagnosticReport, ExitGeoInfo, NetworkInfo, NodePingResult, Profile, SubInfo, UplinkProxy,
-    DEFAULT_SERVER, LEGACY_SERVERS, SUB_MIRRORS,
+    AccountMePayload, AccountSession, AuthConfig, AuthTrialPlan, DiagnosticReport, ExitGeoInfo,
+    NetworkInfo, NodePingResult, Profile, SessionItem, SubInfo, UplinkProxy, DEFAULT_SERVER,
+    LEGACY_SERVERS, SUB_MIRRORS,
 };
 use crate::store::effective_local_port;
 
@@ -733,6 +734,7 @@ pub struct PullSubError {
     pub message: String,
     pub sub_info: Option<SubInfo>,
     pub network: Option<NetworkInfo>,
+    pub unauthorized: bool,
 }
 
 fn extract_error_msg(status_code: u16, body: &str) -> String {
@@ -768,6 +770,7 @@ pub async fn pull_remote_subscription(
         message: e,
         sub_info: None,
         network: None,
+        unauthorized: false,
     })?;
     let hdr_pairs = dev_headers.to_pairs();
     let mut last_err = "abonelik alinamadi".to_string();
@@ -789,6 +792,7 @@ pub async fn pull_remote_subscription(
                     message: e,
                     sub_info: extract_sub_info(&res.headers, &res.body),
                     network: res.network.clone(),
+                    unauthorized: false,
                 })?;
                 let sub_info = extract_sub_info(&res.headers, &res.body);
                 return Ok((profiles, sub_info, res.network));
@@ -800,6 +804,7 @@ pub async fn pull_remote_subscription(
                     message,
                     sub_info,
                     network: res.network,
+                    unauthorized: false,
                 });
             }
             Ok(res) if res.status_code == 404 => {
@@ -807,6 +812,7 @@ pub async fn pull_remote_subscription(
                     message: extract_error_msg(res.status_code, &res.body),
                     sub_info: None,
                     network: res.network,
+                    unauthorized: false,
                 });
             }
             Ok(res) => {
@@ -819,6 +825,7 @@ pub async fn pull_remote_subscription(
         message: last_err,
         sub_info: None,
         network: None,
+        unauthorized: false,
     })
 }
 
@@ -898,6 +905,513 @@ pub async fn post_redeem_coupon(
         }
     }
     Err(last_err)
+}
+
+pub fn normalize_server_host(raw: &str) -> String {
+    let mut s = raw.trim().to_ascii_lowercase();
+    for pref in ["https://", "http://"] {
+        if let Some(rest) = s.strip_prefix(pref) {
+            s = rest.to_string();
+        }
+    }
+    if let Some((host, _)) = s.split_once('/') {
+        s = host.to_string();
+    }
+    s = s.trim().trim_end_matches('/').to_string();
+    if s.is_empty()
+        || LEGACY_SERVERS
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&s))
+    {
+        DEFAULT_SERVER.to_string()
+    } else {
+        s
+    }
+}
+
+fn parse_expiry_ts(date_str: &str) -> u64 {
+    let trimmed = date_str.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    chrono::DateTime::parse_from_rfc3339(&format!("{trimmed}T23:59:59+03:00"))
+        .map(|dt| dt.timestamp().max(0) as u64)
+        .unwrap_or(0)
+}
+
+pub fn parse_account_json_sub_info(v: &serde_json::Value) -> SubInfo {
+    let a = v.get("account").unwrap_or(v);
+    let quota_gb = a.get("quotaGb").and_then(|x| x.as_f64()).unwrap_or(0.0).max(0.0);
+    let used_bytes = a.get("usedBytes").and_then(|x| x.as_u64()).unwrap_or(0);
+    let up_bytes = a.get("upBytes").and_then(|x| x.as_u64()).unwrap_or(0);
+    let down_bytes = a
+        .get("downBytes")
+        .and_then(|x| x.as_u64())
+        .unwrap_or_else(|| used_bytes.saturating_sub(up_bytes));
+    let expire = a
+        .get("expiry")
+        .and_then(|x| x.as_str())
+        .map(parse_expiry_ts)
+        .unwrap_or(0);
+    let speed_limit_mbps = a
+        .get("speedLimitMbps")
+        .and_then(|x| x.as_f64())
+        .map(|f| f.max(0.0).round() as u64)
+        .unwrap_or(0);
+    let mirrors = a
+        .get("mirrors")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            let list: Vec<String> = arr
+                .iter()
+                .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                .collect();
+            parse_mirrors_list(&list)
+        })
+        .unwrap_or_default();
+    SubInfo {
+        upload: up_bytes,
+        download: down_bytes,
+        total: (quota_gb * 1_073_741_824.0).round() as u64,
+        expire,
+        speed_limit_mbps,
+        warp_mode: a
+            .get("warpMode")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        notice: a
+            .get("notice")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        user_name: a
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        status: a
+            .get("status")
+            .and_then(|x| x.as_str())
+            .unwrap_or("active")
+            .trim()
+            .to_string(),
+        quota_reset: a
+            .get("quotaReset")
+            .and_then(|x| x.as_str())
+            .unwrap_or("none")
+            .trim()
+            .to_string(),
+        plan: a
+            .get("plan")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        devices_used: a.get("devicesUsed").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        max_devices: a.get("maxDevices").and_then(|x| x.as_u64()).unwrap_or(0) as u32,
+        mirrors,
+    }
+}
+
+pub fn parse_sessions_json(v: &serde_json::Value) -> Vec<SessionItem> {
+    v.get("sessions")
+        .and_then(|x| x.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let id = item.get("id")?.as_str()?.trim().to_string();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    Some(SessionItem {
+                        id,
+                        device_id: item
+                            .get("deviceId")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        device_name: item
+                            .get("deviceName")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("Cihaz")
+                            .to_string(),
+                        client: item
+                            .get("client")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        created_at: item
+                            .get("createdAt")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        last_used_at: item
+                            .get("lastUsedAt")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        current: item
+                            .get("current")
+                            .and_then(|x| x.as_bool())
+                            .unwrap_or(false),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+pub fn parse_account_me_payload(
+    server: &str,
+    fallback_token: &str,
+    v: &serde_json::Value,
+) -> AccountMePayload {
+    let a = v.get("account").unwrap_or(v);
+    let access_token = v
+        .get("accessToken")
+        .and_then(|x| x.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or(fallback_token)
+        .to_string();
+    let session = AccountSession {
+        server: normalize_server_host(server),
+        username: a
+            .get("username")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        name: a
+            .get("name")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        email: a
+            .get("email")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        access_token,
+        session_id: v
+            .get("sessionId")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        mobile_sub_url: v
+            .get("subUrl")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+    };
+    let recovery_code = v
+        .get("recoveryCode")
+        .and_then(|x| x.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    AccountMePayload {
+        session,
+        sub_info: parse_account_json_sub_info(v),
+        sessions: parse_sessions_json(v),
+        recovery_code,
+    }
+}
+
+pub async fn fetch_auth_config(
+    server: &str,
+    extra_mirrors: &[String],
+    uplink: Option<&UplinkProxy>,
+    via_local_vpn: bool,
+    version: &str,
+) -> Result<AuthConfig, String> {
+    let host = normalize_server_host(server);
+    let url = format!("https://{host}/api/auth/config");
+    let candidates = subscription_candidates(&url, extra_mirrors, false)?;
+    let mut last_err = "Sunucu yapılandırması alınamadı".to_string();
+    for cand in candidates {
+        match send_https_request(
+            "GET",
+            &cand,
+            None,
+            &[],
+            uplink,
+            via_local_vpn,
+            true,
+            version,
+        )
+        .await
+        {
+            Ok(res) if res.status_code == 200 => {
+                let v: serde_json::Value =
+                    serde_json::from_str(&res.body).map_err(|e| e.to_string())?;
+                let trial_plan = v.get("trialPlan").and_then(|tp| {
+                    if tp.is_null() {
+                        return None;
+                    }
+                    Some(AuthTrialPlan {
+                        id: tp.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string(),
+                        name: tp
+                            .get("name")
+                            .and_then(|x| x.as_str())
+                            .unwrap_or("")
+                            .to_string(),
+                        quota_gb: tp.get("quotaGb").and_then(|x| x.as_u64()).unwrap_or(0),
+                        days: tp.get("days").and_then(|x| x.as_u64()).unwrap_or(0),
+                        speed_limit_mbps: tp
+                            .get("speedLimitMbps")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0),
+                        max_devices: tp
+                            .get("maxDevices")
+                            .and_then(|x| x.as_u64())
+                            .unwrap_or(0) as u32,
+                    })
+                });
+                let mirrors = v
+                    .get("mirrors")
+                    .and_then(|x| x.as_array())
+                    .map(|arr| {
+                        let list: Vec<String> = arr
+                            .iter()
+                            .filter_map(|i| i.as_str().map(|s| s.to_string()))
+                            .collect();
+                        parse_mirrors_list(&list)
+                    })
+                    .unwrap_or_default();
+                return Ok(AuthConfig {
+                    registration_mode: v
+                        .get("registrationMode")
+                        .and_then(|x| x.as_str())
+                        .unwrap_or("invite")
+                        .to_string(),
+                    trial_plan,
+                    mirrors,
+                });
+            }
+            Ok(res) => last_err = extract_error_msg(res.status_code, &res.body),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+pub async fn post_auth_endpoint(
+    server: &str,
+    path: &str,
+    body_json: &str,
+    extra_mirrors: &[String],
+    dev_headers: &DeviceHeaders,
+    uplink: Option<&UplinkProxy>,
+    via_local_vpn: bool,
+    version: &str,
+) -> Result<serde_json::Value, String> {
+    let host = normalize_server_host(server);
+    let url = format!("https://{host}{path}");
+    let candidates = subscription_candidates(&url, extra_mirrors, false)?;
+    let hdr_pairs = dev_headers.to_pairs();
+    let mut last_err = "Sunucuya bağlanılamadı".to_string();
+    for cand in candidates {
+        match send_https_request(
+            "POST",
+            &cand,
+            Some(body_json),
+            &hdr_pairs,
+            uplink,
+            via_local_vpn,
+            true,
+            version,
+        )
+        .await
+        {
+            Ok(res) if (200..300).contains(&res.status_code) => {
+                let parsed: serde_json::Value =
+                    serde_json::from_str(&res.body).map_err(|e| e.to_string())?;
+                return Ok(parsed);
+            }
+            Ok(res) if (400..500).contains(&res.status_code) => {
+                return Err(extract_error_msg(res.status_code, &res.body));
+            }
+            Ok(res) => last_err = extract_error_msg(res.status_code, &res.body),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(last_err)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn account_api_request(
+    method: &str,
+    server: &str,
+    path: &str,
+    access_token: &str,
+    body_json: Option<&str>,
+    extra_mirrors: &[String],
+    dev_headers: &DeviceHeaders,
+    uplink: Option<&UplinkProxy>,
+    via_local_vpn: bool,
+    version: &str,
+) -> Result<serde_json::Value, (u16, String)> {
+    let host = normalize_server_host(server);
+    let url = format!("https://{host}{path}");
+    let candidates =
+        subscription_candidates(&url, extra_mirrors, false).map_err(|e| (0u16, e))?;
+    let mut hdr_pairs = dev_headers.to_pairs();
+    hdr_pairs.push(("Authorization".into(), format!("Bearer {}", access_token.trim())));
+    let mut last_err = "Hesap sunucusuna erişilemedi".to_string();
+    for cand in candidates {
+        match send_https_request(
+            method,
+            &cand,
+            body_json,
+            &hdr_pairs,
+            uplink,
+            via_local_vpn,
+            true,
+            version,
+        )
+        .await
+        {
+            Ok(res) if (200..300).contains(&res.status_code) => {
+                let parsed: serde_json::Value = serde_json::from_str(&res.body)
+                    .unwrap_or_else(|_| serde_json::json!({ "success": true }));
+                return Ok(parsed);
+            }
+            Ok(res) if (400..500).contains(&res.status_code) => {
+                return Err((res.status_code, extract_error_msg(res.status_code, &res.body)));
+            }
+            Ok(res) => last_err = extract_error_msg(res.status_code, &res.body),
+            Err(e) => last_err = e,
+        }
+    }
+    Err((0, last_err))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn pull_account_nodes(
+    auth: &AccountSession,
+    extra_mirrors: &[String],
+    dev_headers: &DeviceHeaders,
+    uplink: Option<&UplinkProxy>,
+    via_local_vpn: bool,
+    skip_network_record: bool,
+    version: &str,
+) -> Result<(Vec<Profile>, Option<SubInfo>, Option<NetworkInfo>), PullSubError> {
+    let host = normalize_server_host(&auth.server);
+    let url = format!("https://{host}/api/account/nodes");
+    let candidates =
+        subscription_candidates(&url, extra_mirrors, true).map_err(|e| PullSubError {
+            message: e,
+            sub_info: None,
+            network: None,
+            unauthorized: false,
+        })?;
+    let mut hdr_pairs = dev_headers.to_pairs();
+    hdr_pairs.push((
+        "Authorization".into(),
+        format!("Bearer {}", auth.access_token.trim()),
+    ));
+    let mut last_err = "Sunucu listesi alınamadı".to_string();
+    for cand in candidates {
+        match send_https_request(
+            "GET",
+            &cand,
+            None,
+            &hdr_pairs,
+            uplink,
+            via_local_vpn,
+            skip_network_record,
+            version,
+        )
+        .await
+        {
+            Ok(res) if res.status_code == 200 => {
+                let profiles = parse_subscription(&res.body).map_err(|e| PullSubError {
+                    message: e,
+                    sub_info: extract_sub_info(&res.headers, &res.body),
+                    network: res.network.clone(),
+                    unauthorized: false,
+                })?;
+                let sub_info = extract_sub_info(&res.headers, &res.body);
+                return Ok((profiles, sub_info, res.network));
+            }
+            Ok(res) if res.status_code == 401 => {
+                return Err(PullSubError {
+                    message: extract_error_msg(res.status_code, &res.body),
+                    sub_info: None,
+                    network: res.network,
+                    unauthorized: true,
+                });
+            }
+            Ok(res) if res.status_code == 403 => {
+                let sub_info = extract_sub_info(&res.headers, &res.body);
+                return Err(PullSubError {
+                    message: extract_error_msg(res.status_code, &res.body),
+                    sub_info,
+                    network: res.network,
+                    unauthorized: false,
+                });
+            }
+            Ok(res) => last_err = extract_error_msg(res.status_code, &res.body),
+            Err(e) => last_err = e,
+        }
+    }
+    Err(PullSubError {
+        message: last_err,
+        sub_info: None,
+        network: None,
+        unauthorized: false,
+    })
+}
+
+pub async fn head_account_meta(
+    auth: &AccountSession,
+    extra_mirrors: &[String],
+    dev_headers: &DeviceHeaders,
+    uplink: Option<&UplinkProxy>,
+    via_local_vpn: bool,
+    version: &str,
+) -> Result<Option<SubInfo>, u16> {
+    let host = normalize_server_host(&auth.server);
+    let url = format!("https://{host}/api/account/nodes");
+    let Ok(candidates) = subscription_candidates(&url, extra_mirrors, false) else {
+        return Ok(None);
+    };
+    let mut hdr_pairs = dev_headers.to_pairs();
+    hdr_pairs.push((
+        "Authorization".into(),
+        format!("Bearer {}", auth.access_token.trim()),
+    ));
+    for cand in candidates {
+        if let Ok(res) = send_https_request(
+            "HEAD",
+            &cand,
+            None,
+            &hdr_pairs,
+            uplink,
+            via_local_vpn,
+            true,
+            version,
+        )
+        .await
+        {
+            if res.status_code == 401 {
+                return Err(401);
+            }
+            if res.status_code == 200 || res.status_code == 403 {
+                if let Some(info) = extract_sub_info(&res.headers, "") {
+                    return Ok(Some(info));
+                }
+            }
+        }
+    }
+    Ok(None)
 }
 
 async fn probe_http_ip(url_str: &str, via_proxy: bool) -> Result<(String, u64), String> {
@@ -1696,5 +2210,55 @@ mod tests {
         assert_eq!(merged.speed_limit_mbps, 5);
         assert_eq!(merged.warp_mode, "domains");
         assert_eq!(merged.notice, "Planli bakim");
+    }
+
+    #[test]
+    fn parses_account_me_payload_and_normalizes_server_host() {
+        assert_eq!(normalize_server_host(""), DEFAULT_SERVER);
+        assert_eq!(
+            normalize_server_host("https://vpn.geldesat.com/api/auth"),
+            DEFAULT_SERVER
+        );
+        assert_eq!(
+            normalize_server_host("https://custom.example.com/path"),
+            "custom.example.com"
+        );
+
+        let v = serde_json::json!({
+            "accessToken": "aeth_sess_abc123",
+            "sessionId": "ses-deadbeef",
+            "recoveryCode": "REC-ABCD-EFGH-JKLM",
+            "subUrl": "https://12bmuminleri.geldesat.com/sub/tok123",
+            "account": {
+                "name": "Ahmet",
+                "username": "ahmet_01",
+                "email": "ahmet@example.com",
+                "plan": "Pro",
+                "status": "active",
+                "quotaGb": 100,
+                "usedBytes": 10737418240u64,
+                "upBytes": 1073741824u64,
+                "speedLimitMbps": 50,
+                "quotaReset": "monthly",
+                "expiry": "2027-06-15",
+                "devicesUsed": 2,
+                "maxDevices": 3,
+                "mirrors": ["vlist.geldesat.com", "backup.example.com"]
+            },
+            "sessions": [
+                { "id": "ses-deadbeef", "deviceName": "Linux · host", "client": "AetherClient/2.0", "current": true, "lastUsedAt": "2026-12-27T10:00:00Z" }
+            ]
+        });
+        let me = parse_account_me_payload("12bmuminleri.geldesat.com", "", &v);
+        assert_eq!(me.session.username, "ahmet_01");
+        assert_eq!(me.session.access_token, "aeth_sess_abc123");
+        assert_eq!(me.session.mobile_sub_url, "https://12bmuminleri.geldesat.com/sub/tok123");
+        assert_eq!(me.recovery_code.as_deref(), Some("REC-ABCD-EFGH-JKLM"));
+        assert_eq!(me.sub_info.plan, "Pro");
+        assert_eq!(me.sub_info.speed_limit_mbps, 50);
+        assert_eq!(me.sub_info.devices_used, 2);
+        assert_eq!(me.sub_info.max_devices, 3);
+        assert_eq!(me.sessions.len(), 1);
+        assert!(me.sessions[0].current);
     }
 }

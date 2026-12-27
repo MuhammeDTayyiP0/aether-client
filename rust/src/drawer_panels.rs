@@ -4,20 +4,32 @@ use egui::{
 };
 
 use crate::i18n::Strings;
-use crate::models::{DiagnosticReport, SubInfo, Subscription, UpdateInfo, VpnSettings, LOCAL_PORT};
+use crate::models::{
+    AccountSession, AuthConfig, DiagnosticReport, SessionItem, SubInfo, Subscription, UpdateInfo,
+    VpnSettings, LOCAL_PORT,
+};
 use crate::spring::{blend_tint, lerp_color, rgb_to_color32, with_alpha};
 use crate::store::mask_subscription;
 use crate::style::{
     draw_gradient_circle, font_mono, font_reg, font_semi, ghost_btn, layout_single_line_ellipsis,
-    mood_def, paint_top_specular, pill_btn, seg_btn, st, toggle_switch, Palette, MOOD_IDS,
+    mood_def, paint_gradient_bar, paint_top_specular, pill_btn, seg_btn, st, toggle_switch,
+    Palette, MOOD_IDS,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AppPage {
     Connect,
     Servers,
+    Account,
     Settings,
     Diagnostics,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AuthTab {
+    Login,
+    Register,
+    Recover,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +64,22 @@ pub enum PageAction {
     ToggleFavorite(String),
     ShowQr(String),
     RemoveExtraSub(usize),
+    AccountLogin,
+    AccountRegister,
+    AccountRecover,
+    AccountRefreshMe,
+    AccountLogout,
+    AccountLogoutOthers,
+    AccountRevokeSession(String),
+    AccountChangePassword,
+    AccountRotateMobile,
+    AccountShowMobileQr,
+    AccountCopyMobileLink,
+    AccountCopyRecovery,
+    AccountDismissRecovery,
+    AccountRedeemCoupon,
+    AccountGoExternalSub,
+    AccountFetchConfig,
 }
 
 /// Compact node-list action toolbar: `Ping All`, `⚡ Fastest`, and `↕ ms` sort toggle chip.
@@ -597,6 +625,884 @@ pub struct SettingsViewState<'a> {
     pub update_info: Option<&'a UpdateInfo>,
     pub updating: bool,
     pub update_status: Option<&'a str>,
+}
+
+pub struct AccountViewState<'a> {
+    pub auth: Option<&'a AccountSession>,
+    pub sub_info: Option<&'a SubInfo>,
+    pub auth_config: Option<&'a AuthConfig>,
+    pub sessions: &'a [SessionItem],
+    pub auth_tab: &'a mut AuthTab,
+    pub server: &'a mut String,
+    pub server_open: &'a mut bool,
+    pub username: &'a mut String,
+    pub password: &'a mut String,
+    pub email: &'a mut String,
+    pub coupon_reg: &'a mut String,
+    pub recovery_in: &'a mut String,
+    pub show_pw: &'a mut bool,
+    pub auth_busy: bool,
+    pub auth_feedback: Option<(&'a str, bool)>,
+    pub recovery_banner: Option<&'a str>,
+    pub recovery_copied: bool,
+    pub mobile_copied: bool,
+    pub coupon_input: &'a mut String,
+    pub coupon_busy: bool,
+    pub coupon_feedback: Option<(&'a str, bool)>,
+    pub pw_cur: &'a mut String,
+    pub pw_new: &'a mut String,
+    pub pw_revoke_others: &'a mut bool,
+    pub pw_busy: bool,
+}
+
+fn fmt_acct_bytes(n: u64) -> String {
+    if n == 0 {
+        return "0 GB".into();
+    }
+    let gb = n as f64 / 1_073_741_824.0;
+    if gb < 0.01 {
+        format!("{:.1} MB", n as f64 / 1_048_576.0)
+    } else if gb >= 100.0 {
+        format!("{gb:.0} GB")
+    } else {
+        format!("{gb:.1} GB")
+    }
+}
+
+fn fmt_acct_expiry(expire: u64, t: &Strings) -> String {
+    if expire == 0 {
+        return t.no_expiry.to_string();
+    }
+    let now_s = chrono::Utc::now().timestamp().max(0) as u64;
+    if expire < now_s {
+        return t.expired.to_string();
+    }
+    chrono::DateTime::from_timestamp(expire as i64, 0)
+        .map(|dt| dt.with_timezone(&chrono::Local).format("%d.%m.%Y").to_string())
+        .unwrap_or_else(|| t.no_expiry.to_string())
+}
+
+/// Full-page Account view: Sign In / Register / Recover when signed out,
+/// and Account Summary + Coupon Redeem + Active Sessions + Mobile Bridge + Change Password when signed in.
+pub fn draw_account_page(
+    ui: &mut Ui,
+    width: f32,
+    height: f32,
+    state: AccountViewState<'_>,
+    pal: &Palette,
+    t: &Strings,
+    actions: &mut Vec<PageAction>,
+) {
+    let card_w = (width - 14.0).min(660.0).max(240.0);
+
+    egui::ScrollArea::vertical()
+        .id_salt("page_account_scroll")
+        .max_height(height.max(140.0))
+        .auto_shrink([false, false])
+        .show(ui, |ui| {
+            ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+
+            // One-time Recovery Code Banner (shown right after Register or Recover)
+            if let Some(code) = state.recovery_banner {
+                egui::Frame::NONE
+                    .fill(blend_tint(
+                        pal.card_bg,
+                        pal.warn,
+                        if pal.light > 0.5 { 0.12 } else { 0.14 },
+                    ))
+                    .stroke(st(1.0, pal.warn_border))
+                    .corner_radius(CornerRadius::same(13))
+                    .inner_margin(egui::Margin::symmetric(14, 12))
+                    .show(ui, |ui| {
+                        let iw = (card_w - 28.0).max(160.0);
+                        ui.set_width(iw);
+                        ui.label(
+                            RichText::new(t.auth_rec_banner_title)
+                                .font(font_semi(12.2))
+                                .color(pal.warn),
+                        );
+                        ui.add_space(3.0);
+                        ui.label(
+                            RichText::new(t.auth_rec_banner_desc)
+                                .font(font_reg(11.0))
+                                .color(pal.sub),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                            egui::Frame::NONE
+                                .fill(pal.well)
+                                .stroke(st(1.0, pal.warn_border))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(10, 5))
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(code)
+                                            .font(font_mono(13.0))
+                                            .color(pal.warn),
+                                    );
+                                });
+                            let cp_lbl = if state.recovery_copied {
+                                t.copied
+                            } else {
+                                t.copy_uri
+                            };
+                            if pill_btn(ui, cp_lbl, pal.accent, pal.on_accent, None).clicked() {
+                                actions.push(PageAction::AccountCopyRecovery);
+                            }
+                            if pill_btn(
+                                ui,
+                                t.auth_rec_saved,
+                                pal.well,
+                                pal.text,
+                                Some(pal.border_strong),
+                            )
+                            .clicked()
+                            {
+                                actions.push(PageAction::AccountDismissRecovery);
+                            }
+                        });
+                    });
+                ui.add_space(12.0);
+            }
+
+            // Inline Feedback Banner (success / error)
+            if let Some((msg, ok)) = state.auth_feedback {
+                let (bg, bd, fg) = if ok {
+                    (
+                        with_alpha(pal.ok, if pal.light > 0.5 { 24 } else { 22 }),
+                        with_alpha(pal.ok, 110),
+                        pal.ok,
+                    )
+                } else {
+                    (pal.err_bg, pal.err_border, pal.err)
+                };
+                egui::Frame::NONE
+                    .fill(bg)
+                    .stroke(st(1.0, bd))
+                    .corner_radius(CornerRadius::same(11))
+                    .inner_margin(egui::Margin::symmetric(13, 8))
+                    .show(ui, |ui| {
+                        ui.set_width((card_w - 26.0).max(160.0));
+                        ui.label(RichText::new(msg).font(font_semi(11.4)).color(fg));
+                    });
+                ui.add_space(10.0);
+            }
+
+            // ================================================================
+            // SIGNED-OUT VIEW: LOGIN / REGISTER / RECOVER
+            // ================================================================
+            let Some(auth) = state.auth else {
+                settings_card(ui, card_w, "", pal, |ui, inner_w| {
+                    let cur_key = match *state.auth_tab {
+                        AuthTab::Login => "login",
+                        AuthTab::Register => "register",
+                        AuthTab::Recover => "recover",
+                    };
+                    if let Some(next_key) = draw_equal_seg_bar(
+                        ui,
+                        inner_w,
+                        Id::new("auth_mode_tabs"),
+                        &[
+                            ("login", t.auth_tab_login),
+                            ("register", t.auth_tab_register),
+                            ("recover", t.auth_tab_recover),
+                        ],
+                        cur_key,
+                        pal,
+                    ) {
+                        *state.auth_tab = match next_key {
+                            "register" => AuthTab::Register,
+                            "recover" => AuthTab::Recover,
+                            _ => AuthTab::Login,
+                        };
+                        if next_key == "register" && state.auth_config.is_none() {
+                            actions.push(PageAction::AccountFetchConfig);
+                        }
+                    }
+
+                    ui.add_space(14.0);
+
+                    // Registration policy hint on Register tab
+                    if *state.auth_tab == AuthTab::Register {
+                        let mode = state
+                            .auth_config
+                            .map(|c| c.registration_mode.as_str())
+                            .unwrap_or("invite");
+                        let (note_txt, note_col) = match mode {
+                            "closed" => (t.auth_mode_closed.to_string(), pal.err),
+                            "open" => {
+                                if let Some(tp) = state.auth_config.and_then(|c| c.trial_plan.as_ref()) {
+                                    let q = if tp.quota_gb > 0 {
+                                        format!("{} GB", tp.quota_gb)
+                                    } else {
+                                        t.unlimited.to_string()
+                                    };
+                                    (format!("{} ({} · {q})", t.auth_mode_open, tp.name), pal.ok)
+                                } else {
+                                    (t.auth_mode_open.to_string(), pal.ok)
+                                }
+                            }
+                            _ => (t.auth_mode_invite.to_string(), pal.warn),
+                        };
+                        egui::Frame::NONE
+                            .fill(pal.well)
+                            .stroke(st(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(9))
+                            .inner_margin(egui::Margin::symmetric(11, 7))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 22.0).max(120.0));
+                                ui.label(RichText::new(note_txt).font(font_reg(11.0)).color(note_col));
+                            });
+                        ui.add_space(10.0);
+                    }
+
+                    // Activation Coupon input (Register tab unless closed)
+                    let reg_closed = *state.auth_tab == AuthTab::Register
+                        && state
+                            .auth_config
+                            .map(|c| c.registration_mode == "closed")
+                            .unwrap_or(false);
+                    if *state.auth_tab == AuthTab::Register && !reg_closed {
+                        ui.label(RichText::new(t.auth_coupon_lbl).font(font_semi(11.2)).color(pal.sub));
+                        ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::singleline(state.coupon_reg)
+                                .desired_width(inner_w)
+                                .font(font_mono(12.0))
+                                .hint_text("AETH-XXXX-XXXX"),
+                        );
+                        ui.add_space(10.0);
+                    }
+
+                    // Username field
+                    ui.label(RichText::new(t.auth_username_lbl).font(font_semi(11.2)).color(pal.sub));
+                    ui.add_space(4.0);
+                    ui.add(
+                        TextEdit::singleline(state.username)
+                            .desired_width(inner_w)
+                            .font(font_mono(12.2))
+                            .hint_text("kullanici_adi"),
+                    );
+                    ui.add_space(10.0);
+
+                    // Recovery Code field (Recover tab only)
+                    if *state.auth_tab == AuthTab::Recover {
+                        ui.label(
+                            RichText::new(t.auth_recovery_code_lbl)
+                                .font(font_semi(11.2))
+                                .color(pal.sub),
+                        );
+                        ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::singleline(state.recovery_in)
+                                .desired_width(inner_w)
+                                .font(font_mono(12.0))
+                                .hint_text("REC-XXXX-XXXX-XXXX"),
+                        );
+                        ui.add_space(10.0);
+                    }
+
+                    // Password field + Show/Hide button
+                    let pw_lbl = if *state.auth_tab == AuthTab::Recover {
+                        t.auth_new_password_lbl
+                    } else {
+                        t.auth_password_lbl
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(pw_lbl).font(font_semi(11.2)).color(pal.sub));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let eye_lbl = if *state.show_pw {
+                                t.auth_hide_pw
+                            } else {
+                                t.auth_show_pw
+                            };
+                            if ghost_btn(ui, eye_lbl, pal.muted, pal.accent, pal.well_hover)
+                                .clicked()
+                            {
+                                *state.show_pw = !*state.show_pw;
+                            }
+                        });
+                    });
+                    ui.add_space(3.0);
+                    let pw_resp = ui.add(
+                        TextEdit::singleline(state.password)
+                            .password(!*state.show_pw)
+                            .desired_width(inner_w)
+                            .font(font_reg(12.2))
+                            .hint_text("••••••"),
+                    );
+                    let enter_hit = pw_resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+
+                    // Optional Email on Register tab
+                    if *state.auth_tab == AuthTab::Register && !reg_closed {
+                        ui.add_space(10.0);
+                        ui.label(RichText::new(t.auth_email_lbl).font(font_semi(11.2)).color(pal.sub));
+                        ui.add_space(4.0);
+                        ui.add(
+                            TextEdit::singleline(state.email)
+                                .desired_width(inner_w)
+                                .font(font_reg(12.0))
+                                .hint_text("ornek@mail.com"),
+                        );
+                    }
+
+                    ui.add_space(14.0);
+
+                    // Primary submit button + Server host toggle
+                    let submit_lbl = if state.auth_busy {
+                        t.auth_busy
+                    } else {
+                        match *state.auth_tab {
+                            AuthTab::Login => t.auth_login_btn,
+                            AuthTab::Register => t.auth_register_btn,
+                            AuthTab::Recover => t.auth_recover_btn,
+                        }
+                    };
+                    let can_submit = !state.auth_busy && !reg_closed;
+                    let clicked = ui
+                        .horizontal(|ui| {
+                            let b = pill_btn(
+                                ui,
+                                submit_lbl,
+                                if can_submit { pal.accent } else { pal.well },
+                                if can_submit { pal.on_accent } else { pal.muted },
+                                None,
+                            )
+                            .clicked();
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if ghost_btn(
+                                    ui,
+                                    t.auth_server_toggle,
+                                    pal.muted,
+                                    pal.text,
+                                    pal.well_hover,
+                                )
+                                .clicked()
+                                {
+                                    *state.server_open = !*state.server_open;
+                                }
+                            });
+                            b
+                        })
+                        .inner;
+
+                    if (clicked || enter_hit) && can_submit {
+                        match *state.auth_tab {
+                            AuthTab::Login => actions.push(PageAction::AccountLogin),
+                            AuthTab::Register => actions.push(PageAction::AccountRegister),
+                            AuthTab::Recover => actions.push(PageAction::AccountRecover),
+                        }
+                    }
+
+                    if *state.server_open {
+                        card_divider(ui, inner_w, pal);
+                        ui.label(RichText::new(t.auth_server_lbl).font(font_semi(10.8)).color(pal.muted));
+                        ui.add_space(4.0);
+                        ui.horizontal(|ui| {
+                            let te_w = (inner_w - 86.0).max(120.0);
+                            ui.add(
+                                TextEdit::singleline(state.server)
+                                    .desired_width(te_w)
+                                    .font(font_mono(11.4)),
+                            );
+                            if pill_btn(
+                                ui,
+                                t.refresh_sub_btn,
+                                pal.well,
+                                pal.text,
+                                Some(pal.border_strong),
+                            )
+                            .clicked()
+                            {
+                                actions.push(PageAction::AccountFetchConfig);
+                            }
+                        });
+                    }
+
+                    card_divider(ui, inner_w, pal);
+                    if ghost_btn(
+                        ui,
+                        t.auth_ext_link_hint,
+                        pal.sub,
+                        pal.accent,
+                        pal.well_hover,
+                    )
+                    .clicked()
+                    {
+                        actions.push(PageAction::AccountGoExternalSub);
+                    }
+                });
+                ui.add_space(16.0);
+                return;
+            };
+
+            // ================================================================
+            // SIGNED-IN VIEW: ACCOUNT DASHBOARD
+            // ================================================================
+
+            // 1. Account & Package Overview Card
+            settings_card(ui, card_w, "", pal, |ui, inner_w| {
+                ui.horizontal(|ui| {
+                    let display_name = if !auth.name.trim().is_empty() {
+                        auth.name.as_str()
+                    } else {
+                        auth.username.as_str()
+                    };
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 2.0;
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing.x = 7.0;
+                            ui.label(
+                                RichText::new(display_name)
+                                    .font(font_semi(15.5))
+                                    .color(pal.text),
+                            );
+                            ui.label(
+                                RichText::new(format!("@{}", auth.username))
+                                    .font(font_mono(11.5))
+                                    .color(pal.muted),
+                            );
+                            if let Some(info) = state.sub_info {
+                                if !info.plan.trim().is_empty() {
+                                    meta_badge_pill(
+                                        ui,
+                                        info.plan.trim(),
+                                        None,
+                                        with_alpha(pal.accent, 24),
+                                        with_alpha(pal.accent, 95),
+                                        pal.accent,
+                                    );
+                                }
+                                let (st_lbl, st_col) = match info.status.to_ascii_lowercase().as_str() {
+                                    "akk" => (t.acct_status_akk, pal.warn),
+                                    "quota" => (t.acct_status_quota, pal.err),
+                                    "expired" => (t.acct_status_expired, pal.err),
+                                    "suspended" => (t.acct_status_suspended, pal.err),
+                                    _ => (t.acct_status_active, pal.ok),
+                                };
+                                meta_badge_pill(
+                                    ui,
+                                    st_lbl,
+                                    Some(st_col),
+                                    with_alpha(st_col, 22),
+                                    with_alpha(st_col, 85),
+                                    st_col,
+                                );
+                            }
+                        });
+                        let server_line = if !auth.email.trim().is_empty() {
+                            format!("{} · {}", auth.server, auth.email)
+                        } else {
+                            auth.server.clone()
+                        };
+                        ui.label(RichText::new(server_line).font(font_mono(10.4)).color(pal.muted));
+                    });
+
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if pill_btn(
+                            ui,
+                            t.acct_sign_out,
+                            pal.err_bg,
+                            pal.err,
+                            Some(pal.err_border),
+                        )
+                        .clicked()
+                            && !state.auth_busy
+                        {
+                            actions.push(PageAction::AccountLogout);
+                        }
+                        if pill_btn(
+                            ui,
+                            if state.auth_busy {
+                                t.fetching
+                            } else {
+                                t.refresh_sub_btn
+                            },
+                            pal.well,
+                            pal.text,
+                            Some(pal.border_strong),
+                        )
+                        .clicked()
+                            && !state.auth_busy
+                        {
+                            actions.push(PageAction::AccountRefreshMe);
+                        }
+                    });
+                });
+
+                if let Some(info) = state.sub_info {
+                    card_divider(ui, inner_w, pal);
+                    let used = info.upload.saturating_add(info.download);
+                    let total = info.total;
+                    let pct = if total > 0 {
+                        (used as f64 / total as f64).clamp(0.0, 1.0) as f32
+                    } else {
+                        0.0
+                    };
+                    let quota_str = if total > 0 {
+                        format!(
+                            "{} / {} ({:.0}%)",
+                            fmt_acct_bytes(used),
+                            fmt_acct_bytes(total),
+                            pct * 100.0
+                        )
+                    } else {
+                        format!("{} / {}", fmt_acct_bytes(used), t.unlimited)
+                    };
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(&quota_str).font(font_mono(11.4)).color(pal.text));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let reset_txt = match info.quota_reset.to_ascii_lowercase().as_str() {
+                                "daily" => Some(t.pkg_reset_daily),
+                                "monthly" => Some(t.pkg_reset_monthly),
+                                _ => None,
+                            };
+                            if let Some(rt) = reset_txt {
+                                ui.label(RichText::new(rt).font(font_reg(10.4)).color(pal.muted));
+                            }
+                        });
+                    });
+                    if total > 0 {
+                        ui.add_space(5.0);
+                        let (tr, _) = ui.allocate_exact_size(Vec2::new(inner_w, 6.0), Sense::hover());
+                        ui.painter().rect_filled(tr, CornerRadius::same(3), pal.border);
+                        let (cl, cr) = if pct >= 0.90 {
+                            (pal.err, pal.err)
+                        } else if pct >= 0.75 {
+                            (pal.warn, pal.err)
+                        } else {
+                            (pal.c1, pal.c2)
+                        };
+                        let fr = Rect::from_min_size(
+                            tr.min,
+                            Vec2::new((tr.width() * pct).max(6.0), 6.0),
+                        );
+                        paint_gradient_bar(ui.painter(), fr, 3.0, cl, cr);
+                    }
+
+                    ui.add_space(10.0);
+                    let tile_w = ((inner_w - 16.0) / 3.0).max(80.0);
+                    let speed_str = if info.speed_limit_mbps > 0 {
+                        if info.status.eq_ignore_ascii_case("akk") {
+                            format!("{} · {} Mbps", t.pkg_akk, info.speed_limit_mbps)
+                        } else {
+                            format!("{} Mbps", info.speed_limit_mbps)
+                        }
+                    } else {
+                        t.pkg_speed_unlimited.to_string()
+                    };
+                    let speed_col = if info.speed_limit_mbps > 0 { pal.warn } else { pal.ok };
+                    let exp_str = fmt_acct_expiry(info.expire, t);
+                    let exp_col = if exp_str == t.expired { pal.err } else { pal.text };
+                    let dev_str = if info.max_devices > 0 {
+                        format!("{} / {}", info.devices_used, info.max_devices)
+                    } else {
+                        format!("{} / ∞", info.devices_used.max(state.sessions.len() as u32))
+                    };
+                    let dev_col = if info.max_devices > 0 && info.devices_used >= info.max_devices {
+                        pal.err
+                    } else {
+                        pal.text
+                    };
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        diag_metric_tile(ui, tile_w, t.pkg_speed, &speed_str, speed_col, pal);
+                        diag_metric_tile(ui, tile_w, t.pkg_expiry, &exp_str, exp_col, pal);
+                        diag_metric_tile(
+                            ui,
+                            tile_w,
+                            &t.pkg_devices_unit.to_uppercase(),
+                            &dev_str,
+                            dev_col,
+                            pal,
+                        );
+                    });
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // 2. Coupon / Plan Upgrade Card
+            settings_card(ui, card_w, t.acct_coupon_title, pal, |ui, inner_w| {
+                ui.horizontal(|ui| {
+                    let btn_lbl = if state.coupon_busy {
+                        t.coupon_busy
+                    } else {
+                        t.coupon_btn
+                    };
+                    let te_w = (inner_w - 96.0).max(120.0);
+                    let resp = ui.add(
+                        TextEdit::singleline(state.coupon_input)
+                            .desired_width(te_w)
+                            .font(font_mono(11.6))
+                            .hint_text(t.coupon_placeholder),
+                    );
+                    let hit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
+                    let clicked = pill_btn(
+                        ui,
+                        btn_lbl,
+                        if state.coupon_busy { pal.well } else { pal.accent },
+                        if state.coupon_busy { pal.muted } else { pal.on_accent },
+                        None,
+                    )
+                    .clicked();
+                    if (clicked || hit) && !state.coupon_busy {
+                        actions.push(PageAction::AccountRedeemCoupon);
+                    }
+                });
+                if let Some((msg, ok)) = state.coupon_feedback {
+                    ui.add_space(5.0);
+                    ui.label(
+                        RichText::new(msg)
+                            .font(font_reg(11.0))
+                            .color(if ok { pal.ok } else { pal.err }),
+                    );
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // 3. Active Devices & Sessions Card
+            settings_card(ui, card_w, "", pal, |ui, inner_w| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("{} ({})", t.acct_sessions_title, state.sessions.len()))
+                            .font(font_semi(10.2))
+                            .color(pal.muted),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let has_others = state.sessions.iter().any(|s| !s.current);
+                        if has_others
+                            && pill_btn(
+                                ui,
+                                t.acct_logout_others,
+                                pal.err_bg,
+                                pal.err,
+                                Some(pal.err_border),
+                            )
+                            .clicked()
+                            && !state.auth_busy
+                        {
+                            actions.push(PageAction::AccountLogoutOthers);
+                        }
+                    });
+                });
+                ui.add_space(8.0);
+                if state.sessions.is_empty() {
+                    ui.label(RichText::new("—").font(font_reg(11.2)).color(pal.muted));
+                } else {
+                    for (idx, ses) in state.sessions.iter().enumerate() {
+                        if idx > 0 {
+                            ui.add_space(6.0);
+                        }
+                        egui::Frame::NONE
+                            .fill(pal.well)
+                            .stroke(st(
+                                1.0,
+                                if ses.current {
+                                    with_alpha(pal.accent, 110)
+                                } else {
+                                    pal.border
+                                },
+                            ))
+                            .corner_radius(CornerRadius::same(10))
+                            .inner_margin(egui::Margin::symmetric(11, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 22.0).max(120.0));
+                                ui.horizontal(|ui| {
+                                    ui.vertical(|ui| {
+                                        ui.spacing_mut().item_spacing.y = 2.0;
+                                        ui.horizontal(|ui| {
+                                            ui.label(
+                                                RichText::new(&ses.device_name)
+                                                    .font(font_semi(12.0))
+                                                    .color(pal.text),
+                                            );
+                                            if ses.current {
+                                                meta_badge_pill(
+                                                    ui,
+                                                    t.acct_this_device,
+                                                    Some(pal.ok),
+                                                    with_alpha(pal.ok, 22),
+                                                    with_alpha(pal.ok, 85),
+                                                    pal.ok,
+                                                );
+                                            }
+                                        });
+                                        let stamp = ses
+                                            .last_used_at
+                                            .get(..16)
+                                            .unwrap_or(&ses.last_used_at)
+                                            .replace('T', " ");
+                                        let sub = if ses.client.is_empty() {
+                                            stamp
+                                        } else {
+                                            format!("{} · {stamp}", ses.client)
+                                        };
+                                        ui.label(
+                                            RichText::new(sub)
+                                                .font(font_mono(10.0))
+                                                .color(pal.muted),
+                                        );
+                                    });
+                                    if !ses.current {
+                                        ui.with_layout(
+                                            Layout::right_to_left(Align::Center),
+                                            |ui| {
+                                                if pill_btn(
+                                                    ui,
+                                                    t.acct_kick_device,
+                                                    pal.err_bg,
+                                                    pal.err,
+                                                    Some(pal.err_border),
+                                                )
+                                                .clicked()
+                                                    && !state.auth_busy
+                                                {
+                                                    actions.push(
+                                                        PageAction::AccountRevokeSession(
+                                                            ses.id.clone(),
+                                                        ),
+                                                    );
+                                                }
+                                            },
+                                        );
+                                    }
+                                });
+                            });
+                    }
+                }
+            });
+
+            ui.add_space(12.0);
+
+            // 4. Mobile App Bridge Card (QR + Copy + Rotate)
+            settings_card(ui, card_w, t.acct_mobile_title, pal, |ui, _inner_w| {
+                ui.label(
+                    RichText::new(t.acct_mobile_desc)
+                        .font(font_reg(11.0))
+                        .color(pal.sub),
+                );
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                    let has_url = !auth.mobile_sub_url.trim().is_empty();
+                    if pill_btn(
+                        ui,
+                        t.acct_mobile_qr,
+                        if has_url { pal.accent } else { pal.well },
+                        if has_url { pal.on_accent } else { pal.muted },
+                        None,
+                    )
+                    .clicked()
+                        && has_url
+                    {
+                        actions.push(PageAction::AccountShowMobileQr);
+                    }
+                    let cp_lbl = if state.mobile_copied {
+                        t.copied
+                    } else {
+                        t.acct_mobile_copy
+                    };
+                    if pill_btn(
+                        ui,
+                        cp_lbl,
+                        pal.well,
+                        if has_url { pal.text } else { pal.muted },
+                        Some(pal.border_strong),
+                    )
+                    .clicked()
+                        && has_url
+                    {
+                        actions.push(PageAction::AccountCopyMobileLink);
+                    }
+                    if pill_btn(
+                        ui,
+                        t.acct_mobile_rotate,
+                        pal.well,
+                        pal.warn,
+                        Some(pal.warn_border),
+                    )
+                    .clicked()
+                        && !state.auth_busy
+                    {
+                        actions.push(PageAction::AccountRotateMobile);
+                    }
+                });
+            });
+
+            ui.add_space(12.0);
+
+            // 5. Change Password Card
+            settings_card(ui, card_w, t.acct_pw_title, pal, |ui, inner_w| {
+                let half_w = ((inner_w - 10.0) * 0.5).max(110.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 10.0;
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(t.auth_cur_password_lbl)
+                                .font(font_semi(10.8))
+                                .color(pal.sub),
+                        );
+                        ui.add_space(3.0);
+                        ui.add(
+                            TextEdit::singleline(state.pw_cur)
+                                .password(true)
+                                .desired_width(half_w)
+                                .font(font_reg(11.8))
+                                .hint_text("••••••"),
+                        );
+                    });
+                    ui.vertical(|ui| {
+                        ui.label(
+                            RichText::new(t.auth_new_password_lbl)
+                                .font(font_semi(10.8))
+                                .color(pal.sub),
+                        );
+                        ui.add_space(3.0);
+                        ui.add(
+                            TextEdit::singleline(state.pw_new)
+                                .password(true)
+                                .desired_width(half_w)
+                                .font(font_reg(11.8))
+                                .hint_text("••••••"),
+                        );
+                    });
+                });
+                ui.add_space(10.0);
+                settings_toggle_row(
+                    ui,
+                    inner_w,
+                    Id::new("acct_pw_revoke_others"),
+                    t.acct_pw_revoke_others,
+                    None,
+                    state.pw_revoke_others,
+                    pal,
+                );
+                ui.add_space(10.0);
+                let pw_lbl = if state.pw_busy {
+                    t.auth_busy
+                } else {
+                    t.acct_pw_submit
+                };
+                if pill_btn(
+                    ui,
+                    pw_lbl,
+                    pal.well,
+                    if state.pw_busy { pal.muted } else { pal.text },
+                    Some(pal.border_strong),
+                )
+                .clicked()
+                    && !state.pw_busy
+                {
+                    actions.push(PageAction::AccountChangePassword);
+                }
+            });
+
+            ui.add_space(18.0);
+        });
 }
 
 /// Full-page categorized Settings view: General & Appearance, Tunnel & Network,

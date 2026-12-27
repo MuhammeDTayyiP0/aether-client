@@ -4,8 +4,57 @@ const copy = {
   tr: {
     navConnect: "Bağlantı",
     navServers: "Sunucular",
+    navAccount: "Hesabım",
     navSettings: "Ayarlar",
     navDiagnostics: "Tanılama",
+    accountTitle: "Hesabım",
+    accountSub: "Aether hesabı, cihaz oturumları, kupon ve mobil bağlantı",
+    accountEmptyCta: "Aether Hesabına Giriş Yap",
+    authTabLogin: "Giriş Yap",
+    authTabRegister: "Hesap Oluştur",
+    authTabRecover: "Şifre Kurtar",
+    authUserLbl: "Kullanıcı Adı",
+    authPassLbl: "Şifre",
+    authNewPassLbl: "Yeni Şifre (en az 6 karakter)",
+    authCurPassLbl: "Mevcut Şifre",
+    authEmailLbl: "E-posta (isteğe bağlı)",
+    authCouponLbl: "Aktivasyon / Kupon Kodu",
+    authRecLbl: "Kurtarma Kodu (REC-XXXX-XXXX-XXXX)",
+    authServerLbl: "Aether Sunucu Adresi",
+    authServerToggle: "Sunucu adresini değiştir",
+    authShowPw: "Göster",
+    authHidePw: "Gizle",
+    authLoginBtn: "Giriş Yap",
+    authRegisterBtn: "Hesap Oluştur",
+    authRecoverBtn: "Şifreyi Sıfırla & Giriş Yap",
+    authBusy: "İşleniyor…",
+    authExtLink: "Harici abonelik linki veya profil ekle →",
+    authModeInvite: "Davet modu etkin — hesap oluşturmak için aktivasyon kodu (AETH-XXXX-XXXX) gerekir.",
+    authModeOpen: "Açık kayıt etkin — yeni hesaplar otomatik deneme paketiyle başlar (kupon isteğe bağlı).",
+    authModeClosed: "Yeni hesap kaydı şu anda kapalı. Yalnızca yönetici hesaplarıyla giriş yapılabilir.",
+    acctRecTitle: "Kurtarma Kodunuzu Güvenli Bir Yere Kaydedin",
+    acctRecDesc: "Şifrenizi unutursanız hesabınızı yalnızca bu kodla kurtarabilirsiniz. Sadece 1 kez gösterilir.",
+    acctRecSaved: "Kaydettim",
+    acctSignOut: "Çıkış Yap",
+    acctDevicesLbl: "CİHAZ",
+    acctCouponTitle: "KUPON / PAKET YÜKSELTME",
+    acctSessionsTitle: "AKTİF CİHAZLAR & OTURUMLAR",
+    acctThisDevice: "Bu cihaz",
+    acctKick: "Çıkar",
+    acctLogoutOthers: "Diğerlerinden Çıkış Yap",
+    acctMobileTitle: "MOBİL UYGULAMA KÖPRÜSÜ",
+    acctMobileDesc: "Android (v2rayNG / Hiddify) veya iOS (Shadowrocket / Streisand) için mobil linki kopyalayın. Sızarsa masaüstü oturumlarını kesmeden yenileyebilirsiniz.",
+    acctCopyMobile: "Mobil Linki Kopyala",
+    acctRotateMobile: "Linki Yenile",
+    acctPwTitle: "ŞİFRE DEĞİŞTİR",
+    acctRevokeOthers: "Diğer cihazlardaki oturumları kapat",
+    acctPwSubmit: "Şifreyi Güncelle",
+    acctExpiredMsg: "Oturumunuz sonlandırıldı veya süresi doldu. Lütfen tekrar giriş yapın.",
+    acctStActive: "Aktif",
+    acctStAkk: "AKK · Hız Düşük",
+    acctStQuota: "Kota Doldu",
+    acctStExpired: "Süresi Doldu",
+    acctStSuspended: "Askıda",
     go: "Bağlan",
     busy: "Bağlanıyor…",
     up: "Bağlandı",
@@ -148,8 +197,57 @@ const copy = {
   en: {
     navConnect: "Connect",
     navServers: "Servers",
+    navAccount: "Account",
     navSettings: "Settings",
     navDiagnostics: "Diagnostics",
+    accountTitle: "Account",
+    accountSub: "Aether account, active devices, coupons & mobile bridge",
+    accountEmptyCta: "Sign in to Aether Account",
+    authTabLogin: "Sign In",
+    authTabRegister: "Create Account",
+    authTabRecover: "Recover",
+    authUserLbl: "Username",
+    authPassLbl: "Password",
+    authNewPassLbl: "New Password (min 6 chars)",
+    authCurPassLbl: "Current Password",
+    authEmailLbl: "Email (optional)",
+    authCouponLbl: "Activation / Coupon Code",
+    authRecLbl: "Recovery Code (REC-XXXX-XXXX-XXXX)",
+    authServerLbl: "Aether Server Host",
+    authServerToggle: "Change server host",
+    authShowPw: "Show",
+    authHidePw: "Hide",
+    authLoginBtn: "Sign In",
+    authRegisterBtn: "Create Account",
+    authRecoverBtn: "Reset Password & Sign In",
+    authBusy: "Working…",
+    authExtLink: "Add external subscription link or node URI →",
+    authModeInvite: "Invite-only mode — an activation coupon (AETH-XXXX-XXXX) is required to register.",
+    authModeOpen: "Open registration — new accounts start with a trial plan automatically (coupon optional).",
+    authModeClosed: "Registration is currently closed. Sign in with an existing account.",
+    acctRecTitle: "Save Your Recovery Code Somewhere Safe",
+    acctRecDesc: "This is the only way to recover your account if you forget your password. Shown only once.",
+    acctRecSaved: "I Saved It",
+    acctSignOut: "Sign Out",
+    acctDevicesLbl: "DEVICES",
+    acctCouponTitle: "COUPON / PLAN UPGRADE",
+    acctSessionsTitle: "ACTIVE DEVICES & SESSIONS",
+    acctThisDevice: "This device",
+    acctKick: "Revoke",
+    acctLogoutOthers: "Sign Out Others",
+    acctMobileTitle: "MOBILE APP BRIDGE",
+    acctMobileDesc: "Copy the mobile link for v2rayNG, Hiddify, or Shadowrocket. Rotate anytime if leaked without signing out desktop devices.",
+    acctCopyMobile: "Copy Mobile Link",
+    acctRotateMobile: "Rotate Link",
+    acctPwTitle: "CHANGE PASSWORD",
+    acctRevokeOthers: "Sign out all other devices",
+    acctPwSubmit: "Update Password",
+    acctExpiredMsg: "Your session was revoked or expired. Please sign in again.",
+    acctStActive: "Active",
+    acctStAkk: "FUP · Throttled",
+    acctStQuota: "Quota Full",
+    acctStExpired: "Expired",
+    acctStSuspended: "Suspended",
     go: "Connect",
     busy: "Connecting…",
     up: "Connected",
@@ -335,6 +433,13 @@ let tunPasswordless = false;
 let canInstallTunService = false;
 let network = null;
 let subscription = "";
+let auth = null;
+let authConfig = null;
+let authSessions = [];
+let authTab = "login";
+let authShowPw = false;
+let authBusy = false;
+let recoveryBanner = "";
 let subInfo = null;
 let remoteAt = null;
 let connectingNote = "";
@@ -407,11 +512,16 @@ function setPage(next) {
     btn.classList.toggle("active", act);
     btn.setAttribute("aria-selected", String(act));
   });
-  ["connect", "servers", "settings", "diagnostics"].forEach((p) => {
+  ["connect", "servers", "account", "settings", "diagnostics"].forEach((p) => {
     $(`page-${p}`).hidden = p !== page;
   });
   if (page === "diagnostics") loadLogs();
   if (page === "servers") renderServers(L());
+  if (page === "account") {
+    paintAccount(L());
+    if (auth) loadAccountMe().catch(() => {});
+    else if (!authConfig) loadAuthConfig().catch(() => {});
+  }
   if (page === "connect" && running) paintTraffic();
 }
 
@@ -530,14 +640,15 @@ function renderQuota(T) {
   const grid = $("pkgGrid");
   const metaWrap = $("serverMetaWrap");
   const alertBanner = $("pkgAlertBanner");
-  if (!subscription) {
+  const hasSource = Boolean(auth || subscription);
+  if (!hasSource) {
     sq.hidden = true;
     strip.hidden = true;
     metaWrap.hidden = true;
     if (alertBanner) alertBanner.hidden = true;
     return;
   }
-  strip.hidden = false;
+  strip.hidden = !subscription;
   if ($("couponBtn") && !$("couponBtn").disabled) $("couponBtn").textContent = T.couponBtn;
   if (!subInfo) {
     sq.hidden = true;
@@ -580,7 +691,8 @@ function renderQuota(T) {
 
   // Sidebar compact package card
   sq.hidden = false;
-  const sideLabel = [userName, planName].filter(Boolean).join(" · ");
+  const sideName = auth && auth.username ? `@${auth.username}` : userName;
+  const sideLabel = [sideName, planName].filter(Boolean).join(" · ");
   $("sqUser").hidden = !sideLabel;
   $("sqUser").textContent = sideLabel;
   $("sqText").textContent = qStr;
@@ -885,6 +997,222 @@ function paintSettings(T) {
   if (document.activeElement !== $("setCustomDns")) $("setCustomDns").value = settings.customDns || "";
 }
 
+function showAcctMsg(text, ok) {
+  const el = $("acctMsg");
+  if (!el) return;
+  if (!text) { el.hidden = true; el.textContent = ""; return; }
+  el.hidden = false;
+  el.className = `acct-feedback ${ok ? "ok" : "err"}`;
+  el.textContent = String(text).replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
+}
+
+function paintAccount(T) {
+  $("accountTitle").textContent = T.accountTitle;
+  $("accountSub").textContent = T.accountSub;
+  $("accountSignedDot").hidden = !auth;
+
+  // One-time recovery code banner
+  $("acctRecBanner").hidden = !recoveryBanner;
+  if (recoveryBanner) {
+    $("acctRecTitle").textContent = T.acctRecTitle;
+    $("acctRecDesc").textContent = T.acctRecDesc;
+    $("acctRecCode").textContent = recoveryBanner;
+    $("acctDismissRecBtn").textContent = T.acctRecSaved;
+  }
+
+  const loggedIn = Boolean(auth && auth.username);
+  $("acctAuthCard").hidden = loggedIn;
+  $("acctDashWrap").hidden = !loggedIn;
+
+  if (!loggedIn) {
+    $("authTabLogin").textContent = T.authTabLogin;
+    $("authTabRegister").textContent = T.authTabRegister;
+    $("authTabRecover").textContent = T.authTabRecover;
+    document.querySelectorAll("#authTabs .seg-bar-btn").forEach((b) => {
+      b.classList.toggle("active", b.dataset.authTab === authTab);
+    });
+    const mode = (authConfig && authConfig.registrationMode) || "invite";
+    const regClosed = authTab === "register" && mode === "closed";
+    $("acctModeNote").hidden = authTab !== "register";
+    if (authTab === "register") {
+      if (mode === "closed") {
+        $("acctModeNote").textContent = T.authModeClosed;
+        $("acctModeNote").className = "acct-mode-note err";
+      } else if (mode === "open") {
+        const tp = authConfig && authConfig.trialPlan;
+        $("acctModeNote").textContent = tp
+          ? `${T.authModeOpen} (${tp.name} · ${tp.quotaGb ? `${tp.quotaGb} GB` : T.unlimited})`
+          : T.authModeOpen;
+        $("acctModeNote").className = "acct-mode-note ok";
+      } else {
+        $("acctModeNote").textContent = T.authModeInvite;
+        $("acctModeNote").className = "acct-mode-note";
+      }
+    }
+    $("authCouponField").hidden = authTab !== "register" || regClosed;
+    $("authEmailField").hidden = authTab !== "register" || regClosed;
+    $("authRecField").hidden = authTab !== "recover";
+    $("authCouponLbl").textContent = T.authCouponLbl;
+    $("authUserLbl").textContent = T.authUserLbl;
+    $("authRecLbl").textContent = T.authRecLbl;
+    $("authPassLbl").textContent = authTab === "recover" ? T.authNewPassLbl : T.authPassLbl;
+    $("authEmailLbl").textContent = T.authEmailLbl;
+    $("authServerLbl").textContent = T.authServerLbl;
+    $("authServerToggleBtn").textContent = T.authServerToggle;
+    $("authTogglePwBtn").textContent = authShowPw ? T.authHidePw : T.authShowPw;
+    $("authPassIn").type = authShowPw ? "text" : "password";
+    $("authGoExternalBtn").textContent = T.authExtLink;
+    $("authSubmitBtn").disabled = authBusy || regClosed;
+    $("authSubmitBtn").textContent = authBusy
+      ? T.authBusy
+      : (authTab === "register" ? T.authRegisterBtn : (authTab === "recover" ? T.authRecoverBtn : T.authLoginBtn));
+    return;
+  }
+
+  $("acctName").textContent = auth.name || auth.username;
+  $("acctHandle").textContent = `@${auth.username}`;
+  $("acctServerMeta").textContent = auth.email ? `${auth.server} · ${auth.email}` : auth.server;
+  $("acctRefreshBtn").textContent = authBusy ? T.fetching : T.refresh;
+  $("acctLogoutBtn").textContent = T.acctSignOut;
+
+  const info = subInfo || {};
+  const planName = String(info.plan || "").trim();
+  $("acctPlanPill").hidden = !planName;
+  $("acctPlanPill").textContent = planName;
+
+  const st = String(info.status || "active").toLowerCase();
+  const stMap = {
+    active: [T.acctStActive, ""],
+    akk: [T.acctStAkk, "warn"],
+    quota: [T.acctStQuota, "err"],
+    expired: [T.acctStExpired, "err"],
+    suspended: [T.acctStSuspended, "err"],
+  };
+  const [stLbl, stCls] = stMap[st] || [st || T.acctStActive, ""];
+  $("acctStatusPill").textContent = stLbl;
+  $("acctStatusPill").className = `acct-status-pill${stCls ? ` ${stCls}` : ""}`;
+
+  const used = (info.upload || 0) + (info.download || 0);
+  const total = info.total || 0;
+  const pct = total > 0 ? Math.min(100, Math.round((used / total) * 100)) : 0;
+  $("acctQuotaVal").textContent = total > 0
+    ? `${fmtQuota(used)} / ${fmtQuota(total)} (%${pct})`
+    : `${fmtQuota(used)} / ${T.unlimited}`;
+  $("acctQuotaReset").textContent = fmtQuotaReset(info, T);
+  $("acctQuotaTrack").hidden = total <= 0;
+  $("acctQuotaFill").style.width = `${pct}%`;
+  $("acctQuotaFill").className = `pkg-fill${pct >= 90 ? " err" : (pct >= 75 ? " warn" : "")}`;
+
+  const spd = fmtSpeedLimit(info, T);
+  $("acctSpeedLbl").textContent = T.pkgSpeed;
+  $("acctSpeedVal").textContent = spd.text;
+  $("acctSpeedVal").className = `diag-v mono ${spd.limited ? "warn" : "ok"}`;
+
+  let eStr = T.noExpiry;
+  let isExpired = false;
+  if (info.expire > 0) {
+    const ms = info.expire * 1000;
+    isExpired = ms < Date.now();
+    eStr = isExpired ? T.expired : new Date(ms).toLocaleDateString(locale === "en" ? "en-GB" : "tr-TR");
+  }
+  $("acctExpiryLbl").textContent = T.pkgExpiry;
+  $("acctExpiryVal").textContent = eStr;
+  $("acctExpiryVal").className = `diag-v mono${isExpired ? " err" : ""}`;
+
+  const devUsed = Number(info.devicesUsed) || authSessions.length || 0;
+  const maxDev = Number(info.maxDevices) || 0;
+  $("acctDevicesLbl").textContent = T.acctDevicesLbl;
+  $("acctDevicesVal").textContent = maxDev > 0 ? `${devUsed} / ${maxDev}` : `${devUsed} / ∞`;
+  $("acctDevicesVal").className = `diag-v mono${maxDev > 0 && devUsed >= maxDev ? " err" : ""}`;
+
+  $("acctCouponTitle").textContent = T.acctCouponTitle;
+  $("acctCouponBtn").textContent = T.couponBtn;
+  $("acctSessionsTitle").textContent = `${T.acctSessionsTitle} (${authSessions.length})`;
+  $("acctLogoutOthersBtn").textContent = T.acctLogoutOthers;
+  $("acctLogoutOthersBtn").hidden = !authSessions.some((s) => !s.current);
+
+  const list = $("acctSessionsList");
+  list.innerHTML = "";
+  if (!authSessions.length) {
+    const d = document.createElement("div");
+    d.className = "set-desc";
+    d.textContent = "—";
+    list.appendChild(d);
+  } else {
+    for (const s of authSessions) {
+      const row = document.createElement("div");
+      row.className = `acct-ses-row${s.current ? " current" : ""}`;
+      const left = document.createElement("div");
+      const nameDiv = document.createElement("div");
+      nameDiv.className = "acct-ses-name";
+      nameDiv.textContent = s.deviceName || "Cihaz";
+      if (s.current) {
+        const pill = document.createElement("span");
+        pill.className = "acct-status-pill";
+        pill.textContent = T.acctThisDevice;
+        nameDiv.appendChild(pill);
+      }
+      const subDiv = document.createElement("div");
+      subDiv.className = "acct-ses-sub mono";
+      const ts = String(s.lastUsedAt || "").slice(0, 16).replace("T", " ");
+      subDiv.textContent = [s.client || "", ts].filter(Boolean).join(" · ");
+      left.appendChild(nameDiv);
+      left.appendChild(subDiv);
+      row.appendChild(left);
+      if (!s.current) {
+        const btn = document.createElement("button");
+        btn.type = "button";
+        btn.className = "btn-danger-sm";
+        btn.textContent = T.acctKick;
+        btn.addEventListener("click", async () => {
+          try {
+            const res = await window.aether.accountRevokeSession(s.id);
+            authSessions = (res && res.sessions) || [];
+            showAcctMsg("Oturum sonlandırıldı.", true);
+            paint();
+          } catch (e) {
+            showAcctMsg(e.message || String(e), false);
+          }
+        });
+        row.appendChild(btn);
+      }
+      list.appendChild(row);
+    }
+  }
+
+  $("acctMobileTitle").textContent = T.acctMobileTitle;
+  $("acctMobileDesc").textContent = T.acctMobileDesc;
+  $("acctMobileUrl").textContent = auth.mobileSubUrl || "—";
+  $("acctCopyMobileBtn").textContent = T.acctCopyMobile;
+  $("acctRotateMobileBtn").textContent = T.acctRotateMobile;
+
+  $("acctPwTitle").textContent = T.acctPwTitle;
+  $("acctCurPwLbl").textContent = T.authCurPassLbl;
+  $("acctNewPwLbl").textContent = T.authNewPassLbl;
+  $("acctRevokeOthersLbl").textContent = T.acctRevokeOthers;
+  $("acctPwSubmitBtn").textContent = T.acctPwSubmit;
+}
+
+async function loadAuthConfig() {
+  try {
+    authConfig = await window.aether.authConfig($("authServerIn").value);
+    paintAccount(L());
+  } catch { /* sessiz */ }
+}
+
+async function loadAccountMe() {
+  if (!auth) return;
+  try {
+    const res = await window.aether.accountMe();
+    if (res) {
+      if (res.auth) auth = res.auth;
+      if (res.subInfo) subInfo = res.subInfo;
+      if (Array.isArray(res.sessions)) authSessions = res.sessions;
+      paint();
+    }
+  } catch { /* sessiz */ }
+}
+
 function paintTraffic() {
   if (page !== "connect") return;
   $("downSpeed").textContent = fmtSpeed(downBps);
@@ -907,8 +1235,10 @@ function paint() {
   // Sidebar labels & counts
   $("navConnect").textContent = T.navConnect;
   $("navServers").textContent = T.navServers;
+  $("navAccount").textContent = T.navAccount;
   $("navSettings").textContent = T.navSettings;
   $("navDiagnostics").textContent = T.navDiagnostics;
+  $("accountSignedDot").hidden = !auth;
   $("serverCount").textContent = String(profiles.length);
   $("serverCount").hidden = profiles.length === 0;
   $("sidebarStatusTxt").textContent = busy ? T.busy : (running ? T.protected : T.unprotected);
@@ -954,7 +1284,7 @@ function paint() {
   const hasProfiles = profiles.length > 0;
   $("activeServerCard").hidden = !hasProfiles;
   $("emptyHeroCta").hidden = hasProfiles;
-  $("emptyHeroCta").textContent = T.emptyCta;
+  $("emptyHeroCta").textContent = auth ? T.emptyCta : T.accountEmptyCta;
   $("changeServerLabel").textContent = T.change;
 
   if (hasProfiles) {
@@ -998,7 +1328,7 @@ function paint() {
 
   // Page 2: Servers
   $("serversTitle").textContent = T.serversTitle;
-  $("fetchHint").textContent = subscription || T.serversSub;
+  $("fetchHint").textContent = (auth && auth.username ? `@${auth.username} · ${auth.server}` : "") || subscription || T.serversSub;
   $("reload").textContent = T.refresh;
   $("manualToggle").textContent = T.addBtn;
   $("importLabel").textContent = T.importLabel;
@@ -1021,6 +1351,7 @@ function paint() {
 
   renderQuota(T);
   if (page === "servers") renderServers(T);
+  if (page === "account") paintAccount(T);
   paintSettings(T);
 
   // Page 4: Diagnostics
@@ -1081,6 +1412,7 @@ function applyState(s) {
   if (typeof s.canInstallTunService !== "undefined") canInstallTunService = Boolean(s.canInstallTunService);
   if (s.network !== undefined) network = s.network;
   if (s.subscription !== undefined) subscription = s.subscription;
+  if (s.auth !== undefined) auth = s.auth;
   if (s.subInfo !== undefined) subInfo = s.subInfo;
   if (s.remoteAt !== undefined) remoteAt = s.remoteAt;
   if (s.connectingNote !== undefined) connectingNote = s.connectingNote || "";
@@ -1175,6 +1507,10 @@ document.querySelectorAll(".nav-btn").forEach((btn) => {
 $("go").addEventListener("click", toggleConnect);
 $("activeServerCard").addEventListener("click", () => setPage("servers"));
 $("emptyHeroCta").addEventListener("click", () => {
+  if (!auth) {
+    setPage("account");
+    return;
+  }
   setPage("servers");
   $("manual").hidden = false;
   $("paste").focus();
@@ -1206,7 +1542,7 @@ $("ipBadge").addEventListener("click", async () => {
   $("ipValue").textContent = L().copied;
   setTimeout(() => { ipCopied = false; $("ipValue").textContent = exitIp || "—"; }, 1300);
 });
-$("sidebarQuota").addEventListener("click", () => setPage("servers"));
+$("sidebarQuota").addEventListener("click", () => setPage(auth ? "account" : "servers"));
 
 // Banners
 $("releaseKsBtn").addEventListener("click", async () => {
@@ -1441,13 +1777,201 @@ $("copyLogsBtn").addEventListener("click", async () => {
   setTimeout(() => { $("copyLogsBtn").textContent = L().logsCopy; }, 1300);
 });
 
+// Account page bindings
+document.querySelectorAll("#authTabs .seg-bar-btn").forEach((b) => {
+  b.addEventListener("click", () => {
+    authTab = b.dataset.authTab || "login";
+    showAcctMsg("", true);
+    if (authTab === "register" && !authConfig) loadAuthConfig();
+    paintAccount(L());
+  });
+});
+$("authTogglePwBtn").addEventListener("click", () => {
+  authShowPw = !authShowPw;
+  paintAccount(L());
+});
+$("authServerToggleBtn").addEventListener("click", () => {
+  $("authServerWrap").hidden = !$("authServerWrap").hidden;
+});
+$("authRefreshCfgBtn").addEventListener("click", () => loadAuthConfig());
+$("authGoExternalBtn").addEventListener("click", () => {
+  setPage("servers");
+  $("manual").hidden = false;
+  $("paste").focus();
+});
+$("acctAuthForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  if (authBusy) return;
+  showAcctMsg("", true);
+  authBusy = true;
+  paintAccount(L());
+  const server = $("authServerIn").value.trim();
+  const username = $("authUserIn").value.trim();
+  const password = $("authPassIn").value;
+  try {
+    let res;
+    if (authTab === "register") {
+      res = await window.aether.authRegister({
+        server,
+        username,
+        password,
+        email: $("authEmailIn").value.trim(),
+        couponCode: $("authCouponIn").value.trim(),
+      });
+    } else if (authTab === "recover") {
+      res = await window.aether.authRecover({
+        server,
+        username,
+        recoveryCode: $("authRecIn").value.trim(),
+        newPassword: password,
+      });
+    } else {
+      res = await window.aether.authLogin({ server, username, password });
+    }
+    if (res) {
+      auth = res.auth || null;
+      if (res.subInfo) subInfo = res.subInfo;
+      if (Array.isArray(res.profiles)) profiles = res.profiles;
+      if (Array.isArray(res.sessions)) authSessions = res.sessions;
+      if (res.recoveryCode) recoveryBanner = res.recoveryCode;
+      $("authPassIn").value = "";
+      $("authCouponIn").value = "";
+      $("authRecIn").value = "";
+      await refresh();
+    }
+  } catch (err) {
+    showAcctMsg(err.message || String(err), false);
+  } finally {
+    authBusy = false;
+    paint();
+  }
+});
+$("acctCopyRecBtn").addEventListener("click", async () => {
+  if (!recoveryBanner) return;
+  await window.aether.copy(recoveryBanner);
+  $("acctCopyRecBtn").textContent = L().copied;
+  setTimeout(() => { $("acctCopyRecBtn").textContent = "Kopyala"; }, 1300);
+});
+$("acctDismissRecBtn").addEventListener("click", () => {
+  recoveryBanner = "";
+  paintAccount(L());
+});
+$("acctRefreshBtn").addEventListener("click", async () => {
+  if (authBusy) return;
+  authBusy = true;
+  paintAccount(L());
+  try {
+    await window.aether.refreshVlist().catch(() => {});
+    await loadAccountMe();
+    await refresh();
+  } finally {
+    authBusy = false;
+    paint();
+  }
+});
+$("acctLogoutBtn").addEventListener("click", async () => {
+  if (authBusy) return;
+  authBusy = true;
+  paintAccount(L());
+  try {
+    const r = await window.aether.accountLogout();
+    auth = null;
+    authSessions = [];
+    recoveryBanner = "";
+    if (r && Array.isArray(r.profiles)) profiles = r.profiles;
+    if (r && r.subInfo !== undefined) subInfo = r.subInfo;
+    showAcctMsg("", true);
+    await refresh();
+  } catch (e) {
+    showAcctMsg(e.message || String(e), false);
+  } finally {
+    authBusy = false;
+    paint();
+  }
+});
+$("acctLogoutOthersBtn").addEventListener("click", async () => {
+  try {
+    const res = await window.aether.accountLogoutOthers();
+    authSessions = (res && res.sessions) || [];
+    showAcctMsg("Diğer tüm cihazlardan çıkış yapıldı.", true);
+    paint();
+  } catch (e) {
+    showAcctMsg(e.message || String(e), false);
+  }
+});
+$("acctCopyMobileBtn").addEventListener("click", async () => {
+  if (!auth || !auth.mobileSubUrl) return;
+  await window.aether.copy(auth.mobileSubUrl);
+  $("acctCopyMobileBtn").textContent = L().copied;
+  setTimeout(() => { $("acctCopyMobileBtn").textContent = L().acctCopyMobile; }, 1300);
+});
+$("acctRotateMobileBtn").addEventListener("click", async () => {
+  try {
+    const res = await window.aether.accountRotateMobile();
+    if (auth && res && res.subUrl) auth.mobileSubUrl = res.subUrl;
+    showAcctMsg("Mobil abonelik linki yenilendi; eski link artık geçersiz.", true);
+    paintAccount(L());
+  } catch (e) {
+    showAcctMsg(e.message || String(e), false);
+  }
+});
+$("acctCouponBtn").addEventListener("click", async () => {
+  const input = $("acctCouponInput");
+  const msg = $("acctCouponMsg");
+  const code = (input.value || "").trim().toUpperCase();
+  if (!code) return;
+  $("acctCouponBtn").disabled = true;
+  msg.hidden = false;
+  msg.className = "coupon-msg";
+  msg.textContent = "…";
+  try {
+    const res = await window.aether.redeemCoupon(code);
+    input.value = "";
+    msg.className = "coupon-msg ok";
+    msg.textContent = (res && res.message) || "OK";
+    await loadAccountMe();
+    await refresh();
+  } catch (e) {
+    msg.className = "coupon-msg err";
+    msg.textContent = String((e && e.message) || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
+  } finally {
+    $("acctCouponBtn").disabled = false;
+  }
+});
+$("acctPwForm").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const currentPassword = $("acctCurPw").value;
+  const newPassword = $("acctNewPw").value;
+  if (!currentPassword || newPassword.length < 6) {
+    return showAcctMsg("Mevcut şifre ve en az 6 karakterli yeni şifre girin.", false);
+  }
+  $("acctPwSubmitBtn").disabled = true;
+  try {
+    const res = await window.aether.accountChangePassword({
+      currentPassword,
+      newPassword,
+      revokeOthers: $("acctRevokeOthers").checked,
+    });
+    $("acctCurPw").value = "";
+    $("acctNewPw").value = "";
+    if (res && Array.isArray(res.sessions) && res.sessions.length) authSessions = res.sessions;
+    showAcctMsg("Şifreniz başarıyla güncellendi.", true);
+    paintAccount(L());
+  } catch (err) {
+    showAcctMsg(err.message || String(err), false);
+  } finally {
+    $("acctPwSubmitBtn").disabled = false;
+  }
+});
+
 // Keyboard shortcuts
 document.addEventListener("keydown", (e) => {
   if (e.ctrlKey || e.metaKey) {
     if (e.key === "1") { e.preventDefault(); setPage("connect"); }
     else if (e.key === "2") { e.preventDefault(); setPage("servers"); }
-    else if (e.key === "3" || e.key === ",") { e.preventDefault(); setPage("settings"); }
-    else if (e.key === "4") { e.preventDefault(); setPage("diagnostics"); }
+    else if (e.key === "3") { e.preventDefault(); setPage("account"); }
+    else if (e.key === "4" || e.key === ",") { e.preventDefault(); setPage("settings"); }
+    else if (e.key === "5") { e.preventDefault(); setPage("diagnostics"); }
     else if (e.key.toLowerCase() === "k") { e.preventDefault(); setPage("servers"); $("nodeSearch").focus(); }
     else if (e.key === "Enter" && page === "connect") { e.preventDefault(); toggleConnect(); }
   }
@@ -1474,6 +1998,12 @@ window.aether.onVlist((v) => {
   paint();
 });
 window.aether.onVlistError((e) => { if (e && e.message) showErr(e.message); });
+window.aether.onAccountExpired(() => {
+  auth = null;
+  authSessions = [];
+  showErr(L().acctExpiredMsg);
+  paint();
+});
 
 setInterval(() => {
   if (running && page === "connect") {

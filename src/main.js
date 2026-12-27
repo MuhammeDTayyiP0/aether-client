@@ -228,7 +228,38 @@ function normalizeSettings(raw) {
   };
 }
 
+function normalizeServerHost(raw) {
+  let s = String(raw || "").trim().toLowerCase();
+  s = s.replace(/^https?:\/\//, "").replace(/\/.*$/, "").trim();
+  if (!s || LEGACY_SERVERS.some((l) => l.toLowerCase() === s)) return DEFAULT_SERVER;
+  return s;
+}
+
+function publicAuth(auth) {
+  if (!auth || !auth.accessToken || !auth.username) return null;
+  return {
+    server: normalizeServerHost(auth.server),
+    username: String(auth.username || ""),
+    name: String(auth.name || ""),
+    email: String(auth.email || ""),
+    sessionId: String(auth.sessionId || ""),
+    mobileSubUrl: String(auth.mobileSubUrl || ""),
+  };
+}
+
 function migrateStore(s) {
+  let auth = null;
+  if (s && s.auth && typeof s.auth === "object" && s.auth.accessToken && s.auth.username) {
+    auth = {
+      server: normalizeServerHost(s.auth.server),
+      username: String(s.auth.username).trim(),
+      name: String(s.auth.name || "").trim(),
+      email: String(s.auth.email || "").trim(),
+      accessToken: String(s.auth.accessToken).trim(),
+      sessionId: String(s.auth.sessionId || "").trim(),
+      mobileSubUrl: String(s.auth.mobileSubUrl || "").trim(),
+    };
+  }
   const store = {
     profiles: [],
     locale: s.locale === "en" ? "en" : "tr",
@@ -240,6 +271,7 @@ function migrateStore(s) {
     selectedProto: ["auto", "xh", "direct", "upg", "ws", "grpc"].includes(s.selectedProto) ? s.selectedProto : "auto",
     favorites: Array.isArray(s.favorites) ? s.favorites.map(String) : [],
     subscription: s.subscription || null,
+    auth,
     subInfo: s.subInfo || null,
     remoteAt: s.remoteAt || null,
     network: s.network || null,
@@ -260,7 +292,7 @@ function migrateStore(s) {
   }
   for (const p of Array.isArray(s.profiles) ? s.profiles : []) {
     if (!p || typeof p !== "object") continue;
-    if (p.source !== "local" && !store.subscription) continue;
+    if (p.source !== "local" && !store.subscription && !store.auth) continue;
     if (p.outbound && p.meta && p.meta.net) {
       store.profiles.push(p);
       continue;
@@ -343,6 +375,7 @@ function statusPayload(extra) {
     tunPasswordless: elevated,
     canInstallTunService: process.platform === "linux" && !elevated && hasPkexec(),
     subscription: store.subscription ? maskSubscription(store.subscription.url) : "",
+    auth: publicAuth(store.auth),
     network: store.network || null,
   }, extra || {});
 }
@@ -1953,19 +1986,187 @@ function extractSubInfo(headers, body) {
   };
 }
 
+function accountJsonToSubInfo(a) {
+  if (!a || typeof a !== "object") return null;
+  const rawExpire = a.expiry ? Math.floor(Date.parse(`${a.expiry}T23:59:59+03:00`) / 1000) : 0;
+  const expire = Number.isFinite(rawExpire) && rawExpire > 0 ? rawExpire : 0;
+  const up = Math.max(0, Number(a.upBytes) || 0);
+  const used = Math.max(0, Number(a.usedBytes) || 0);
+  const down = a.downBytes !== undefined ? Math.max(0, Number(a.downBytes) || 0) : Math.max(0, used - up);
+  return {
+    upload: up,
+    download: down,
+    total: Math.max(0, Math.round((Number(a.quotaGb) || 0) * 1024 * 1024 * 1024)),
+    expire,
+    speedLimitMbps: Math.max(0, Math.round(Number(a.speedLimitMbps) || 0)),
+    warpMode: String(a.warpMode || "").trim().toLowerCase(),
+    userName: String(a.name || a.username || "").trim(),
+    notice: String(a.notice || "").trim(),
+    status: String(a.status || "active").trim().toLowerCase(),
+    quotaReset: String(a.quotaReset || "none").trim().toLowerCase(),
+    plan: String(a.plan || "").trim(),
+    devicesUsed: Math.max(0, Number(a.devicesUsed) || 0),
+    maxDevices: Math.max(0, Number(a.maxDevices) || 0),
+    mirrors: parseMirrorsHeader(a.mirrors),
+  };
+}
+
+function clearExpiredAuth() {
+  const fresh = loadStore();
+  if (fresh.auth) {
+    fresh.auth = null;
+    saveStore(fresh);
+    send("account-expired", {});
+    send("status", statusPayload());
+  }
+}
+
+async function fetchAuthConfig(server) {
+  const store = loadStore();
+  const host = normalizeServerHost(server);
+  const cands = subscriptionCandidates(`https://${host}/api/auth/config`, store.mirrors || [], { includeFormatJson: false });
+  let lastErr = null;
+  for (const url of cands) {
+    try {
+      const res = await fetchText(url, 8000, 0, { allowStatus: true });
+      if (res.statusCode === 200) {
+        return JSON.parse(res.body || "{}");
+      }
+      lastErr = new Error(`HTTP ${res.statusCode}`);
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error("Sunucu yapılandırması alınamadı");
+}
+
+async function postAuthEndpoint(server, route, bodyPayload) {
+  const store = loadStore();
+  const host = normalizeServerHost(server);
+  const extraHeaders = deviceHeaders(store);
+  const payload = Object.assign({
+    deviceId: store.deviceId,
+    deviceName: shortDeviceName(),
+    client: `AetherElectron/${app.getVersion()}`,
+  }, bodyPayload || {});
+  const cands = subscriptionCandidates(`https://${host}${route}`, store.mirrors || [], { includeFormatJson: false });
+  let lastErr = null;
+  for (const url of cands) {
+    try {
+      const res = await fetchText(url, 12000, 0, {
+        method: "POST",
+        bodyPayload: payload,
+        extraHeaders,
+        allowStatus: true,
+      });
+      let data = null;
+      try { data = JSON.parse(res.body || "{}"); } catch { data = null; }
+      if (res.statusCode >= 200 && res.statusCode < 300 && data) return data;
+      const msg = (data && data.error) || res.body.trim().slice(0, 160) || `HTTP ${res.statusCode}`;
+      lastErr = new Error(msg);
+      if (res.statusCode >= 400 && res.statusCode < 500) break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error("Sunucuya bağlanılamadı");
+}
+
+async function accountApiCall(method, route, bodyPayload = null, { ignorePassword401 = false } = {}) {
+  const store = loadStore();
+  if (!store.auth || !store.auth.accessToken) throw new Error("Aktif hesap oturumu yok.");
+  const host = normalizeServerHost(store.auth.server);
+  const extraHeaders = Object.assign({}, deviceHeaders(store), {
+    Authorization: `Bearer ${store.auth.accessToken}`,
+  });
+  const cands = subscriptionCandidates(`https://${host}${route}`, store.mirrors || [], { includeFormatJson: false });
+  let lastErr = null;
+  for (const url of cands) {
+    try {
+      const res = await fetchText(url, 12000, 0, {
+        method,
+        bodyPayload,
+        extraHeaders,
+        allowStatus: true,
+      });
+      let data = null;
+      try { data = JSON.parse(res.body || "{}"); } catch { data = null; }
+      if (res.statusCode >= 200 && res.statusCode < 300) return data || { success: true };
+      const msg = (data && data.error) || res.body.trim().slice(0, 160) || `HTTP ${res.statusCode}`;
+      if (res.statusCode === 401 && !(ignorePassword401 && msg.includes("Mevcut şifreniz"))) {
+        clearExpiredAuth();
+      }
+      lastErr = new Error(msg);
+      if (res.statusCode >= 400 && res.statusCode < 500) break;
+    } catch (e) {
+      lastErr = e;
+    }
+  }
+  throw lastErr || new Error("Hesap sunucusuna erişilemedi");
+}
+
+async function completeAuthSession(server, data) {
+  if (!data || !data.accessToken || !data.account) {
+    throw new Error("Sunucudan geçerli oturum alınamadı.");
+  }
+  const a = data.account;
+  const subInfo = accountJsonToSubInfo(a);
+  const store = loadStore();
+  store.auth = {
+    server: normalizeServerHost(server),
+    username: String(a.username || "").trim(),
+    name: String(a.name || "").trim(),
+    email: String(a.email || "").trim(),
+    accessToken: String(data.accessToken).trim(),
+    sessionId: String(data.sessionId || "").trim(),
+    mobileSubUrl: String(data.subUrl || "").trim(),
+  };
+  if (subInfo) {
+    store.subInfo = subInfo;
+    if (subInfo.mirrors && subInfo.mirrors.length) store.mirrors = subInfo.mirrors;
+  }
+  saveStore(store);
+  let pulled = null;
+  try {
+    pulled = await pullSubscription();
+  } catch { /* 403 vb. durumda hesap yine de bagli kalir */ }
+  scheduleSubRefresh();
+  scheduleMetaRefresh();
+  const latest = loadStore();
+  send("status", statusPayload());
+  return {
+    auth: publicAuth(latest.auth),
+    subInfo: (pulled && pulled.subInfo) || latest.subInfo,
+    profiles: (pulled && pulled.profiles) || latest.profiles,
+    sessions: Array.isArray(data.sessions) ? data.sessions : [],
+    recoveryCode: data.recoveryCode || null,
+  };
+}
+
 async function pullSubscription() {
   const store = loadStore();
-  if (!store.subscription) throw new Error("Abonelik kodu girilmedi");
+  if (!store.auth && !store.subscription) throw new Error("Hesap girişi veya abonelik kodu gerekli");
+  const isAccount = Boolean(store.auth && store.auth.accessToken);
   const extraHeaders = deviceHeaders(store);
+  if (isAccount) {
+    extraHeaders.Authorization = `Bearer ${store.auth.accessToken}`;
+  }
+  const baseUrl = isAccount
+    ? `https://${normalizeServerHost(store.auth.server)}/api/account/nodes`
+    : store.subscription.url;
   let lastErr = null;
-  for (const url of subscriptionCandidates(store.subscription.url, store.mirrors || [])) {
+  for (const url of subscriptionCandidates(baseUrl, store.mirrors || [])) {
     try {
       const res = await fetchText(url, 12000, 0, { withMeta: true, extraHeaders, allowStatus: true });
+      if (isAccount && res.statusCode === 401) {
+        clearExpiredAuth();
+        throw new Error("Oturumunuz sonlandırıldı veya süresi doldu. Lütfen tekrar giriş yapın.");
+      }
       if (res.statusCode === 403) {
         const subInfo = extractSubInfo(res.headers, res.body);
         if (subInfo) {
           const fresh = loadStore();
-          if (fresh.subscription) {
+          if (fresh.auth || fresh.subscription) {
             fresh.subInfo = subInfo;
             if (subInfo.mirrors && subInfo.mirrors.length) fresh.mirrors = subInfo.mirrors;
             saveStore(fresh);
@@ -1980,7 +2181,7 @@ async function pullSubscription() {
       const remote = parseSubscription(res.body);
       const subInfo = extractSubInfo(res.headers, res.body);
       const fresh = loadStore();
-      if (!fresh.subscription) {
+      if (!fresh.auth && !fresh.subscription) {
         return { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network, subInfo: fresh.subInfo };
       }
       fresh.profiles = remote.concat(fresh.profiles.filter((p) => p.source === "local"));
@@ -1999,7 +2200,7 @@ async function pullSubscription() {
       return { profiles: fresh.profiles, remoteAt: fresh.remoteAt, network: fresh.network, subInfo: fresh.subInfo };
     } catch (e) {
       lastErr = e;
-      if (e && /403|limiti|kotası|süresi|askıya/i.test(String(e.message || ""))) break;
+      if (e && /401|403|oturum|limiti|kotası|süresi|askıya/i.test(String(e.message || ""))) break;
     }
   }
   throw lastErr || new Error("abonelik alinamadi");
@@ -2007,16 +2208,25 @@ async function pullSubscription() {
 
 async function refreshSubMetadata() {
   const store = loadStore();
-  if (!store.subscription || !store.subscription.url) return null;
+  const isAccount = Boolean(store.auth && store.auth.accessToken);
+  if (!isAccount && (!store.subscription || !store.subscription.url)) return null;
   const extraHeaders = deviceHeaders(store);
-  for (const url of subscriptionCandidates(store.subscription.url, store.mirrors || [], { includeFormatJson: false })) {
+  if (isAccount) extraHeaders.Authorization = `Bearer ${store.auth.accessToken}`;
+  const baseUrl = isAccount
+    ? `https://${normalizeServerHost(store.auth.server)}/api/account/nodes`
+    : store.subscription.url;
+  for (const url of subscriptionCandidates(baseUrl, store.mirrors || [], { includeFormatJson: false })) {
     try {
       const res = await fetchText(url, 8000, 0, { method: "HEAD", extraHeaders, allowStatus: true });
+      if (isAccount && res.statusCode === 401) {
+        clearExpiredAuth();
+        return null;
+      }
       if (res.statusCode !== 200 && res.statusCode !== 403) continue;
       const subInfo = extractSubInfo(res.headers, "");
       if (!subInfo) continue;
       const fresh = loadStore();
-      if (!fresh.subscription) return null;
+      if (!fresh.auth && !fresh.subscription) return null;
       fresh.subInfo = subInfo;
       if (subInfo.mirrors && subInfo.mirrors.length) fresh.mirrors = subInfo.mirrors;
       saveStore(fresh);
@@ -2033,6 +2243,19 @@ async function redeemCoupon(rawCode) {
   if (!isCouponCode(code)) throw new Error("Geçerli bir kupon kodu girin (örn: AETH-XXXX-XXXX)");
   const store = loadStore();
   const extraHeaders = deviceHeaders(store);
+
+  if (store.auth && store.auth.accessToken) {
+    const data = await accountApiCall("POST", "/api/account/redeem", { code });
+    let pulled = null;
+    try { pulled = await pullSubscription(); } catch { /* ok */ }
+    const latest = loadStore();
+    return {
+      ok: true,
+      message: (data && data.message) || "Kupon uygulandı!",
+      profiles: (pulled && pulled.profiles) || latest.profiles,
+      subInfo: (pulled && pulled.subInfo) || accountJsonToSubInfo(data && data.account) || latest.subInfo,
+    };
+  }
 
   if (store.subscription && store.subscription.url) {
     const baseUrl = new URL(store.subscription.url);
@@ -3253,10 +3476,10 @@ function scheduleMetaRefresh() {
     metaRefreshTimer = null;
   }
   const s = loadStore();
-  if (!s.subscription) return;
+  if (!s.auth && !s.subscription) return;
   metaRefreshTimer = setInterval(() => {
     const cur = loadStore();
-    if (!cur.subscription) return;
+    if (!cur.auth && !cur.subscription) return;
     refreshSubMetadata().catch(() => {});
   }, 5 * 60 * 1000);
   if (metaRefreshTimer.unref) metaRefreshTimer.unref();
@@ -3269,10 +3492,10 @@ function scheduleSubRefresh() {
   }
   const s = loadStore();
   const hrs = Number(s.settings && s.settings.subRefreshHours) || 0;
-  if (hrs <= 0 || !s.subscription) return;
+  if (hrs <= 0 || (!s.auth && !s.subscription)) return;
   subRefreshTimer = setInterval(() => {
     const cur = loadStore();
-    if (!cur.subscription) return;
+    if (!cur.auth && !cur.subscription) return;
     pullSubscription().then((r) => send("vlist", r)).catch(() => {});
   }, hrs * 3600 * 1000);
   if (subRefreshTimer.unref) subRefreshTimer.unref();
@@ -3327,7 +3550,7 @@ app.whenReady().then(() => {
     const link = pendingDeepLink;
     pendingDeepLink = null;
     handleDeepLink(link);
-  } else if (store.subscription) {
+  } else if (store.auth || store.subscription) {
     pullSubscription()
       .then((r) => send("vlist", r))
       .catch((e) => {
@@ -3678,6 +3901,104 @@ ipcMain.handle("launch-browser", () => {
 ipcMain.handle("refresh-vlist", () => pullSubscription());
 ipcMain.handle("refresh-meta", () => refreshSubMetadata());
 ipcMain.handle("redeem-coupon", (_e, code) => redeemCoupon(code));
+
+ipcMain.handle("auth-config", (_e, server) => fetchAuthConfig(server));
+ipcMain.handle("auth-login", async (_e, payload) => {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const data = await postAuthEndpoint(p.server, "/api/auth/login", {
+    username: p.username,
+    password: p.password,
+  });
+  return completeAuthSession(p.server, data);
+});
+ipcMain.handle("auth-register", async (_e, payload) => {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const data = await postAuthEndpoint(p.server, "/api/auth/register", {
+    username: p.username,
+    password: p.password,
+    email: p.email || "",
+    couponCode: p.couponCode || "",
+  });
+  return completeAuthSession(p.server, data);
+});
+ipcMain.handle("auth-recover", async (_e, payload) => {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const data = await postAuthEndpoint(p.server, "/api/auth/recover", {
+    username: p.username,
+    recoveryCode: p.recoveryCode,
+    newPassword: p.newPassword,
+  });
+  return completeAuthSession(p.server, data);
+});
+ipcMain.handle("account-me", async () => {
+  const data = await accountApiCall("GET", "/api/account/me");
+  const store = loadStore();
+  const subInfo = accountJsonToSubInfo(data && data.account);
+  if (store.auth && data && data.account) {
+    store.auth.name = String(data.account.name || store.auth.name || "");
+    store.auth.email = String(data.account.email || "");
+    if (data.subUrl) store.auth.mobileSubUrl = String(data.subUrl);
+    if (subInfo) {
+      store.subInfo = subInfo;
+      if (subInfo.mirrors && subInfo.mirrors.length) store.mirrors = subInfo.mirrors;
+    }
+    saveStore(store);
+  }
+  return {
+    auth: publicAuth(store.auth),
+    subInfo: subInfo || store.subInfo,
+    sessions: Array.isArray(data && data.sessions) ? data.sessions : [],
+  };
+});
+ipcMain.handle("account-logout", async () => {
+  try { await accountApiCall("POST", "/api/account/logout", {}); } catch { /* ok */ }
+  const store = loadStore();
+  if (activeId && store.profiles.some((p) => p.id === activeId && p.source === "remote")) {
+    await stopCore();
+  }
+  store.auth = null;
+  if (!store.subscription) {
+    store.subInfo = null;
+    store.remoteAt = null;
+    store.profiles = store.profiles.filter((p) => p.source === "local");
+  }
+  saveStore(store);
+  scheduleSubRefresh();
+  scheduleMetaRefresh();
+  send("status", statusPayload());
+  return { profiles: store.profiles, auth: null, subInfo: store.subInfo };
+});
+ipcMain.handle("account-logout-others", async () => {
+  const data = await accountApiCall("POST", "/api/account/logout-all", { keepCurrent: true });
+  return { sessions: Array.isArray(data && data.sessions) ? data.sessions : [] };
+});
+ipcMain.handle("account-revoke-session", async (_e, sessionId) => {
+  const sid = String(sessionId || "").replace(/[^A-Za-z0-9_-]/g, "");
+  if (!sid) throw new Error("Geçersiz oturum kimliği.");
+  const data = await accountApiCall("DELETE", `/api/account/sessions/${sid}`);
+  return { sessions: Array.isArray(data && data.sessions) ? data.sessions : [] };
+});
+ipcMain.handle("account-change-password", async (_e, payload) => {
+  const p = payload && typeof payload === "object" ? payload : {};
+  const data = await accountApiCall("POST", "/api/account/password", {
+    currentPassword: p.currentPassword,
+    newPassword: p.newPassword,
+    revokeOthers: p.revokeOthers !== false,
+  }, { ignorePassword401: true });
+  return { sessions: Array.isArray(data && data.sessions) ? data.sessions : [] };
+});
+ipcMain.handle("account-rotate-mobile", async () => {
+  const data = await accountApiCall("POST", "/api/account/rotate-mobile-token", {});
+  const subUrl = String((data && data.subUrl) || "").trim();
+  if (subUrl) {
+    const store = loadStore();
+    if (store.auth) {
+      store.auth.mobileSubUrl = subUrl;
+      saveStore(store);
+    }
+  }
+  return { subUrl };
+});
 
 ipcMain.handle("copy", (_e, text) => {
   clipboard.writeText(String(text || ""));

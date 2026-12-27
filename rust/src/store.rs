@@ -164,7 +164,23 @@ pub fn migrate_store(mut store: Store) -> Store {
             store.network = None;
         }
     }
-    let has_sub = store.subscription.is_some() || !store.extra_subscriptions.is_empty();
+    if let Some(ref mut auth) = store.auth {
+        if auth.access_token.trim().is_empty() || auth.username.trim().is_empty() {
+            store.auth = None;
+        } else {
+            let srv = auth.server.trim();
+            if srv.is_empty()
+                || LEGACY_SERVERS
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(srv))
+            {
+                auth.server = DEFAULT_SERVER.to_string();
+            }
+        }
+    }
+    let has_sub = store.auth.is_some()
+        || store.subscription.is_some()
+        || !store.extra_subscriptions.is_empty();
     store
         .profiles
         .retain(|p| p.source == "local" || has_sub);

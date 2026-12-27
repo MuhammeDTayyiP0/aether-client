@@ -23,14 +23,17 @@ use crate::links::{
     smart_auto_candidates, xray_pins, CoreConfigOpts, PKEXEC_AUTH_MARKER,
 };
 use crate::models::{
-    DiagnosticReport, ExitGeoInfo, NodePingResult, Profile, StatusPayload, Store, Subscription,
-    TrafficPayload, UplinkProxy, VlistPayload, VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
+    AccountMePayload, AuthConfig, DiagnosticReport, ExitGeoInfo, NodePingResult, Profile,
+    SessionItem, StatusPayload, Store, Subscription, TrafficPayload, UplinkProxy, VlistPayload,
+    VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
 };
 use crate::netprobe::{
-    head_subscription_meta, ping_all_profiles as probe_ping_all,
-    ping_profile as probe_ping_single, post_redeem_coupon, probe_exit_geo, probe_exit_ip,
-    probe_network, pull_remote_subscription, resolve_host_ipv4, run_diagnostics_probe,
-    warm_tls_cache, DeviceHeaders,
+    account_api_request, fetch_auth_config, head_account_meta, head_subscription_meta,
+    normalize_server_host, parse_account_me_payload, parse_sessions_json,
+    ping_all_profiles as probe_ping_all, ping_profile as probe_ping_single, post_auth_endpoint,
+    post_redeem_coupon, probe_exit_geo, probe_exit_ip, probe_network, pull_account_nodes,
+    pull_remote_subscription, resolve_host_ipv4, run_diagnostics_probe, warm_tls_cache,
+    DeviceHeaders,
 };
 use crate::store::{
     data_path, device_display_name, effective_local_port, load_store, mask_subscription,
@@ -57,6 +60,7 @@ pub enum AppEvent {
     Traffic(TrafficPayload),
     Vlist(VlistPayload),
     VlistError(String),
+    AccountExpired,
     ShowWindow,
     ConnectFromTray,
     DisconnectFromTray,
@@ -977,27 +981,13 @@ impl CoreManager {
         }
     }
 
-    pub async fn pull_subscription(&self) -> Result<VlistPayload, String> {
-        let st = load_store();
-        let dev_headers = Self::build_device_headers(&st);
-        let extra_mirrors = st.mirrors.clone();
-        let primary_sub = st.subscription.filter(|s| !s.url.trim().is_empty());
-        let extra_subs: Vec<_> = st
-            .extra_subscriptions
-            .into_iter()
-            .filter(|s| !s.url.trim().is_empty())
-            .collect();
-        if primary_sub.is_none() && extra_subs.is_empty() {
-            return Err("Abonelik kodu girilmedi".to_string());
-        }
+    async fn resolve_net_context(&self) -> (Option<UplinkProxy>, bool) {
         let (running, tun_active) = self
             .inner
             .lock()
             .map(|s| (s.child.is_some(), s.tun_active))
             .unwrap_or((false, false));
         let via_local_proxy = running && !tun_active;
-        // Skip overwriting local network MITM state whenever ANY VPN mode (Proxy OR TUN) is active!
-        let skip_network_record = running;
         let uplink = if via_local_proxy {
             Some(UplinkProxy {
                 server: "127.0.0.1".into(),
@@ -1009,6 +999,421 @@ impl CoreManager {
                 .ok()
                 .flatten()
         };
+        (uplink, running)
+    }
+
+    pub async fn fetch_auth_config(&self, server: &str) -> Result<AuthConfig, String> {
+        let st = load_store();
+        let (uplink, running) = self.resolve_net_context().await;
+        fetch_auth_config(server, &st.mirrors, uplink.as_ref(), running, app_version()).await
+    }
+
+    async fn complete_auth_response(
+        &self,
+        server: &str,
+        resp: serde_json::Value,
+    ) -> Result<(AccountMePayload, VlistPayload), String> {
+        let payload = parse_account_me_payload(server, "", &resp);
+        if payload.session.access_token.is_empty() {
+            return Err("Sunucudan geçerli oturum jetonu alınamadı.".into());
+        }
+        let session_clone = payload.session.clone();
+        let sub_info_clone = payload.sub_info.clone();
+        update_store(|fresh| {
+            fresh.auth = Some(session_clone);
+            if !sub_info_clone.mirrors.is_empty() {
+                fresh.mirrors = sub_info_clone.mirrors.clone();
+            }
+            fresh.sub_info = Some(sub_info_clone);
+        })?;
+        let vlist = match self.pull_subscription().await {
+            Ok(v) => v,
+            Err(_) => {
+                let cur = load_store();
+                VlistPayload {
+                    profiles: cur.profiles,
+                    remote_at: cur.remote_at,
+                    network: cur.network,
+                    sub_info: cur.sub_info,
+                }
+            }
+        };
+        Ok((payload, vlist))
+    }
+
+    pub async fn account_login(
+        &self,
+        server: &str,
+        username: &str,
+        password: &str,
+    ) -> Result<(AccountMePayload, VlistPayload), String> {
+        let st = load_store();
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        let body = serde_json::json!({
+            "username": username.trim(),
+            "password": password,
+            "deviceId": dev.device_id,
+            "deviceName": dev.device_name,
+            "client": dev.client,
+        })
+        .to_string();
+        let resp = post_auth_endpoint(
+            server,
+            "/api/auth/login",
+            &body,
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await?;
+        self.complete_auth_response(server, resp).await
+    }
+
+    pub async fn account_register(
+        &self,
+        server: &str,
+        username: &str,
+        password: &str,
+        email: &str,
+        coupon_code: &str,
+    ) -> Result<(AccountMePayload, VlistPayload), String> {
+        let st = load_store();
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        let body = serde_json::json!({
+            "username": username.trim(),
+            "password": password,
+            "email": email.trim(),
+            "couponCode": coupon_code.trim(),
+            "deviceId": dev.device_id,
+            "deviceName": dev.device_name,
+            "client": dev.client,
+        })
+        .to_string();
+        let resp = post_auth_endpoint(
+            server,
+            "/api/auth/register",
+            &body,
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await?;
+        self.complete_auth_response(server, resp).await
+    }
+
+    pub async fn account_recover(
+        &self,
+        server: &str,
+        username: &str,
+        recovery_code: &str,
+        new_password: &str,
+    ) -> Result<(AccountMePayload, VlistPayload), String> {
+        let st = load_store();
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        let body = serde_json::json!({
+            "username": username.trim(),
+            "recoveryCode": recovery_code.trim(),
+            "newPassword": new_password,
+            "deviceId": dev.device_id,
+            "deviceName": dev.device_name,
+            "client": dev.client,
+        })
+        .to_string();
+        let resp = post_auth_endpoint(
+            server,
+            "/api/auth/recover",
+            &body,
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await?;
+        self.complete_auth_response(server, resp).await
+    }
+
+    pub async fn account_refresh_me(&self) -> Result<AccountMePayload, String> {
+        let st = load_store();
+        let auth = st
+            .auth
+            .clone()
+            .ok_or_else(|| "Aktif hesap oturumu yok.".to_string())?;
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        match account_api_request(
+            "GET",
+            &auth.server,
+            "/api/account/me",
+            &auth.access_token,
+            None,
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await
+        {
+            Ok(resp) => {
+                let payload = parse_account_me_payload(&auth.server, &auth.access_token, &resp);
+                let sess_clone = payload.session.clone();
+                let info_clone = payload.sub_info.clone();
+                let _ = update_store(|fresh| {
+                    if fresh.auth.is_some() {
+                        fresh.auth = Some(sess_clone);
+                    }
+                    if !info_clone.mirrors.is_empty() {
+                        fresh.mirrors = info_clone.mirrors.clone();
+                    }
+                    fresh.sub_info = Some(info_clone);
+                });
+                Ok(payload)
+            }
+            Err((401, msg)) => {
+                let _ = update_store(|fresh| {
+                    fresh.auth = None;
+                });
+                self.emit(AppEvent::AccountExpired);
+                Err(msg)
+            }
+            Err((_, msg)) => Err(msg),
+        }
+    }
+
+    pub async fn account_logout(&self) -> Result<Vec<Profile>, String> {
+        let st = load_store();
+        if let Some(auth) = st.auth.clone() {
+            let dev = Self::build_device_headers(&st);
+            let (uplink, running) = self.resolve_net_context().await;
+            let _ = account_api_request(
+                "POST",
+                &auth.server,
+                "/api/account/logout",
+                &auth.access_token,
+                Some("{}"),
+                &st.mirrors,
+                &dev,
+                uplink.as_ref(),
+                running,
+                app_version(),
+            )
+            .await;
+        }
+        if let Some(aid) = self.active_id() {
+            if st
+                .profiles
+                .iter()
+                .any(|p| p.id == aid && p.source == "remote")
+            {
+                self.stop_async(true).await;
+            }
+        }
+        let saved = update_store(|fresh| {
+            fresh.auth = None;
+            if fresh.subscription.is_none() {
+                fresh.sub_info = None;
+                fresh.remote_at = None;
+                fresh
+                    .profiles
+                    .retain(|p| p.source == "local" || !p.sub_name.is_empty());
+            }
+        })?;
+        Ok(saved.profiles)
+    }
+
+    pub async fn account_logout_others(&self) -> Result<Vec<SessionItem>, String> {
+        let st = load_store();
+        let auth = st
+            .auth
+            .clone()
+            .ok_or_else(|| "Aktif hesap oturumu yok.".to_string())?;
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        let body = serde_json::json!({ "keepCurrent": true }).to_string();
+        match account_api_request(
+            "POST",
+            &auth.server,
+            "/api/account/logout-all",
+            &auth.access_token,
+            Some(&body),
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await
+        {
+            Ok(resp) => Ok(parse_sessions_json(&resp)),
+            Err((401, msg)) => {
+                let _ = update_store(|fresh| fresh.auth = None);
+                self.emit(AppEvent::AccountExpired);
+                Err(msg)
+            }
+            Err((_, msg)) => Err(msg),
+        }
+    }
+
+    pub async fn account_revoke_session(&self, session_id: &str) -> Result<Vec<SessionItem>, String> {
+        let st = load_store();
+        let auth = st
+            .auth
+            .clone()
+            .ok_or_else(|| "Aktif hesap oturumu yok.".to_string())?;
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        let clean_id: String = session_id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+            .collect();
+        if clean_id.is_empty() {
+            return Err("Geçersiz oturum kimliği.".into());
+        }
+        let path = format!("/api/account/sessions/{clean_id}");
+        match account_api_request(
+            "DELETE",
+            &auth.server,
+            &path,
+            &auth.access_token,
+            None,
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await
+        {
+            Ok(resp) => Ok(parse_sessions_json(&resp)),
+            Err((401, msg)) => {
+                let _ = update_store(|fresh| fresh.auth = None);
+                self.emit(AppEvent::AccountExpired);
+                Err(msg)
+            }
+            Err((_, msg)) => Err(msg),
+        }
+    }
+
+    pub async fn account_change_password(
+        &self,
+        current_password: &str,
+        new_password: &str,
+        revoke_others: bool,
+    ) -> Result<Vec<SessionItem>, String> {
+        let st = load_store();
+        let auth = st
+            .auth
+            .clone()
+            .ok_or_else(|| "Aktif hesap oturumu yok.".to_string())?;
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        let body = serde_json::json!({
+            "currentPassword": current_password,
+            "newPassword": new_password,
+            "revokeOthers": revoke_others,
+        })
+        .to_string();
+        match account_api_request(
+            "POST",
+            &auth.server,
+            "/api/account/password",
+            &auth.access_token,
+            Some(&body),
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await
+        {
+            Ok(resp) => Ok(parse_sessions_json(&resp)),
+            Err((401, msg)) => {
+                if msg.contains("Mevcut şifreniz") {
+                    Err(msg)
+                } else {
+                    let _ = update_store(|fresh| fresh.auth = None);
+                    self.emit(AppEvent::AccountExpired);
+                    Err(msg)
+                }
+            }
+            Err((_, msg)) => Err(msg),
+        }
+    }
+
+    pub async fn account_rotate_mobile_token(&self) -> Result<String, String> {
+        let st = load_store();
+        let auth = st
+            .auth
+            .clone()
+            .ok_or_else(|| "Aktif hesap oturumu yok.".to_string())?;
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        match account_api_request(
+            "POST",
+            &auth.server,
+            "/api/account/rotate-mobile-token",
+            &auth.access_token,
+            Some("{}"),
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await
+        {
+            Ok(resp) => {
+                let next_url = resp
+                    .get("subUrl")
+                    .and_then(|x| x.as_str())
+                    .unwrap_or("")
+                    .trim()
+                    .to_string();
+                if !next_url.is_empty() {
+                    let u_clone = next_url.clone();
+                    let _ = update_store(|fresh| {
+                        if let Some(ref mut a) = fresh.auth {
+                            a.mobile_sub_url = u_clone;
+                        }
+                    });
+                }
+                Ok(next_url)
+            }
+            Err((401, msg)) => {
+                let _ = update_store(|fresh| fresh.auth = None);
+                self.emit(AppEvent::AccountExpired);
+                Err(msg)
+            }
+            Err((_, msg)) => Err(msg),
+        }
+    }
+
+    pub async fn pull_subscription(&self) -> Result<VlistPayload, String> {
+        let st = load_store();
+        let dev_headers = Self::build_device_headers(&st);
+        let extra_mirrors = st.mirrors.clone();
+        let account_auth = st.auth.clone();
+        let primary_sub = st.subscription.filter(|s| !s.url.trim().is_empty());
+        let extra_subs: Vec<_> = st
+            .extra_subscriptions
+            .into_iter()
+            .filter(|s| !s.url.trim().is_empty())
+            .collect();
+        if account_auth.is_none() && primary_sub.is_none() && extra_subs.is_empty() {
+            return Err("Hesap girişi veya abonelik kodu gerekli".to_string());
+        }
+        let (uplink, running) = self.resolve_net_context().await;
+        // Skip overwriting local network MITM state whenever ANY VPN mode (Proxy OR TUN) is active!
+        let skip_network_record = running;
 
         let mut merged_remote: Vec<Profile> = Vec::new();
         let mut seen_ids: HashSet<String> = HashSet::new();
@@ -1018,7 +1423,62 @@ impl CoreManager {
         let mut succeeded_any = false;
         let mut last_extra_err: Option<String> = None;
 
-        if let Some(sub) = primary_sub {
+        if let Some(auth) = account_auth {
+            let acct_label = normalize_server_host(&auth.server);
+            match pull_account_nodes(
+                &auth,
+                &extra_mirrors,
+                &dev_headers,
+                uplink.as_ref(),
+                running,
+                skip_network_record,
+                app_version(),
+            )
+            .await
+            {
+                Ok((remote, p_info, p_net)) => {
+                    for mut p in remote {
+                        p.sub_name = acct_label.clone();
+                        if seen_ids.insert(p.id.clone()) {
+                            merged_remote.push(p);
+                        }
+                    }
+                    sub_info = p_info;
+                    net_info = p_net;
+                    succeeded_any = true;
+                }
+                Err(err) => {
+                    if err.unauthorized {
+                        let _ = update_store(|fresh| {
+                            fresh.auth = None;
+                        });
+                        self.emit(AppEvent::AccountExpired);
+                        return Err(err.message);
+                    }
+                    if err.sub_info.is_some() || err.network.is_some() {
+                        if let Ok(saved) = update_store(|fresh| {
+                            if let Some(ref info) = err.sub_info {
+                                if !info.mirrors.is_empty() {
+                                    fresh.mirrors = info.mirrors.clone();
+                                }
+                                fresh.sub_info = Some(info.clone());
+                            }
+                            if let Some(ref net) = err.network {
+                                fresh.network = Some(net.clone());
+                            }
+                        }) {
+                            self.emit(AppEvent::Vlist(VlistPayload {
+                                profiles: saved.profiles,
+                                remote_at: saved.remote_at,
+                                network: saved.network,
+                                sub_info: saved.sub_info,
+                            }));
+                        }
+                    }
+                    return Err(err.message);
+                }
+            }
+        } else if let Some(sub) = primary_sub {
             primary_url_seen = Some(sub.url.clone());
             let sub_label = if !sub.name.trim().is_empty() {
                 sub.name.trim().to_string()
@@ -1134,8 +1594,9 @@ impl CoreManager {
 
         // Atomic read-modify-write so concurrent theme/proto/TUN edits are never clobbered.
         let fresh = update_store(|fresh| {
-            let has_any_sub =
-                fresh.subscription.is_some() || !fresh.extra_subscriptions.is_empty();
+            let has_any_sub = fresh.auth.is_some()
+                || fresh.subscription.is_some()
+                || !fresh.extra_subscriptions.is_empty();
             let locals: Vec<Profile> = fresh
                 .profiles
                 .drain(..)
@@ -1177,34 +1638,41 @@ impl CoreManager {
 
     pub async fn refresh_sub_metadata(&self) -> Option<VlistPayload> {
         let st = load_store();
-        let sub = st.subscription.as_ref().filter(|s| !s.url.trim().is_empty())?;
         let dev_headers = Self::build_device_headers(&st);
-        let (running, tun_active) = self
-            .inner
-            .lock()
-            .map(|s| (s.child.is_some(), s.tun_active))
-            .unwrap_or((false, false));
-        let via_local_proxy = running && !tun_active;
-        let uplink = if via_local_proxy {
-            Some(UplinkProxy {
-                server: "127.0.0.1".into(),
-                server_port: effective_local_port(),
-            })
+        let (uplink, running) = self.resolve_net_context().await;
+        let info = if let Some(ref auth) = st.auth {
+            match head_account_meta(
+                auth,
+                &st.mirrors,
+                &dev_headers,
+                uplink.as_ref(),
+                running,
+                app_version(),
+            )
+            .await
+            {
+                Ok(opt) => opt?,
+                Err(401) => {
+                    let _ = update_store(|fresh| {
+                        fresh.auth = None;
+                    });
+                    self.emit(AppEvent::AccountExpired);
+                    return None;
+                }
+                Err(_) => return None,
+            }
         } else {
-            tokio::task::spawn_blocking(detect_uplink)
-                .await
-                .ok()
-                .flatten()
+            let sub = st.subscription.as_ref().filter(|s| !s.url.trim().is_empty())?;
+            head_subscription_meta(
+                &sub.url,
+                &st.mirrors,
+                &dev_headers,
+                uplink.as_ref(),
+                running,
+                app_version(),
+            )
+            .await?
         };
-        let info = head_subscription_meta(
-            &sub.url,
-            &st.mirrors,
-            &dev_headers,
-            uplink.as_ref(),
-            running,
-            app_version(),
-        )
-        .await?;
         let fresh = update_store(|fresh| {
             if !info.mirrors.is_empty() {
                 fresh.mirrors = info.mirrors.clone();
@@ -1227,23 +1695,52 @@ impl CoreManager {
         }
         let st = load_store();
         let dev_headers = Self::build_device_headers(&st);
-        let (running, tun_active) = self
-            .inner
-            .lock()
-            .map(|s| (s.child.is_some(), s.tun_active))
-            .unwrap_or((false, false));
-        let via_local_proxy = running && !tun_active;
-        let uplink = if via_local_proxy {
-            Some(UplinkProxy {
-                server: "127.0.0.1".into(),
-                server_port: effective_local_port(),
-            })
-        } else {
-            tokio::task::spawn_blocking(detect_uplink)
-                .await
-                .ok()
-                .flatten()
-        };
+        let (uplink, running) = self.resolve_net_context().await;
+
+        if let Some(auth) = st.auth.clone() {
+            let body = serde_json::json!({ "code": code }).to_string();
+            let resp = match account_api_request(
+                "POST",
+                &auth.server,
+                "/api/account/redeem",
+                &auth.access_token,
+                Some(&body),
+                &st.mirrors,
+                &dev_headers,
+                uplink.as_ref(),
+                running,
+                app_version(),
+            )
+            .await
+            {
+                Ok(v) => v,
+                Err((401, msg)) => {
+                    let _ = update_store(|fresh| fresh.auth = None);
+                    self.emit(AppEvent::AccountExpired);
+                    return Err(msg);
+                }
+                Err((_, msg)) => return Err(msg),
+            };
+            let vlist = match self.pull_subscription().await {
+                Ok(v) => v,
+                Err(_) => {
+                    let cur = load_store();
+                    VlistPayload {
+                        profiles: cur.profiles,
+                        remote_at: cur.remote_at,
+                        network: cur.network,
+                        sub_info: cur.sub_info,
+                    }
+                }
+            };
+            let msg = resp
+                .get("message")
+                .and_then(|v| v.as_str())
+                .filter(|s| !s.trim().is_empty())
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|| "Kupon başarıyla uygulandı.".to_string());
+            return Ok((msg, vlist));
+        }
 
         if let Some(sub) = st.subscription.as_ref().filter(|s| !s.url.trim().is_empty()) {
             let mut u = url::Url::parse(&sub.url).map_err(|_| "Geçersiz abonelik adresi".to_string())?;

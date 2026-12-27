@@ -606,3 +606,81 @@ html[data-os="darwin"] .sidebar { padding-top: 40px; }
 
 .empty-state { text-align: center; padding: 32px 16px; color: var(--sub); }
 .empty-state p { margin-bottom: 12px; }
+
+/* PAGE 3: ACCOUNT */
+.nav-dot.ok { background: var(--ok); }
+.acct-dash { display: flex; flex-direction: column; gap: 12px; }
+.acct-form { display: flex; flex-direction: column; gap: 10px; margin-top: 10px; }
+.acct-lbl-row { display: flex; align-items: center; justify-content: space-between; }
+.acct-link-btn {
+  font-size: 11px; font-weight: 600; color: var(--sub); padding: 2px 4px; border-radius: 6px;
+}
+.acct-link-btn:hover { color: var(--accent); }
+.acct-actions-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: 4px;
+}
+.acct-mode-note {
+  margin-top: 10px; padding: 8px 11px; border-radius: 9px; font-size: 11px;
+  background: var(--well); border: 1px solid var(--border); color: var(--warn);
+}
+.acct-mode-note.ok { color: var(--ok); }
+.acct-mode-note.err { color: var(--err); }
+.acct-rec-banner {
+  padding: 13px 15px; border-radius: 13px;
+  background: color-mix(in srgb, var(--warn) 14%, var(--card-bg));
+  border: 1px solid color-mix(in srgb, var(--warn) 45%, transparent);
+  display: flex; flex-direction: column; gap: 6px;
+}
+.acct-rec-title { font-size: 12.2px; font-weight: 700; color: var(--warn); }
+.acct-rec-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.acct-rec-code {
+  padding: 5px 10px; border-radius: 8px; font-size: 13px; font-weight: 700;
+  background: var(--well); border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn); letter-spacing: 0.05em; user-select: text;
+}
+.acct-feedback {
+  padding: 9px 13px; border-radius: 10px; font-size: 11.4px; font-weight: 600;
+}
+.acct-feedback.ok {
+  background: color-mix(in srgb, var(--ok) 15%, var(--card-bg));
+  border: 1px solid color-mix(in srgb, var(--ok) 45%, transparent); color: var(--ok);
+}
+.acct-feedback.err {
+  background: color-mix(in srgb, var(--err) 15%, var(--card-bg));
+  border: 1px solid color-mix(in srgb, var(--err) 45%, transparent); color: var(--err);
+}
+.acct-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.acct-head-btns { display: flex; gap: 6px; align-items: center; }
+.acct-title-row { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
+.acct-name { font-size: 15px; font-weight: 700; }
+.acct-handle { font-size: 11.5px; color: var(--muted); }
+.acct-meta { font-size: 10.4px; color: var(--muted); margin-top: 2px; }
+.acct-status-pill {
+  padding: 2px 8px; border-radius: 999px; font-size: 10.5px; font-weight: 700;
+  background: color-mix(in srgb, var(--ok) 18%, transparent); color: var(--ok);
+}
+.acct-status-pill.warn { background: color-mix(in srgb, var(--warn) 18%, transparent); color: var(--warn); }
+.acct-status-pill.err { background: color-mix(in srgb, var(--err) 18%, transparent); color: var(--err); }
+.acct-quota-row { display: flex; align-items: center; justify-content: space-between; font-size: 11.4px; }
+.acct-stats-3 { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-top: 10px; }
+.acct-sessions { display: flex; flex-direction: column; gap: 6px; margin-top: 10px; }
+.acct-ses-row {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px;
+  padding: 8px 11px; border-radius: 10px; background: var(--well); border: 1px solid var(--border);
+}
+.acct-ses-row.current { border-color: color-mix(in srgb, var(--accent) 45%, transparent); }
+.acct-ses-name { font-size: 12px; font-weight: 600; display: flex; align-items: center; gap: 6px; }
+.acct-ses-sub { font-size: 10.2px; color: var(--muted); margin-top: 2px; }
+.acct-mobile-url {
+  margin: 8px 0; padding: 7px 10px; border-radius: 8px; background: var(--bg);
+  border: 1px solid var(--border); font-size: 10.4px; color: var(--sub);
+  word-break: break-all; user-select: text;
+}
+.acct-pw-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+.btn-danger-sm {
+  height: 28px; padding: 0 11px; border-radius: 9px; font-size: 11.2px; font-weight: 600;
+  background: color-mix(in srgb, var(--err) 15%, var(--well));
+  border: 1px solid color-mix(in srgb, var(--err) 40%, transparent);
+  color: var(--err);
+}
+.btn-danger-sm:hover { filter: brightness(1.08); }

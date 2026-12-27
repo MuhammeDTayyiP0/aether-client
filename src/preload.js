@@ -18,6 +18,16 @@ contextBridge.exposeInMainWorld("aether", {
   refreshVlist: () => ipcRenderer.invoke("refresh-vlist"),
   refreshMeta: () => ipcRenderer.invoke("refresh-meta"),
   redeemCoupon: (code) => ipcRenderer.invoke("redeem-coupon", code),
+  authConfig: (server) => ipcRenderer.invoke("auth-config", server),
+  authLogin: (payload) => ipcRenderer.invoke("auth-login", payload),
+  authRegister: (payload) => ipcRenderer.invoke("auth-register", payload),
+  authRecover: (payload) => ipcRenderer.invoke("auth-recover", payload),
+  accountMe: () => ipcRenderer.invoke("account-me"),
+  accountLogout: () => ipcRenderer.invoke("account-logout"),
+  accountLogoutOthers: () => ipcRenderer.invoke("account-logout-others"),
+  accountRevokeSession: (id) => ipcRenderer.invoke("account-revoke-session", id),
+  accountChangePassword: (payload) => ipcRenderer.invoke("account-change-password", payload),
+  accountRotateMobile: () => ipcRenderer.invoke("account-rotate-mobile"),
   pingAll: () => ipcRenderer.invoke("ping-all"),
   pingOne: (id) => ipcRenderer.invoke("ping-one", id),
   runDiagnostics: () => ipcRenderer.invoke("run-diagnostics"),
@@ -47,5 +57,10 @@ contextBridge.exposeInMainWorld("aether", {
     const h = (_e, payload) => fn(payload);
     ipcRenderer.on("vlist-error", h);
     return () => ipcRenderer.removeListener("vlist-error", h);
+  },
+  onAccountExpired: (fn) => {
+    const h = (_e, payload) => fn(payload);
+    ipcRenderer.on("account-expired", h);
+    return () => ipcRenderer.removeListener("account-expired", h);
   },
 });

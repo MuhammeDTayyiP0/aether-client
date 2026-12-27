@@ -41,6 +41,15 @@
             <span class="nav-badge mono" id="serverCount">0</span>
           </button>
 
+          <button type="button" class="nav-btn" data-page="account" role="tab" aria-selected="false">
+            <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="10" cy="6.5" r="3.2" />
+              <path d="M4 16.5a6 6 0 0 1 12 0" />
+            </svg>
+            <span id="navAccount">Hesabım</span>
+            <span class="nav-dot ok" id="accountSignedDot" hidden aria-hidden="true"></span>
+          </button>
+
           <button type="button" class="nav-btn" data-page="settings" role="tab" aria-selected="false">
             <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <line x1="3.5" y1="5.5" x2="16.5" y2="5.5" />
@@ -284,7 +293,187 @@
           </div>
         </section>
 
-        <!-- PAGE 3: SETTINGS -->
+        <!-- PAGE 3: ACCOUNT -->
+        <section class="page page-account" id="page-account" role="tabpanel" hidden>
+          <header class="page-head">
+            <div>
+              <h1 class="page-title" id="accountTitle">Hesabım</h1>
+              <p class="page-sub" id="accountSub">Aether hesabı, cihaz oturumları, kupon ve mobil bağlantı</p>
+            </div>
+          </header>
+
+          <div class="settings-scroll">
+            <!-- One-time Recovery Code Banner -->
+            <div class="acct-rec-banner" id="acctRecBanner" hidden>
+              <div class="acct-rec-title" id="acctRecTitle">Kurtarma Kodunuzu Güvenli Bir Yere Kaydedin</div>
+              <p class="set-desc" id="acctRecDesc">Şifrenizi unutursanız hesabınızı yalnızca bu kodla kurtarabilirsiniz. Sadece 1 kez gösterilir.</p>
+              <div class="acct-rec-row">
+                <code class="acct-rec-code mono" id="acctRecCode">—</code>
+                <button type="button" class="btn-accent-sm" id="acctCopyRecBtn">Kopyala</button>
+                <button type="button" class="btn-soft-sm" id="acctDismissRecBtn">Kaydettim</button>
+              </div>
+            </div>
+
+            <!-- Inline Account Feedback -->
+            <div class="acct-feedback" id="acctMsg" hidden></div>
+
+            <!-- Signed-out Auth Card -->
+            <div class="settings-card" id="acctAuthCard">
+              <div class="seg-bar" id="authTabs">
+                <button type="button" class="seg-bar-btn active" data-auth-tab="login" id="authTabLogin">Giriş Yap</button>
+                <button type="button" class="seg-bar-btn" data-auth-tab="register" id="authTabRegister">Hesap Oluştur</button>
+                <button type="button" class="seg-bar-btn" data-auth-tab="recover" id="authTabRecover">Şifre Kurtar</button>
+              </div>
+
+              <div class="acct-mode-note" id="acctModeNote" hidden></div>
+
+              <form id="acctAuthForm" class="acct-form">
+                <div id="authCouponField" hidden>
+                  <label class="field-lbl" for="authCouponIn" id="authCouponLbl">Aktivasyon / Kupon Kodu</label>
+                  <input type="text" class="field-input mono" id="authCouponIn" maxlength="20" spellcheck="false" placeholder="AETH-XXXX-XXXX" />
+                </div>
+
+                <div>
+                  <label class="field-lbl" for="authUserIn" id="authUserLbl">Kullanıcı Adı</label>
+                  <input type="text" class="field-input mono" id="authUserIn" maxlength="32" spellcheck="false" placeholder="kullanici_adi" autocomplete="username" />
+                </div>
+
+                <div id="authRecField" hidden>
+                  <label class="field-lbl" for="authRecIn" id="authRecLbl">Kurtarma Kodu (REC-XXXX-XXXX-XXXX)</label>
+                  <input type="text" class="field-input mono" id="authRecIn" maxlength="24" spellcheck="false" placeholder="REC-XXXX-XXXX-XXXX" />
+                </div>
+
+                <div>
+                  <div class="acct-lbl-row">
+                    <label class="field-lbl" for="authPassIn" id="authPassLbl">Şifre</label>
+                    <button type="button" class="acct-link-btn" id="authTogglePwBtn">Göster</button>
+                  </div>
+                  <input type="password" class="field-input" id="authPassIn" maxlength="128" placeholder="••••••" autocomplete="current-password" />
+                </div>
+
+                <div id="authEmailField" hidden>
+                  <label class="field-lbl" for="authEmailIn" id="authEmailLbl">E-posta (isteğe bağlı)</label>
+                  <input type="email" class="field-input" id="authEmailIn" maxlength="120" placeholder="ornek@mail.com" />
+                </div>
+
+                <div class="acct-actions-row">
+                  <button type="submit" class="btn-accent-sm" id="authSubmitBtn">Giriş Yap</button>
+                  <button type="button" class="acct-link-btn" id="authServerToggleBtn">Sunucu adresini değiştir</button>
+                </div>
+
+                <div id="authServerWrap" hidden>
+                  <div class="set-div"></div>
+                  <label class="field-lbl" for="authServerIn" id="authServerLbl">Aether Sunucu Adresi</label>
+                  <div class="inline-field">
+                    <input type="text" class="field-input mono" id="authServerIn" value="12bmuminleri.geldesat.com" spellcheck="false" />
+                    <button type="button" class="btn-soft-sm" id="authRefreshCfgBtn">Yenile</button>
+                  </div>
+                </div>
+              </form>
+
+              <div class="set-div"></div>
+              <button type="button" class="acct-link-btn" id="authGoExternalBtn">Harici abonelik linki veya profil ekle →</button>
+            </div>
+
+            <!-- Signed-in Account Dashboard -->
+            <div id="acctDashWrap" class="acct-dash" hidden>
+              <!-- 1. Overview Card -->
+              <div class="settings-card">
+                <div class="acct-head">
+                  <div>
+                    <div class="acct-title-row">
+                      <span class="acct-name" id="acctName">—</span>
+                      <span class="acct-handle mono" id="acctHandle">@—</span>
+                      <span class="pkg-plan-pill" id="acctPlanPill" hidden></span>
+                      <span class="acct-status-pill" id="acctStatusPill">Aktif</span>
+                    </div>
+                    <div class="acct-meta mono" id="acctServerMeta">—</div>
+                  </div>
+                  <div class="acct-head-btns">
+                    <button type="button" class="btn-soft-sm" id="acctRefreshBtn">Yenile</button>
+                    <button type="button" class="btn-danger-sm" id="acctLogoutBtn">Çıkış Yap</button>
+                  </div>
+                </div>
+                <div class="set-div"></div>
+                <div class="acct-quota-row">
+                  <span class="mono" id="acctQuotaVal">—</span>
+                  <span class="set-desc" id="acctQuotaReset"></span>
+                </div>
+                <div class="pkg-track" id="acctQuotaTrack" style="height:6px;margin-top:6px"><span class="pkg-fill" id="acctQuotaFill"></span></div>
+                <div class="acct-stats-3">
+                  <div class="diag-tile">
+                    <span class="diag-k" id="acctSpeedLbl">HIZ LİMİTİ</span>
+                    <span class="diag-v mono" id="acctSpeedVal">—</span>
+                  </div>
+                  <div class="diag-tile">
+                    <span class="diag-k" id="acctExpiryLbl">BİTİŞ</span>
+                    <span class="diag-v mono" id="acctExpiryVal">—</span>
+                  </div>
+                  <div class="diag-tile">
+                    <span class="diag-k" id="acctDevicesLbl">CİHAZ</span>
+                    <span class="diag-v mono" id="acctDevicesVal">—</span>
+                  </div>
+                </div>
+              </div>
+
+              <!-- 2. Coupon Card -->
+              <div class="settings-card">
+                <h2 class="card-sec" id="acctCouponTitle">KUPON / PAKET YÜKSELTME</h2>
+                <div class="inline-field">
+                  <input type="text" class="field-input mono" id="acctCouponInput" maxlength="20" spellcheck="false" placeholder="AETH-XXXX-XXXX" />
+                  <button type="button" class="btn-accent-sm" id="acctCouponBtn">Kullan</button>
+                </div>
+                <div class="coupon-msg" id="acctCouponMsg" hidden style="margin-top:6px"></div>
+              </div>
+
+              <!-- 3. Active Sessions Card -->
+              <div class="settings-card">
+                <div class="acct-head">
+                  <h2 class="card-sec" id="acctSessionsTitle" style="margin-bottom:0">AKTİF CİHAZLAR &amp; OTURUMLAR</h2>
+                  <button type="button" class="btn-danger-sm" id="acctLogoutOthersBtn" hidden>Diğerlerinden Çıkış Yap</button>
+                </div>
+                <div class="acct-sessions" id="acctSessionsList"></div>
+              </div>
+
+              <!-- 4. Mobile App Bridge Card -->
+              <div class="settings-card">
+                <h2 class="card-sec" id="acctMobileTitle">MOBİL UYGULAMA KÖPRÜSÜ</h2>
+                <p class="set-desc" id="acctMobileDesc">Android (v2rayNG / Hiddify) veya iOS (Shadowrocket / Streisand) için mobil linki kopyalayın. Sızarsa masaüstü oturumlarını kesmeden yenileyebilirsiniz.</p>
+                <div class="acct-mobile-url mono" id="acctMobileUrl">—</div>
+                <div class="acct-actions-row">
+                  <button type="button" class="btn-accent-sm" id="acctCopyMobileBtn">Mobil Linki Kopyala</button>
+                  <button type="button" class="btn-soft-sm" id="acctRotateMobileBtn">Linki Yenile</button>
+                </div>
+              </div>
+
+              <!-- 5. Change Password Card -->
+              <div class="settings-card">
+                <h2 class="card-sec" id="acctPwTitle">ŞİFRE DEĞİŞTİR</h2>
+                <form id="acctPwForm" class="acct-form">
+                  <div class="acct-pw-grid">
+                    <div>
+                      <label class="field-lbl" for="acctCurPw" id="acctCurPwLbl">Mevcut Şifre</label>
+                      <input type="password" class="field-input" id="acctCurPw" maxlength="128" placeholder="••••••" />
+                    </div>
+                    <div>
+                      <label class="field-lbl" for="acctNewPw" id="acctNewPwLbl">Yeni Şifre (en az 6 karakter)</label>
+                      <input type="password" class="field-input" id="acctNewPw" maxlength="128" placeholder="••••••" />
+                    </div>
+                  </div>
+                  <label class="set-row toggle-row">
+                    <span class="set-lbl" id="acctRevokeOthersLbl">Diğer cihazlardaki oturumları kapat</span>
+                    <input type="checkbox" class="toggle-input" id="acctRevokeOthers" checked />
+                  </label>
+                  <div>
+                    <button type="submit" class="btn-soft-sm" id="acctPwSubmitBtn">Şifreyi Güncelle</button>
+                  </div>
+                </form>
+              </div>
+            </div>
+          </div>
+        </section>
+
+        <!-- PAGE 4: SETTINGS -->
         <section class="page page-settings" id="page-settings" role="tabpanel" hidden>
           <header class="page-head">
             <div>

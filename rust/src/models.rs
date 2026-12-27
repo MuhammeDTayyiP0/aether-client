@@ -42,6 +42,77 @@ pub struct Subscription {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(rename_all = "camelCase")]
+pub struct AccountSession {
+    pub server: String,
+    pub username: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub email: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub session_id: String,
+    #[serde(default)]
+    pub mobile_sub_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct SessionItem {
+    pub id: String,
+    #[serde(default)]
+    pub device_id: String,
+    #[serde(default)]
+    pub device_name: String,
+    #[serde(default)]
+    pub client: String,
+    #[serde(default)]
+    pub created_at: String,
+    #[serde(default)]
+    pub last_used_at: String,
+    #[serde(default)]
+    pub current: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthTrialPlan {
+    #[serde(default)]
+    pub id: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub quota_gb: u64,
+    #[serde(default)]
+    pub days: u64,
+    #[serde(default)]
+    pub speed_limit_mbps: u64,
+    #[serde(default)]
+    pub max_devices: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AuthConfig {
+    #[serde(default)]
+    pub registration_mode: String,
+    #[serde(default)]
+    pub trial_plan: Option<AuthTrialPlan>,
+    #[serde(default)]
+    pub mirrors: Vec<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountMePayload {
+    pub session: AccountSession,
+    pub sub_info: SubInfo,
+    pub sessions: Vec<SessionItem>,
+    pub recovery_code: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "camelCase")]
 pub struct SubInfo {
     #[serde(default)]
     pub upload: u64,
@@ -245,6 +316,8 @@ pub struct Store {
     pub device_id: String,
     #[serde(default)]
     pub mirrors: Vec<String>,
+    #[serde(default)]
+    pub auth: Option<AccountSession>,
 }
 
 fn default_locale() -> String { "tr".into() }
@@ -272,6 +345,7 @@ impl Default for Store {
             settings: VpnSettings::default(),
             device_id: String::new(),
             mirrors: Vec::new(),
+            auth: None,
         }
     }
 }

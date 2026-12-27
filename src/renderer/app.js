@@ -28,27 +28,27 @@ const copy = {
     authRegisterBtn: "Hesap Oluştur",
     authRecoverBtn: "Şifreyi Sıfırla & Giriş Yap",
     authBusy: "İşleniyor…",
-    authExtLink: "Harici abonelik linki veya profil ekle →",
+    authExtLink: "Harici abonelik linki veya profil ekle",
     authModeInvite: "Davet modu etkin — hesap oluşturmak için aktivasyon kodu (AETH-XXXX-XXXX) gerekir.",
     authModeOpen: "Açık kayıt etkin — yeni hesaplar otomatik deneme paketiyle başlar (kupon isteğe bağlı).",
     authModeClosed: "Yeni hesap kaydı şu anda kapalı. Yalnızca yönetici hesaplarıyla giriş yapılabilir.",
-    acctRecTitle: "Kurtarma Kodunuzu Güvenli Bir Yere Kaydedin",
+    acctRecTitle: "Kurtarma kodunuzu güvenli bir yere kaydedin",
     acctRecDesc: "Şifrenizi unutursanız hesabınızı yalnızca bu kodla kurtarabilirsiniz. Sadece 1 kez gösterilir.",
     acctRecSaved: "Kaydettim",
-    acctSignOut: "Çıkış Yap",
-    acctDevicesLbl: "CİHAZ",
-    acctCouponTitle: "KUPON / PAKET YÜKSELTME",
-    acctSessionsTitle: "AKTİF CİHAZLAR & OTURUMLAR",
+    acctSignOut: "Çıkış yap",
+    acctDevicesLbl: "Cihaz",
+    acctCouponTitle: "Kupon ve paket yükseltme",
+    acctSessionsTitle: "Aktif cihazlar ve oturumlar",
     acctThisDevice: "Bu cihaz",
     acctKick: "Çıkar",
-    acctLogoutOthers: "Diğerlerinden Çıkış Yap",
-    acctMobileTitle: "MOBİL UYGULAMA KÖPRÜSÜ",
+    acctLogoutOthers: "Diğerlerinden çıkış yap",
+    acctMobileTitle: "Mobil uygulama köprüsü",
     acctMobileDesc: "Android (v2rayNG / Hiddify) veya iOS (Shadowrocket / Streisand) için mobil linki kopyalayın. Sızarsa masaüstü oturumlarını kesmeden yenileyebilirsiniz.",
-    acctCopyMobile: "Mobil Linki Kopyala",
-    acctRotateMobile: "Linki Yenile",
-    acctPwTitle: "ŞİFRE DEĞİŞTİR",
+    acctCopyMobile: "Mobil linki kopyala",
+    acctRotateMobile: "Linki yenile",
+    acctPwTitle: "Şifre değiştir",
     acctRevokeOthers: "Diğer cihazlardaki oturumları kapat",
-    acctPwSubmit: "Şifreyi Güncelle",
+    acctPwSubmit: "Şifreyi güncelle",
     acctExpiredMsg: "Oturumunuz sonlandırıldı veya süresi doldu. Lütfen tekrar giriş yapın.",
     acctStActive: "Aktif",
     acctStAkk: "AKK · Hız Düşük",
@@ -85,9 +85,9 @@ const copy = {
     emptyCta: "Abonelik Kodu Gir",
     noMatch: "Aramayla eşleşen düğüm bulunamadı.",
     searchHint: "Düğüm ara…",
-    pingAll: "Ping Testi",
+    pingAll: "Ping testi",
     pinging: "Ölçülüyor…",
-    fastest: "⚡ En Hızlı",
+    fastest: "En hızlı",
     fltAll: "Tümü",
     fltFav: "Favoriler",
     fltMeb: "MEB / Şifreli",
@@ -95,17 +95,17 @@ const copy = {
     tunBtn: "Tam VPN (TUN)",
     proxyBtn: "Sistem Proxy",
     setupTun: "Şifresiz TUN Kur",
-    browser: "↗ İzole Tarayıcıyı Aç",
-    elevate: "Yönetici Olarak Yeniden Başlat",
-    downLabel: "İNDİRME ↓",
-    upLabel: "YÜKLEME ↑",
-    copied: "✓ Kopyalandı",
+    browser: "İzole tarayıcıyı aç",
+    elevate: "Yönetici olarak yeniden başlat",
+    downLabel: "İndirme",
+    upLabel: "Yükleme",
+    copied: "Kopyalandı",
     unlimited: "Sınırsız",
     noExpiry: "Süresiz",
     expired: "Süresi doldu",
-    pkgQuota: "KOTA",
-    pkgSpeed: "HIZ LİMİTİ",
-    pkgExpiry: "BİTİŞ",
+    pkgQuota: "Kota",
+    pkgSpeed: "Hız limiti",
+    pkgExpiry: "Geçerlilik",
     pkgSpeedUnlimited: "Limitsiz",
     pkgAkk: "AKK",
     pkgResetDaily: "Her gün sıfırlanır",
@@ -143,11 +143,11 @@ const copy = {
     privMitmWarn: "SSL Denetimi · XHTTP Önerilir",
     applyNote: "Değişiklikler aktif tünel için yeniden bağlanınca uygulanır.",
     reconnectNow: "Şimdi Yeniden Bağlan",
-    secGeneral: "GENEL & GÖRÜNÜM",
-    secTunnel: "TÜNEL & AĞ",
-    secRouting: "YÖNLENDİRME",
-    secDns: "DNS & GİZLİLİK",
-    secRecovery: "ACİL KURTARMA",
+    secGeneral: "Genel ve görünüm",
+    secTunnel: "Tünel ve ağ",
+    secRouting: "Yönlendirme",
+    secDns: "DNS ve gizlilik",
+    secRecovery: "Acil kurtarma",
     langLabel: "Dil",
     themeLabel: "Tema",
     themeDark: "Koyu",
@@ -221,27 +221,27 @@ const copy = {
     authRegisterBtn: "Create Account",
     authRecoverBtn: "Reset Password & Sign In",
     authBusy: "Working…",
-    authExtLink: "Add external subscription link or node URI →",
+    authExtLink: "Add external subscription link or node URI",
     authModeInvite: "Invite-only mode — an activation coupon (AETH-XXXX-XXXX) is required to register.",
     authModeOpen: "Open registration — new accounts start with a trial plan automatically (coupon optional).",
     authModeClosed: "Registration is currently closed. Sign in with an existing account.",
-    acctRecTitle: "Save Your Recovery Code Somewhere Safe",
+    acctRecTitle: "Save your recovery code somewhere safe",
     acctRecDesc: "This is the only way to recover your account if you forget your password. Shown only once.",
-    acctRecSaved: "I Saved It",
-    acctSignOut: "Sign Out",
-    acctDevicesLbl: "DEVICES",
-    acctCouponTitle: "COUPON / PLAN UPGRADE",
-    acctSessionsTitle: "ACTIVE DEVICES & SESSIONS",
+    acctRecSaved: "I saved it",
+    acctSignOut: "Sign out",
+    acctDevicesLbl: "Devices",
+    acctCouponTitle: "Coupon & plan upgrade",
+    acctSessionsTitle: "Active devices & sessions",
     acctThisDevice: "This device",
     acctKick: "Revoke",
-    acctLogoutOthers: "Sign Out Others",
-    acctMobileTitle: "MOBILE APP BRIDGE",
+    acctLogoutOthers: "Sign out others",
+    acctMobileTitle: "Mobile app bridge",
     acctMobileDesc: "Copy the mobile link for v2rayNG, Hiddify, or Shadowrocket. Rotate anytime if leaked without signing out desktop devices.",
-    acctCopyMobile: "Copy Mobile Link",
-    acctRotateMobile: "Rotate Link",
-    acctPwTitle: "CHANGE PASSWORD",
+    acctCopyMobile: "Copy mobile link",
+    acctRotateMobile: "Rotate link",
+    acctPwTitle: "Change password",
     acctRevokeOthers: "Sign out all other devices",
-    acctPwSubmit: "Update Password",
+    acctPwSubmit: "Update password",
     acctExpiredMsg: "Your session was revoked or expired. Please sign in again.",
     acctStActive: "Active",
     acctStAkk: "FUP · Throttled",
@@ -278,9 +278,9 @@ const copy = {
     emptyCta: "Enter Subscription Code",
     noMatch: "No nodes match your search.",
     searchHint: "Search nodes…",
-    pingAll: "Ping All",
+    pingAll: "Ping all",
     pinging: "Testing…",
-    fastest: "⚡ Fastest",
+    fastest: "Fastest",
     fltAll: "All",
     fltFav: "Favorites",
     fltMeb: "MEB / E2E",
@@ -288,17 +288,17 @@ const copy = {
     tunBtn: "Full VPN (TUN)",
     proxyBtn: "System Proxy",
     setupTun: "Enable Passwordless TUN",
-    browser: "↗ Open Isolated Browser",
+    browser: "Open isolated browser",
     elevate: "Restart as Administrator",
-    downLabel: "DOWNLOAD ↓",
-    upLabel: "UPLOAD ↑",
-    copied: "✓ Copied",
+    downLabel: "Download",
+    upLabel: "Upload",
+    copied: "Copied",
     unlimited: "Unlimited",
     noExpiry: "No expiry",
     expired: "Expired",
-    pkgQuota: "QUOTA",
-    pkgSpeed: "SPEED LIMIT",
-    pkgExpiry: "EXPIRES",
+    pkgQuota: "Quota",
+    pkgSpeed: "Speed limit",
+    pkgExpiry: "Expires",
     pkgSpeedUnlimited: "Unlimited",
     pkgAkk: "FUP",
     pkgResetDaily: "Resets daily",
@@ -336,11 +336,11 @@ const copy = {
     privMitmWarn: "SSL Inspected · Use XHTTP",
     applyNote: "Changes apply on reconnect for an active tunnel.",
     reconnectNow: "Reconnect Now",
-    secGeneral: "GENERAL & APPEARANCE",
-    secTunnel: "TUNNEL & NETWORK",
-    secRouting: "ROUTING",
-    secDns: "DNS & PRIVACY",
-    secRecovery: "NETWORK RECOVERY",
+    secGeneral: "General & appearance",
+    secTunnel: "Tunnel & network",
+    secRouting: "Routing",
+    secDns: "DNS & privacy",
+    secRecovery: "Network recovery",
     langLabel: "Language",
     themeLabel: "Theme",
     themeDark: "Dark",
@@ -1069,7 +1069,14 @@ function paintAccount(T) {
     return;
   }
 
-  $("acctName").textContent = auth.name || auth.username;
+  const displayName = auth.name || auth.username;
+  $("acctName").textContent = displayName;
+  if ($("acctAvatar")) {
+    const parts = String(displayName || "A").trim().split(/\s+/).filter(Boolean);
+    $("acctAvatar").textContent = parts.length >= 2
+      ? (parts[0][0] + parts[1][0]).toUpperCase()
+      : String(parts[0] || "A").slice(0, 2).toUpperCase();
+  }
   $("acctHandle").textContent = `@${auth.username}`;
   $("acctServerMeta").textContent = auth.email ? `${auth.server} · ${auth.email}` : auth.server;
   $("acctRefreshBtn").textContent = authBusy ? T.fetching : T.refresh;
@@ -1106,7 +1113,7 @@ function paintAccount(T) {
   const spd = fmtSpeedLimit(info, T);
   $("acctSpeedLbl").textContent = T.pkgSpeed;
   $("acctSpeedVal").textContent = spd.text;
-  $("acctSpeedVal").className = `diag-v mono ${spd.limited ? "warn" : "ok"}`;
+  $("acctSpeedVal").className = `acct-metric-v mono ${spd.limited ? "warn" : "ok"}`;
 
   let eStr = T.noExpiry;
   let isExpired = false;
@@ -1117,13 +1124,13 @@ function paintAccount(T) {
   }
   $("acctExpiryLbl").textContent = T.pkgExpiry;
   $("acctExpiryVal").textContent = eStr;
-  $("acctExpiryVal").className = `diag-v mono${isExpired ? " err" : ""}`;
+  $("acctExpiryVal").className = `acct-metric-v mono${isExpired ? " err" : ""}`;
 
   const devUsed = Number(info.devicesUsed) || authSessions.length || 0;
   const maxDev = Number(info.maxDevices) || 0;
   $("acctDevicesLbl").textContent = T.acctDevicesLbl;
   $("acctDevicesVal").textContent = maxDev > 0 ? `${devUsed} / ${maxDev}` : `${devUsed} / ∞`;
-  $("acctDevicesVal").className = `diag-v mono${maxDev > 0 && devUsed >= maxDev ? " err" : ""}`;
+  $("acctDevicesVal").className = `acct-metric-v mono${maxDev > 0 && devUsed >= maxDev ? " err" : ""}`;
 
   $("acctCouponTitle").textContent = T.acctCouponTitle;
   $("acctCouponBtn").textContent = T.couponBtn;
@@ -1139,10 +1146,22 @@ function paintAccount(T) {
     d.textContent = "—";
     list.appendChild(d);
   } else {
+    const devSvg = (client) => {
+      const c = String(client || "").toLowerCase();
+      if (c.includes("web")) return '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><circle cx="10" cy="10" r="7.5"/><line x1="2.8" y1="10" x2="17.2" y2="10"/><path d="M10 2.5a11 11 0 0 1 0 15M10 2.5a11 11 0 0 0 0 15"/></svg>';
+      if (c.includes("mobile") || c.includes("android") || c.includes("ios")) return '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="5.5" y="2.5" width="9" height="15" rx="2"/><line x1="9" y1="14.5" x2="11" y2="14.5"/></svg>';
+      return '<svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><rect x="2.5" y="3.5" width="15" height="10" rx="1.8"/><line x1="7" y1="16.5" x2="13" y2="16.5"/><line x1="10" y1="13.5" x2="10" y2="16.5"/></svg>';
+    };
     for (const s of authSessions) {
       const row = document.createElement("div");
       row.className = `acct-ses-row${s.current ? " current" : ""}`;
       const left = document.createElement("div");
+      left.className = "acct-ses-left";
+      const ico = document.createElement("div");
+      ico.className = "acct-ses-ico";
+      ico.setAttribute("aria-hidden", "true");
+      ico.innerHTML = devSvg(s.client);
+      const copyWrap = document.createElement("div");
       const nameDiv = document.createElement("div");
       nameDiv.className = "acct-ses-name";
       nameDiv.textContent = s.deviceName || "Cihaz";
@@ -1155,9 +1174,11 @@ function paintAccount(T) {
       const subDiv = document.createElement("div");
       subDiv.className = "acct-ses-sub mono";
       const ts = String(s.lastUsedAt || "").slice(0, 16).replace("T", " ");
-      subDiv.textContent = [s.client || "", ts].filter(Boolean).join(" · ");
-      left.appendChild(nameDiv);
-      left.appendChild(subDiv);
+      subDiv.textContent = [s.client || "", ts].filter(Boolean).join("  ");
+      copyWrap.appendChild(nameDiv);
+      copyWrap.appendChild(subDiv);
+      left.appendChild(ico);
+      left.appendChild(copyWrap);
       row.appendChild(left);
       if (!s.current) {
         const btn = document.createElement("button");

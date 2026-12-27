@@ -58,12 +58,12 @@ pub fn mood_def(id: &str) -> MoodDef {
             on_accent_light: hex_rgb(0xffffff),
         },
         _ => MoodDef {
-            c1: hex_rgb(0x5eead4),
-            c2: hex_rgb(0xfbbf24),
-            c3: hex_rgb(0x86efac),
-            accent_dark: hex_rgb(0x6ee7b7),
-            on_accent_dark: hex_rgb(0x052e23),
-            accent_light: hex_rgb(0x0d9488),
+            c1: hex_rgb(0x34d399),
+            c2: hex_rgb(0xf59e0b),
+            c3: hex_rgb(0x6ee7b7),
+            accent_dark: hex_rgb(0x34d399),
+            on_accent_dark: hex_rgb(0x042419),
+            accent_light: hex_rgb(0x0d7a66),
             on_accent_light: hex_rgb(0xffffff),
         },
     }
@@ -111,9 +111,9 @@ pub fn build_palette(
     cur_on_accent: [f32; 3],
 ) -> Palette {
     let l = light.clamp(0.0, 1.0);
-    // Exact Electron Solstice tokens: Velvet Dusk (#0b0c10) & Morning Porcelain (#f6f4ef)
-    let bg_dark = hex_rgb(0x0d1017);
-    let bg_light = hex_rgb(0xf6f6f3);
+    // Obsidian Instrument (#090b0e) & Porcelain Studio (#f5f4f0)
+    let bg_dark = hex_rgb(0x090b0e);
+    let bg_light = hex_rgb(0xf5f4f0);
     let bg_rgb = [
         bg_dark[0] + (bg_light[0] - bg_dark[0]) * l,
         bg_dark[1] + (bg_light[1] - bg_dark[1]) * l,
@@ -127,68 +127,68 @@ pub fn build_palette(
         c3_rgb: cur_c3,
         accent_rgb: cur_accent,
         text: lerp_color(
-            Color32::from_rgb(242, 244, 248),
-            Color32::from_rgb(20, 22, 26),
+            Color32::from_rgb(242, 244, 247),
+            Color32::from_rgb(19, 22, 27),
             l,
         ),
         sub: lerp_color(
-            Color32::from_rgb(154, 162, 178),
-            Color32::from_rgb(84, 90, 102),
+            Color32::from_rgb(150, 160, 176),
+            Color32::from_rgb(74, 82, 96),
             l,
         ),
         muted: lerp_color(
-            Color32::from_rgb(104, 112, 128),
-            Color32::from_rgb(130, 136, 148),
+            Color32::from_rgb(101, 112, 130),
+            Color32::from_rgb(102, 112, 128),
             l,
         ),
         border: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 18),
-            Color32::from_rgba_unmultiplied(20, 24, 32, 22),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 19),
+            Color32::from_rgba_unmultiplied(19, 22, 27, 22),
             l,
         ),
         border_strong: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 34),
-            Color32::from_rgba_unmultiplied(20, 24, 32, 40),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 36),
+            Color32::from_rgba_unmultiplied(19, 22, 27, 42),
             l,
         ),
         well: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 11),
-            Color32::from_rgba_unmultiplied(20, 24, 32, 11),
+            Color32::from_rgb(13, 17, 23),
+            Color32::from_rgb(240, 239, 234),
             l,
         ),
         well_hover: lerp_color(
-            Color32::from_rgba_unmultiplied(255, 255, 255, 20),
-            Color32::from_rgba_unmultiplied(20, 24, 32, 20),
+            Color32::from_rgb(24, 30, 40),
+            Color32::from_rgb(230, 228, 221),
             l,
         ),
         pillow_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(21, 25, 34, 232),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 242),
+            Color32::from_rgba_unmultiplied(19, 24, 32, 244),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 250),
             l,
         ),
         pillow_sheen: lerp_color(
             Color32::from_rgba_unmultiplied(255, 255, 255, 16),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 160),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 180),
             l,
         ),
         sidebar_bg: lerp_color(
-            Color32::from_rgb(15, 19, 27),
-            Color32::from_rgb(239, 240, 236),
+            Color32::from_rgb(13, 16, 20),
+            Color32::from_rgb(236, 234, 228),
             l,
         ),
         card_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(22, 27, 37, 236),
-            Color32::from_rgba_unmultiplied(255, 255, 255, 245),
+            Color32::from_rgba_unmultiplied(18, 22, 29, 246),
+            Color32::from_rgba_unmultiplied(255, 255, 255, 252),
             l,
         ),
         drawer_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(18, 22, 31, 248),
-            Color32::from_rgba_unmultiplied(253, 253, 251, 248),
+            Color32::from_rgba_unmultiplied(15, 19, 25, 250),
+            Color32::from_rgba_unmultiplied(252, 252, 250, 250),
             l,
         ),
         shadow_tint: lerp_color(
             Color32::from_rgb(0, 0, 0),
-            Color32::from_rgb(30, 24, 18),
+            Color32::from_rgb(24, 22, 18),
             l,
         ),
         accent: rgb_to_color32(cur_accent, 255),
@@ -196,17 +196,17 @@ pub fn build_palette(
         c1: rgb_to_color32(cur_c1, 255),
         c2: rgb_to_color32(cur_c2, 255),
         ok: lerp_color(
-            Color32::from_rgb(74, 222, 128),
-            Color32::from_rgb(16, 148, 92),
+            Color32::from_rgb(52, 211, 153),
+            Color32::from_rgb(15, 138, 95),
             l,
         ),
         warn: lerp_color(
-            Color32::from_rgb(251, 191, 36),
+            Color32::from_rgb(245, 158, 11),
             Color32::from_rgb(180, 83, 9),
             l,
         ),
         warn_border: lerp_color(
-            Color32::from_rgba_unmultiplied(251, 191, 36, 97),
+            Color32::from_rgba_unmultiplied(245, 158, 11, 96),
             Color32::from_rgba_unmultiplied(180, 83, 9, 89),
             l,
         ),
@@ -216,13 +216,13 @@ pub fn build_palette(
             l,
         ),
         err_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(251, 113, 133, 31),
-            Color32::from_rgba_unmultiplied(190, 18, 60, 23),
+            Color32::from_rgba_unmultiplied(251, 113, 133, 28),
+            Color32::from_rgba_unmultiplied(190, 18, 60, 22),
             l,
         ),
         err_border: lerp_color(
-            Color32::from_rgba_unmultiplied(251, 113, 133, 87),
-            Color32::from_rgba_unmultiplied(190, 18, 60, 71),
+            Color32::from_rgba_unmultiplied(251, 113, 133, 88),
+            Color32::from_rgba_unmultiplied(190, 18, 60, 74),
             l,
         ),
     }
@@ -771,16 +771,21 @@ pub fn pill_btn(
     border: Option<Color32>,
 ) -> egui::Response {
     let gal = ui.painter().layout_no_wrap(label.into(), font_semi(11.5), fg);
-    let size = Vec2::new(gal.size().x + 22.0, 25.0);
+    let size = Vec2::new(gal.size().x + 22.0, 28.0);
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    ui.painter().rect_filled(rect, CornerRadius::same(13), bg);
+    let fill = if resp.hovered() {
+        lerp_color(bg, Color32::WHITE, if bg == fg { 0.0 } else { 0.05 })
+    } else {
+        bg
+    };
+    ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
     if let Some(b) = border {
         ui.painter().rect_stroke(
             rect,
-            CornerRadius::same(13),
+            CornerRadius::same(8),
             st(1.0, b),
             StrokeKind::Inside,
         );
@@ -792,6 +797,121 @@ pub fn pill_btn(
         ),
         gal,
         fg,
+    );
+    resp
+}
+
+/// Full-height (36px) crisp architectural CTA button for forms and primary actions
+pub fn primary_btn(
+    ui: &mut Ui,
+    label: &str,
+    width: Option<f32>,
+    enabled: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let fg = if enabled { pal.on_accent } else { pal.muted };
+    let bg = if enabled { pal.accent } else { pal.well };
+    let gal = ui.painter().layout_no_wrap(label.into(), font_semi(12.6), fg);
+    let w = width.unwrap_or(gal.size().x + 32.0).max(80.0);
+    let sense = if enabled { Sense::click() } else { Sense::hover() };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), sense);
+    if enabled && resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    let fill = if enabled && resp.hovered() {
+        lerp_color(bg, Color32::WHITE, 0.08)
+    } else {
+        bg
+    };
+    let cr = CornerRadius::same(8);
+    if enabled {
+        let shadow = Shadow {
+            offset: [0, 4],
+            blur: 14,
+            spread: 0,
+            color: with_alpha(pal.accent, if pal.light > 0.5 { 34 } else { 32 }),
+        };
+        ui.painter().add(shadow.as_shape(rect, cr));
+    }
+    ui.painter().rect_filled(rect, cr, fill);
+    if !enabled {
+        ui.painter().rect_stroke(rect, cr, st(1.0, pal.border), StrokeKind::Inside);
+    }
+    ui.painter().galley(
+        Pos2::new(
+            rect.center().x - gal.size().x * 0.5,
+            rect.center().y - gal.size().y * 0.5,
+        ),
+        gal,
+        fg,
+    );
+    resp
+}
+
+/// Native-feeling custom-framed singleline input (36px height, crisp focus ring, proper padding)
+#[allow(clippy::too_many_arguments)]
+pub fn styled_input(
+    ui: &mut Ui,
+    id: Id,
+    text: &mut String,
+    width: f32,
+    hint: &str,
+    is_mono: bool,
+    is_password: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let w = width.max(80.0);
+    let h = 36.0;
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
+    let cr = CornerRadius::same(8);
+    // Paint recessed inset fill behind the TextEdit before creating child UI
+    ui.painter().rect_filled(rect, cr, pal.well);
+
+    let inner = Rect::from_min_max(
+        Pos2::new(rect.left() + 11.0, rect.top() + 3.0),
+        Pos2::new((rect.right() - 11.0).max(rect.left() + 24.0), rect.bottom() - 3.0),
+    );
+    let mut child = ui.new_child(
+        egui::UiBuilder::new()
+            .max_rect(inner)
+            .layout(egui::Layout::left_to_right(egui::Align::Center)),
+    );
+    let font = if is_mono { font_mono(12.0) } else { font_reg(12.4) };
+    let resp = child.add(
+        egui::TextEdit::singleline(text)
+            .id(id)
+            .frame(false)
+            .password(is_password)
+            .desired_width(inner.width())
+            .font(font.clone())
+            .text_color(pal.text)
+            .hint_text(egui::RichText::new(hint).font(font).color(pal.muted)),
+    );
+
+    let focused = resp.has_focus();
+    let p = ui.painter();
+    if focused {
+        p.rect_stroke(
+            rect.expand(1.5),
+            CornerRadius::same(9),
+            st(2.5, with_alpha(pal.accent, 44)),
+            StrokeKind::Outside,
+        );
+    }
+    p.rect_stroke(
+        rect,
+        cr,
+        st(
+            1.0,
+            if focused {
+                pal.accent
+            } else if resp.hovered() {
+                pal.border_strong
+            } else {
+                pal.border
+            },
+        ),
+        StrokeKind::Inside,
     );
     resp
 }
@@ -896,7 +1016,7 @@ pub fn seg_btn(ui: &mut Ui, label: &str, active: bool, pal: &Palette) -> egui::R
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    let cr = CornerRadius::same(13);
+    let cr = CornerRadius::same(8);
     let p = ui.painter();
     if active {
         p.rect_filled(rect, cr, pal.accent);
@@ -1041,4 +1161,48 @@ pub fn draw_account_icon(painter: &egui::Painter, center: Pos2, size: f32, col: 
     let start = -std::f32::consts::PI * 0.84;
     let sweep = std::f32::consts::PI * 0.68;
     draw_rounded_arc(painter, arc_c, arc_r, start, sweep, 14, 1.4, col);
+}
+
+/// Crisp geometric Aether shield + reticle brand emblem
+pub fn draw_brand_mark(painter: &egui::Painter, rect: Rect, pal: &Palette) {
+    let cr = CornerRadius::same(8);
+    painter.rect_filled(rect, cr, pal.card_bg);
+    painter.rect_stroke(rect, cr, st(1.0, pal.border_strong), StrokeKind::Inside);
+    let c = rect.center();
+    draw_shield_icon(painter, c, rect.width() * 0.58, pal.accent);
+    painter.circle_filled(c + Vec2::new(0.0, -0.4), 2.0, pal.accent);
+}
+
+/// Crisp vector device icon for active session rows (`desktop`, `web`, `mobile`)
+pub fn draw_device_icon(painter: &egui::Painter, center: Pos2, client: &str, col: Color32) {
+    let lower = client.to_ascii_lowercase();
+    if lower.contains("web") {
+        painter.circle_stroke(center, 5.8, st(1.3, col));
+        painter.line_segment(
+            [center + Vec2::new(-5.6, 0.0), center + Vec2::new(5.6, 0.0)],
+            st(1.15, col),
+        );
+        painter.line_segment(
+            [center + Vec2::new(0.0, -5.6), center + Vec2::new(0.0, 5.6)],
+            st(1.15, col),
+        );
+    } else if lower.contains("mobile") || lower.contains("android") || lower.contains("ios") {
+        let r = Rect::from_center_size(center, Vec2::new(7.6, 12.0));
+        painter.rect_stroke(r, CornerRadius::same(2), st(1.3, col), StrokeKind::Middle);
+        painter.circle_filled(Pos2::new(center.x, r.bottom() - 2.3), 0.9, col);
+    } else {
+        let mon = Rect::from_center_size(center + Vec2::new(0.0, -1.6), Vec2::new(11.6, 7.6));
+        painter.rect_stroke(mon, CornerRadius::same(2), st(1.3, col), StrokeKind::Middle);
+        painter.line_segment(
+            [Pos2::new(center.x, mon.bottom()), Pos2::new(center.x, mon.bottom() + 2.6)],
+            st(1.3, col),
+        );
+        painter.line_segment(
+            [
+                Pos2::new(center.x - 3.2, mon.bottom() + 2.6),
+                Pos2::new(center.x + 3.2, mon.bottom() + 2.6),
+            ],
+            st(1.3, col),
+        );
+    }
 }

@@ -34,12 +34,12 @@ use crate::store::{
     effective_local_port, load_store, mask_subscription, update_store, update_store_bg,
 };
 use crate::style::{
-    build_palette, draw_account_icon, draw_chevron_right, draw_copy_glyph, draw_diag_icon,
-    draw_gradient_circle, draw_power_icon, draw_rounded_arc, draw_servers_icon,
-    draw_settings_icon, draw_shield_icon, draw_sparkline, font_mono, font_reg, font_semi,
-    icon_x_btn, install_fonts, layout_single_line_ellipsis, mood_def, paint_accent_pill,
-    paint_gradient_bar, paint_pillow, paint_vertical_fade_rect, pill_btn, seg_btn,
-    silk_target_intensity, silk_target_wave_alpha, st, Palette,
+    build_palette, draw_account_icon, draw_brand_mark, draw_chevron_right, draw_copy_glyph,
+    draw_diag_icon, draw_power_icon, draw_rounded_arc, draw_servers_icon, draw_settings_icon,
+    draw_shield_icon, draw_sparkline, font_light, font_mono, font_reg, font_semi, icon_x_btn,
+    install_fonts, layout_single_line_ellipsis, mood_def, paint_accent_pill, paint_gradient_bar,
+    paint_pillow, paint_vertical_fade_rect, pill_btn, seg_btn, silk_target_intensity,
+    silk_target_wave_alpha, st, Palette,
 };
 use crate::sysproxy::{
     clear_system_proxy_async, is_autostart_enabled, launch_isolated_browser, set_autostart,
@@ -48,7 +48,7 @@ use crate::tray::{spawn_tray, TrayGuard, TraySnapshot};
 use crate::updater::{apply_update, check_for_update};
 
 const HIST_LEN: usize = 36;
-const SIDEBAR_W: f32 = 186.0;
+const SIDEBAR_W: f32 = 200.0;
 
 enum UiResult {
     ConnectDone { seq: u64, res: Result<StatusPayload, String> },
@@ -2201,25 +2201,23 @@ impl AetherApp {
         {
             let p = s_ui.painter();
             let icon_r = Rect::from_min_size(
-                Pos2::new(brand_rect.left(), brand_rect.center().y - 13.0),
-                Vec2::splat(26.0),
+                Pos2::new(brand_rect.left(), brand_rect.center().y - 14.0),
+                Vec2::splat(28.0),
             );
-            p.rect_filled(icon_r, CornerRadius::same(8), pal.well);
-            p.rect_stroke(icon_r, CornerRadius::same(8), st(1.0, pal.border_strong), StrokeKind::Inside);
-            draw_gradient_circle(p, icon_r.center(), 5.8, pal.c1, pal.c2);
+            draw_brand_mark(p, icon_r, pal);
 
             p.text(
-                Pos2::new(icon_r.right() + 9.0, brand_rect.center().y),
+                Pos2::new(icon_r.right() + 10.0, brand_rect.center().y),
                 Align2::LEFT_CENTER,
                 "Aether",
-                font_semi(15.0),
+                font_semi(15.2),
                 pal.text,
             );
             p.text(
                 Pos2::new(brand_rect.right(), brand_rect.center().y),
                 Align2::RIGHT_CENTER,
                 format!("v{}", app_version()),
-                font_mono(9.8),
+                font_mono(9.6),
                 pal.muted,
             );
         }
@@ -2250,18 +2248,18 @@ impl AetherApp {
                     let fill = blend_tint(
                         pal.well_hover,
                         pal.accent,
-                        if pal.light > 0.5 { 0.12 } else { 0.16 },
+                        if pal.light > 0.5 { 0.10 } else { 0.12 },
                     );
-                    p.rect_filled(r, CornerRadius::same(10), fill);
+                    p.rect_filled(r, CornerRadius::same(8), fill);
                     let bar = Rect::from_min_size(
                         Pos2::new(r.left() + 3.0, r.top() + 9.0),
-                        Vec2::new(2.8, r.height() - 18.0),
+                        Vec2::new(2.5, r.height() - 18.0),
                     );
                     p.rect_filled(bar, CornerRadius::same(2), pal.accent);
                 } else if h > 0.01 {
                     p.rect_filled(
                         r,
-                        CornerRadius::same(10),
+                        CornerRadius::same(8),
                         with_alpha(pal.well_hover, (h * 220.0) as u8),
                     );
                 }
@@ -2691,8 +2689,8 @@ impl AetherApp {
     // ========================================================================
 
     fn draw_connect_page(&mut self, ui: &mut Ui, rect: Rect, pal: &Palette) {
-        let telemetry_h = if self.running { 116.0 } else { 0.0 };
-        let stack_h = 28.0 + 16.0 + 150.0 + 22.0 + 62.0 + 16.0 + 36.0 + if self.running { 18.0 + telemetry_h } else { 0.0 };
+        let telemetry_h = if self.running { 118.0 } else { 0.0 };
+        let stack_h = 28.0 + 18.0 + 172.0 + 24.0 + 62.0 + 16.0 + 36.0 + if self.running { 20.0 + telemetry_h } else { 0.0 };
         if rect.height() < stack_h + 16.0 {
             egui::ScrollArea::vertical()
                 .id_salt("page_connect_scroll")
@@ -2717,7 +2715,7 @@ impl AetherApp {
         // Calculate clean vertical stack height so everything sits balanced in center
         let mut y = (rect.center().y - stack_h * 0.5).max(rect.top() + 8.0);
 
-        // 1. Clean Top Context Pill (Status + Encryption + Duration)
+        // 1. Clean Top Context Pill (Status + Encryption)
         let ap = self.active_profile();
         let is_enc = ap.map(|x| x.meta.encrypted).unwrap_or(false);
         let is_real = ap.map(|x| x.meta.net == "reality").unwrap_or(false);
@@ -2735,7 +2733,7 @@ impl AetherApp {
             } else {
                 t.priv_tls
             };
-            format!("{} · {} · {}", t.status_protected, enc_lbl, fmt_duration(true, self.connected_at))
+            format!("{}  —  {}", t.status_protected, enc_lbl)
         } else {
             t.status_unprotected.to_string()
         };
@@ -2745,14 +2743,14 @@ impl AetherApp {
             let gal = layout_single_line_ellipsis(
                 p,
                 &status_txt,
-                font_semi(11.5),
+                font_semi(11.4),
                 if self.running { pal.text } else { pal.sub },
                 (rect.width() - 64.0).max(160.0),
             );
             let pw = gal.size().x + 34.0;
             let pr = Rect::from_center_size(Pos2::new(cx, y + 14.0), Vec2::new(pw, 28.0));
             let bd = if self.running {
-                with_alpha(pal.ok, 115)
+                with_alpha(pal.ok, 110)
             } else {
                 pal.border
             };
@@ -2768,22 +2766,22 @@ impl AetherApp {
             };
             let dot_c = Pos2::new(pr.left() + 14.0, pr.center().y);
             if self.running || self.busy {
-                let pulse = 0.5 + 0.5 * (self.anim_time * 3.0).sin();
-                p.circle_filled(dot_c, 5.2 + pulse * 1.4, with_alpha(dot_col, 48));
+                let pulse = 0.5 + 0.5 * (self.anim_time * 2.8).sin();
+                p.circle_filled(dot_c, 5.0 + pulse * 1.4, with_alpha(dot_col, 44));
             }
-            p.circle_filled(dot_c, 3.2, dot_col);
+            p.circle_filled(dot_c, 3.1, dot_col);
             p.galley(
                 Pos2::new(pr.left() + 24.0, pr.center().y - gal.size().y * 0.5),
                 gal,
                 if self.running { pal.text } else { pal.sub },
             );
         }
-        y += 44.0;
+        y += 46.0;
 
-        // 2. Fixed, Crisp Power/Shield Connect Button (Zero mouse chasing!)
-        let btn_size = 148.0;
-        let btn_center = Pos2::new(cx, y + btn_size * 0.5);
-        let btn_hit = Rect::from_center_size(btn_center, Vec2::splat(btn_size));
+        // 2. SIGNATURE PRECISION AETHER SHIELD DIAL (Calibrated 24-tick outer ring + tactile inner instrument)
+        let dial_size = 172.0;
+        let btn_center = Pos2::new(cx, y + dial_size * 0.5);
+        let btn_hit = Rect::from_center_size(btn_center, Vec2::splat(dial_size));
         let btn_resp = ui.interact(btn_hit, Id::new("vpn_power_btn"), Sense::click());
         let hovered = btn_resp.hovered();
         let pressed = btn_resp.is_pointer_button_down_on();
@@ -2791,15 +2789,17 @@ impl AetherApp {
             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
         }
         self.btn_scale.set_target(if pressed {
-            0.96
+            0.965
         } else if hovered {
-            1.02
+            1.015
         } else {
             1.0
         });
         let bh = self.hover_t(Id::new("vpn_power_btn_h"), hovered);
         let s = self.btn_scale.value;
-        let r = 70.0 * s;
+        let r_inner = 67.0 * s;
+        let r_ticks_in = 76.0;
+        let r_ticks_out = 82.0;
 
         {
             let p = ui.painter();
@@ -2808,50 +2808,82 @@ impl AetherApp {
             } else if self.busy {
                 pal.warn
             } else {
-                lerp_color(pal.border_strong, pal.accent, bh * 0.75)
+                lerp_color(pal.border_strong, pal.accent, bh * 0.72)
             };
 
-            // Calm outer glow only when connected/busy/hovered
-            let glow_k = self.smooth_up.max(self.smooth_busy * 0.8).max(bh * 0.35);
-            if glow_k > 0.02 {
-                let glow_col = if self.busy && !self.running { pal.warn } else { pal.accent };
-                p.circle_filled(btn_center, r + 14.0, with_alpha(glow_col, (22.0 * glow_k) as u8));
-                p.circle_filled(btn_center, r + 6.0, with_alpha(glow_col, (34.0 * glow_k) as u8));
+            // Calibrated 24-tick instrument ring
+            for i in 0..24 {
+                let a = (i as f32 / 24.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
+                let is_cardinal = i % 6 == 0;
+                let r0 = r_ticks_in;
+                let r1 = if is_cardinal { r_ticks_out + 2.5 } else { r_ticks_out };
+                let tick_col = if self.running {
+                    with_alpha(pal.accent, if is_cardinal { 205 } else { 105 })
+                } else if self.busy {
+                    let phase = ((self.anim_time * 3.2 - a).cos() * 0.5 + 0.5).powf(3.0);
+                    lerp_color(with_alpha(pal.border_strong, 120), pal.warn, phase)
+                } else {
+                    let base_a = if is_cardinal { 115 } else { 52 };
+                    lerp_color(
+                        with_alpha(pal.text, base_a),
+                        with_alpha(pal.accent, if is_cardinal { 170 } else { 95 }),
+                        bh * 0.65,
+                    )
+                };
+                p.line_segment(
+                    [
+                        Pos2::new(btn_center.x + a.cos() * r0, btn_center.y + a.sin() * r0),
+                        Pos2::new(btn_center.x + a.cos() * r1, btn_center.y + a.sin() * r1),
+                    ],
+                    st(if is_cardinal { 1.5 } else { 1.0 }, tick_col),
+                );
             }
 
-            // Soft contact shadow
+            // Quiet radial aura only when protected or connecting
+            let glow_k = self.smooth_up.max(self.smooth_busy * 0.75);
+            if glow_k > 0.02 {
+                let glow_col = if self.busy && !self.running { pal.warn } else { pal.accent };
+                p.circle_filled(btn_center, r_inner + 12.0, with_alpha(glow_col, (18.0 * glow_k) as u8));
+            }
+
+            // Elevation contact shadow
             let shadow = Shadow {
-                offset: [0, 8],
-                blur: 24,
+                offset: [0, 10],
+                blur: 28,
                 spread: 0,
-                color: with_alpha(pal.shadow_tint, if pal.light > 0.5 { 26 } else { 95 }),
+                color: with_alpha(pal.shadow_tint, if pal.light > 0.5 { 24 } else { 115 }),
             };
             p.add(shadow.as_shape(
-                Rect::from_center_size(btn_center, Vec2::splat(r * 2.0)),
-                CornerRadius::same(r.round().clamp(0.0, 255.0) as u8),
+                Rect::from_center_size(btn_center, Vec2::splat(r_inner * 2.0)),
+                CornerRadius::same(r_inner.round().clamp(0.0, 255.0) as u8),
             ));
 
-            // Main circular surface
+            // Tactile circular surface + crisp recessed inner bezel
             let fill = if self.running {
-                blend_tint(pal.card_bg, pal.accent, if pal.light > 0.5 { 0.14 } else { 0.16 })
+                blend_tint(pal.card_bg, pal.accent, if pal.light > 0.5 { 0.11 } else { 0.13 })
             } else {
-                lerp_color(pal.card_bg, pal.well_hover, bh * 0.5)
+                lerp_color(pal.card_bg, pal.well_hover, bh * 0.45)
             };
-            p.circle_filled(btn_center, r, fill);
-            p.circle_stroke(btn_center, r, st(if self.running { 2.2 } else { 1.5 }, ring_col));
+            p.circle_filled(btn_center, r_inner, fill);
+            p.circle_stroke(btn_center, r_inner, st(if self.running { 2.0 } else { 1.25 }, ring_col));
+            p.circle_stroke(
+                btn_center,
+                r_inner - 6.0,
+                st(1.0, with_alpha(if self.running { pal.accent } else { pal.text }, if pal.light > 0.5 { 22 } else { 18 })),
+            );
 
-            // Rotating arc while connecting
+            // Sweeping arc while connecting
             if self.smooth_busy > 0.03 {
-                let a = self.anim_time * 3.0;
+                let a = self.anim_time * 3.1;
                 draw_rounded_arc(
                     p,
                     btn_center,
-                    r + 0.5,
+                    r_inner + 0.5,
                     a,
-                    std::f32::consts::PI * 0.75,
+                    std::f32::consts::PI * 0.72,
                     28,
-                    2.6,
-                    with_alpha(pal.accent, (235.0 * self.smooth_busy) as u8),
+                    2.5,
+                    with_alpha(pal.warn, (235.0 * self.smooth_busy) as u8),
                 );
             }
 
@@ -2861,11 +2893,11 @@ impl AetherApp {
             } else if self.busy {
                 pal.warn
             } else {
-                lerp_color(pal.text, pal.accent, bh * 0.6)
+                lerp_color(pal.text, pal.accent, bh * 0.65)
             };
-            draw_power_icon(p, btn_center + Vec2::new(0.0, -14.0 * s), 16.5 * s, 2.3, icon_col);
+            draw_power_icon(p, btn_center + Vec2::new(0.0, -16.0 * s), 15.5 * s, 2.2, icon_col);
 
-            // Clear label inside button
+            // Primary dial label + live elapsed clock when protected
             let main_lbl = if self.busy {
                 t.busy
             } else if self.running {
@@ -2874,19 +2906,27 @@ impl AetherApp {
                 t.go
             };
             p.text(
-                btn_center + Vec2::new(0.0, 22.0 * s),
+                btn_center + Vec2::new(0.0, 17.0 * s),
                 Align2::CENTER_CENTER,
                 main_lbl,
-                font_semi(13.5),
+                font_semi(13.2),
                 pal.text,
             );
             if self.busy {
                 p.text(
-                    btn_center + Vec2::new(0.0, 38.0 * s),
+                    btn_center + Vec2::new(0.0, 33.0 * s),
                     Align2::CENTER_CENTER,
                     t.cancel_connect_btn,
                     font_reg(10.0),
                     pal.muted,
+                );
+            } else if self.running {
+                p.text(
+                    btn_center + Vec2::new(0.0, 33.0 * s),
+                    Align2::CENTER_CENTER,
+                    fmt_duration(true, self.connected_at),
+                    font_mono(10.2),
+                    pal.sub,
                 );
             }
         }
@@ -2894,7 +2934,7 @@ impl AetherApp {
             let c = ui.ctx().clone();
             self.trigger_toggle(&c);
         }
-        y += btn_size + 22.0;
+        y += dial_size + 24.0;
 
         // 3. SINGLE ACTIVE SERVER SELECTOR CARD (Zero confusion — replaces 6-proto ribbon!)
         let card_w = (rect.width() - 32.0).min(460.0).max(260.0);
@@ -3226,23 +3266,23 @@ impl AetherApp {
                     st(1.0, pal.border),
                 );
 
-                // Row 2: Download | Sparkline | Upload
+                // Row 2: Download | Sparkline | Upload (expressive Inter-Light tabular speed readouts)
                 let lx = tel_rect.left() + 16.0;
                 let rx = tel_rect.right() - 16.0;
-                p.text(Pos2::new(lx, div_y + 14.0), Align2::LEFT_CENTER, t.down_label, font_mono(9.5), pal.muted);
-                p.text(Pos2::new(lx, div_y + 34.0), Align2::LEFT_CENTER, fmt_speed(true, self.down_bps), font_semi(14.5), pal.text);
+                p.text(Pos2::new(lx, div_y + 14.0), Align2::LEFT_CENTER, t.down_label, font_reg(10.2), pal.muted);
+                p.text(Pos2::new(lx, div_y + 35.0), Align2::LEFT_CENTER, fmt_speed(true, self.down_bps), font_light(18.5), pal.text);
                 p.text(
-                    Pos2::new(lx, div_y + 53.0),
+                    Pos2::new(lx, div_y + 55.0),
                     Align2::LEFT_CENTER,
                     fmt_session_bytes(self.total_down),
                     font_mono(9.8),
                     pal.muted,
                 );
 
-                p.text(Pos2::new(rx, div_y + 14.0), Align2::RIGHT_CENTER, t.up_label, font_mono(9.5), pal.muted);
-                p.text(Pos2::new(rx, div_y + 34.0), Align2::RIGHT_CENTER, fmt_speed(true, self.up_bps), font_semi(14.5), pal.text);
+                p.text(Pos2::new(rx, div_y + 14.0), Align2::RIGHT_CENTER, t.up_label, font_reg(10.2), pal.muted);
+                p.text(Pos2::new(rx, div_y + 35.0), Align2::RIGHT_CENTER, fmt_speed(true, self.up_bps), font_light(18.5), pal.text);
                 p.text(
-                    Pos2::new(rx, div_y + 53.0),
+                    Pos2::new(rx, div_y + 55.0),
                     Align2::RIGHT_CENTER,
                     fmt_session_bytes(self.total_up),
                     font_mono(9.8),

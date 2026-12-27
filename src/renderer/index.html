@@ -16,7 +16,12 @@
       <aside class="sidebar" aria-label="Navigasyon">
         <div class="brand-row">
           <div class="brand-left">
-            <span class="brand-mark" aria-hidden="true"><span class="brand-orb"></span></span>
+            <span class="brand-mark" aria-hidden="true">
+              <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+                <path d="M10 2.5 16.5 5v4.6c0 4-2.8 7-6.5 8.4-3.7-1.4-6.5-4.4-6.5-8.4V5L10 2.5z" />
+                <circle cx="10" cy="9.8" r="2.1" fill="currentColor" stroke="none" />
+              </svg>
+            </span>
             <span class="brand-title">Aether</span>
           </div>
           <span class="brand-ver mono" id="versionTag"></span>
@@ -141,14 +146,44 @@
               <span id="statusPillText">Koruma Kapalı</span>
             </div>
 
-            <button type="button" class="power-btn" id="go" aria-label="Bağlan">
-              <svg class="power-svg" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" aria-hidden="true">
-                <path d="M13 10.2a12.5 12.5 0 1 0 14 0" />
-                <line x1="20" y1="6" x2="20" y2="18.5" />
+            <div class="dial-stage">
+              <svg class="dial-ticks" viewBox="0 0 180 180" aria-hidden="true">
+                <g transform="translate(90 90)">
+                  <line class="tick major" y1="-78" y2="-86" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(15)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(30)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(45)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(60)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(75)" />
+                  <line class="tick major" y1="-78" y2="-86" transform="rotate(90)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(105)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(120)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(135)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(150)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(165)" />
+                  <line class="tick major" y1="-78" y2="-86" transform="rotate(180)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(195)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(210)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(225)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(240)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(255)" />
+                  <line class="tick major" y1="-78" y2="-86" transform="rotate(270)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(285)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(300)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(315)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(330)" />
+                  <line class="tick" y1="-78" y2="-84" transform="rotate(345)" />
+                </g>
               </svg>
-              <span class="power-title" id="statusWord">Bağlan</span>
-              <span class="power-sub" id="powerSub" hidden>İptal Et</span>
-            </button>
+              <button type="button" class="power-btn" id="go" aria-label="Bağlan">
+                <svg class="power-svg" viewBox="0 0 40 40" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+                  <path d="M13 10.2a12.5 12.5 0 1 0 14 0" />
+                  <line x1="20" y1="6" x2="20" y2="18.5" />
+                </svg>
+                <span class="power-title" id="statusWord">Bağlan</span>
+                <span class="power-sub mono" id="powerSub" hidden>İptal Et</span>
+              </button>
+            </div>
 
             <!-- Single Source of Truth: Active Server Selector Card -->
             <button type="button" class="server-card" id="activeServerCard">
@@ -318,7 +353,20 @@
             <div class="acct-feedback" id="acctMsg" hidden></div>
 
             <!-- Signed-out Auth Card -->
-            <div class="settings-card" id="acctAuthCard">
+            <div class="acct-auth-stage" id="acctAuthCard">
+              <div class="acct-brand-head">
+                <span class="brand-mark lg" aria-hidden="true">
+                  <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
+                    <path d="M10 2.5 16.5 5v4.6c0 4-2.8 7-6.5 8.4-3.7-1.4-6.5-4.4-6.5-8.4V5L10 2.5z" />
+                    <circle cx="10" cy="9.8" r="2.1" fill="currentColor" stroke="none" />
+                  </svg>
+                </span>
+                <div>
+                  <div class="acct-brand-name">Aether</div>
+                  <div class="set-desc" id="acctBrandHint">Tüm cihazlarda tek oturum ve anlık kota kontrolü</div>
+                </div>
+              </div>
+
               <div class="seg-bar" id="authTabs">
                 <button type="button" class="seg-bar-btn active" data-auth-tab="login" id="authTabLogin">Giriş Yap</button>
                 <button type="button" class="seg-bar-btn" data-auth-tab="register" id="authTabRegister">Hesap Oluştur</button>
@@ -330,17 +378,17 @@
               <form id="acctAuthForm" class="acct-form">
                 <div id="authCouponField" hidden>
                   <label class="field-lbl" for="authCouponIn" id="authCouponLbl">Aktivasyon / Kupon Kodu</label>
-                  <input type="text" class="field-input mono" id="authCouponIn" maxlength="20" spellcheck="false" placeholder="AETH-XXXX-XXXX" />
+                  <input type="text" class="field-input lg mono" id="authCouponIn" maxlength="20" spellcheck="false" placeholder="AETH-XXXX-XXXX" />
                 </div>
 
                 <div>
                   <label class="field-lbl" for="authUserIn" id="authUserLbl">Kullanıcı Adı</label>
-                  <input type="text" class="field-input mono" id="authUserIn" maxlength="32" spellcheck="false" placeholder="kullanici_adi" autocomplete="username" />
+                  <input type="text" class="field-input lg mono" id="authUserIn" maxlength="32" spellcheck="false" placeholder="kullanici_adi" autocomplete="username" />
                 </div>
 
                 <div id="authRecField" hidden>
                   <label class="field-lbl" for="authRecIn" id="authRecLbl">Kurtarma Kodu (REC-XXXX-XXXX-XXXX)</label>
-                  <input type="text" class="field-input mono" id="authRecIn" maxlength="24" spellcheck="false" placeholder="REC-XXXX-XXXX-XXXX" />
+                  <input type="text" class="field-input lg mono" id="authRecIn" maxlength="24" spellcheck="false" placeholder="REC-XXXX-XXXX-XXXX" />
                 </div>
 
                 <div>
@@ -348,16 +396,18 @@
                     <label class="field-lbl" for="authPassIn" id="authPassLbl">Şifre</label>
                     <button type="button" class="acct-link-btn" id="authTogglePwBtn">Göster</button>
                   </div>
-                  <input type="password" class="field-input" id="authPassIn" maxlength="128" placeholder="••••••" autocomplete="current-password" />
+                  <input type="password" class="field-input lg" id="authPassIn" maxlength="128" placeholder="••••••••" autocomplete="current-password" />
                 </div>
 
                 <div id="authEmailField" hidden>
                   <label class="field-lbl" for="authEmailIn" id="authEmailLbl">E-posta (isteğe bağlı)</label>
-                  <input type="email" class="field-input" id="authEmailIn" maxlength="120" placeholder="ornek@mail.com" />
+                  <input type="email" class="field-input lg" id="authEmailIn" maxlength="120" placeholder="ornek@mail.com" />
                 </div>
 
+                <button type="submit" class="btn-primary-full" id="authSubmitBtn">Giriş Yap</button>
+
                 <div class="acct-actions-row">
-                  <button type="submit" class="btn-accent-sm" id="authSubmitBtn">Giriş Yap</button>
+                  <button type="button" class="acct-link-btn" id="authGoExternalBtn">Harici abonelik linki veya profil ekle</button>
                   <button type="button" class="acct-link-btn" id="authServerToggleBtn">Sunucu adresini değiştir</button>
                 </div>
 
@@ -365,63 +415,66 @@
                   <div class="set-div"></div>
                   <label class="field-lbl" for="authServerIn" id="authServerLbl">Aether Sunucu Adresi</label>
                   <div class="inline-field">
-                    <input type="text" class="field-input mono" id="authServerIn" value="12bmuminleri.geldesat.com" spellcheck="false" />
+                    <input type="text" class="field-input lg mono" id="authServerIn" value="12bmuminleri.geldesat.com" spellcheck="false" />
                     <button type="button" class="btn-soft-sm" id="authRefreshCfgBtn">Yenile</button>
                   </div>
                 </div>
               </form>
-
-              <div class="set-div"></div>
-              <button type="button" class="acct-link-btn" id="authGoExternalBtn">Harici abonelik linki veya profil ekle →</button>
             </div>
 
             <!-- Signed-in Account Dashboard -->
             <div id="acctDashWrap" class="acct-dash" hidden>
-              <!-- 1. Overview Card -->
-              <div class="settings-card">
-                <div class="acct-head">
-                  <div>
-                    <div class="acct-title-row">
-                      <span class="acct-name" id="acctName">—</span>
-                      <span class="acct-handle mono" id="acctHandle">@—</span>
-                      <span class="pkg-plan-pill" id="acctPlanPill" hidden></span>
-                      <span class="acct-status-pill" id="acctStatusPill">Aktif</span>
+              <!-- 1. Identity Passport Card -->
+              <div class="acct-passport">
+                <div class="acct-passport-body">
+                  <div class="acct-head">
+                    <div class="acct-id-wrap">
+                      <span class="acct-avatar" id="acctAvatar" aria-hidden="true">A</span>
+                      <div>
+                        <div class="acct-title-row">
+                          <span class="acct-name" id="acctName">—</span>
+                          <span class="acct-handle mono" id="acctHandle">@—</span>
+                          <span class="pkg-plan-pill" id="acctPlanPill" hidden></span>
+                          <span class="acct-status-pill" id="acctStatusPill">Aktif</span>
+                        </div>
+                        <div class="acct-meta mono" id="acctServerMeta">—</div>
+                      </div>
                     </div>
-                    <div class="acct-meta mono" id="acctServerMeta">—</div>
+                    <div class="acct-head-btns">
+                      <button type="button" class="btn-soft-sm" id="acctRefreshBtn">Yenile</button>
+                      <button type="button" class="btn-danger-sm" id="acctLogoutBtn">Çıkış yap</button>
+                    </div>
                   </div>
-                  <div class="acct-head-btns">
-                    <button type="button" class="btn-soft-sm" id="acctRefreshBtn">Yenile</button>
-                    <button type="button" class="btn-danger-sm" id="acctLogoutBtn">Çıkış Yap</button>
+                  <div class="acct-quota-block">
+                    <div class="acct-quota-row">
+                      <span class="acct-quota-big mono" id="acctQuotaVal">—</span>
+                      <span class="set-desc" id="acctQuotaReset"></span>
+                    </div>
+                    <div class="pkg-track" id="acctQuotaTrack" style="height:6px;margin-top:7px"><span class="pkg-fill" id="acctQuotaFill"></span></div>
                   </div>
                 </div>
-                <div class="set-div"></div>
-                <div class="acct-quota-row">
-                  <span class="mono" id="acctQuotaVal">—</span>
-                  <span class="set-desc" id="acctQuotaReset"></span>
-                </div>
-                <div class="pkg-track" id="acctQuotaTrack" style="height:6px;margin-top:6px"><span class="pkg-fill" id="acctQuotaFill"></span></div>
-                <div class="acct-stats-3">
-                  <div class="diag-tile">
-                    <span class="diag-k" id="acctSpeedLbl">HIZ LİMİTİ</span>
-                    <span class="diag-v mono" id="acctSpeedVal">—</span>
+                <div class="acct-metrics-strip">
+                  <div class="acct-metric">
+                    <span class="acct-metric-k" id="acctSpeedLbl">Hız limiti</span>
+                    <span class="acct-metric-v mono" id="acctSpeedVal">—</span>
                   </div>
-                  <div class="diag-tile">
-                    <span class="diag-k" id="acctExpiryLbl">BİTİŞ</span>
-                    <span class="diag-v mono" id="acctExpiryVal">—</span>
+                  <div class="acct-metric">
+                    <span class="acct-metric-k" id="acctExpiryLbl">Geçerlilik</span>
+                    <span class="acct-metric-v mono" id="acctExpiryVal">—</span>
                   </div>
-                  <div class="diag-tile">
-                    <span class="diag-k" id="acctDevicesLbl">CİHAZ</span>
-                    <span class="diag-v mono" id="acctDevicesVal">—</span>
+                  <div class="acct-metric">
+                    <span class="acct-metric-k" id="acctDevicesLbl">Cihaz</span>
+                    <span class="acct-metric-v mono" id="acctDevicesVal">—</span>
                   </div>
                 </div>
               </div>
 
               <!-- 2. Coupon Card -->
               <div class="settings-card">
-                <h2 class="card-sec" id="acctCouponTitle">KUPON / PAKET YÜKSELTME</h2>
+                <h2 class="card-sec" id="acctCouponTitle">Kupon ve paket yükseltme</h2>
                 <div class="inline-field">
-                  <input type="text" class="field-input mono" id="acctCouponInput" maxlength="20" spellcheck="false" placeholder="AETH-XXXX-XXXX" />
-                  <button type="button" class="btn-accent-sm" id="acctCouponBtn">Kullan</button>
+                  <input type="text" class="field-input lg mono" id="acctCouponInput" maxlength="20" spellcheck="false" placeholder="AETH-XXXX-XXXX" />
+                  <button type="button" class="btn-accent-md" id="acctCouponBtn">Kullan</button>
                 </div>
                 <div class="coupon-msg" id="acctCouponMsg" hidden style="margin-top:6px"></div>
               </div>
@@ -429,35 +482,35 @@
               <!-- 3. Active Sessions Card -->
               <div class="settings-card">
                 <div class="acct-head">
-                  <h2 class="card-sec" id="acctSessionsTitle" style="margin-bottom:0">AKTİF CİHAZLAR &amp; OTURUMLAR</h2>
-                  <button type="button" class="btn-danger-sm" id="acctLogoutOthersBtn" hidden>Diğerlerinden Çıkış Yap</button>
+                  <h2 class="card-sec" id="acctSessionsTitle" style="margin-bottom:0">Aktif cihazlar ve oturumlar</h2>
+                  <button type="button" class="btn-danger-sm" id="acctLogoutOthersBtn" hidden>Diğerlerinden çıkış yap</button>
                 </div>
                 <div class="acct-sessions" id="acctSessionsList"></div>
               </div>
 
               <!-- 4. Mobile App Bridge Card -->
               <div class="settings-card">
-                <h2 class="card-sec" id="acctMobileTitle">MOBİL UYGULAMA KÖPRÜSÜ</h2>
+                <h2 class="card-sec" id="acctMobileTitle">Mobil uygulama köprüsü</h2>
                 <p class="set-desc" id="acctMobileDesc">Android (v2rayNG / Hiddify) veya iOS (Shadowrocket / Streisand) için mobil linki kopyalayın. Sızarsa masaüstü oturumlarını kesmeden yenileyebilirsiniz.</p>
                 <div class="acct-mobile-url mono" id="acctMobileUrl">—</div>
-                <div class="acct-actions-row">
-                  <button type="button" class="btn-accent-sm" id="acctCopyMobileBtn">Mobil Linki Kopyala</button>
-                  <button type="button" class="btn-soft-sm" id="acctRotateMobileBtn">Linki Yenile</button>
+                <div class="acct-actions-row" style="justify-content:flex-start">
+                  <button type="button" class="btn-accent-sm" id="acctCopyMobileBtn">Mobil linki kopyala</button>
+                  <button type="button" class="btn-soft-sm" id="acctRotateMobileBtn">Linki yenile</button>
                 </div>
               </div>
 
               <!-- 5. Change Password Card -->
               <div class="settings-card">
-                <h2 class="card-sec" id="acctPwTitle">ŞİFRE DEĞİŞTİR</h2>
+                <h2 class="card-sec" id="acctPwTitle">Şifre değiştir</h2>
                 <form id="acctPwForm" class="acct-form">
                   <div class="acct-pw-grid">
                     <div>
-                      <label class="field-lbl" for="acctCurPw" id="acctCurPwLbl">Mevcut Şifre</label>
-                      <input type="password" class="field-input" id="acctCurPw" maxlength="128" placeholder="••••••" />
+                      <label class="field-lbl" for="acctCurPw" id="acctCurPwLbl">Mevcut şifre</label>
+                      <input type="password" class="field-input lg" id="acctCurPw" maxlength="128" placeholder="••••••••" />
                     </div>
                     <div>
-                      <label class="field-lbl" for="acctNewPw" id="acctNewPwLbl">Yeni Şifre (en az 6 karakter)</label>
-                      <input type="password" class="field-input" id="acctNewPw" maxlength="128" placeholder="••••••" />
+                      <label class="field-lbl" for="acctNewPw" id="acctNewPwLbl">Yeni şifre (en az 6 karakter)</label>
+                      <input type="password" class="field-input lg" id="acctNewPw" maxlength="128" placeholder="••••••••" />
                     </div>
                   </div>
                   <label class="set-row toggle-row">
@@ -465,7 +518,7 @@
                     <input type="checkbox" class="toggle-input" id="acctRevokeOthers" checked />
                   </label>
                   <div>
-                    <button type="submit" class="btn-soft-sm" id="acctPwSubmitBtn">Şifreyi Güncelle</button>
+                    <button type="submit" class="btn-soft-sm" id="acctPwSubmitBtn">Şifreyi güncelle</button>
                   </div>
                 </form>
               </div>

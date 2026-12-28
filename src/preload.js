@@ -29,6 +29,8 @@ contextBridge.exposeInMainWorld("aether", {
   accountChangePassword: (payload) => ipcRenderer.invoke("account-change-password", payload),
   accountRotateMobile: () => ipcRenderer.invoke("account-rotate-mobile"),
   accountSetWarp: (enabled) => ipcRenderer.invoke("account-set-warp", enabled),
+  checkUpdate: () => ipcRenderer.invoke("check-update"),
+  openReleasePage: (url) => ipcRenderer.invoke("open-release-page", url),
   pingAll: () => ipcRenderer.invoke("ping-all"),
   pingOne: (id) => ipcRenderer.invoke("ping-one", id),
   runDiagnostics: () => ipcRenderer.invoke("run-diagnostics"),

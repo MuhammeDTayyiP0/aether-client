@@ -58,6 +58,7 @@ pub enum PageAction {
     RepairNetwork,
     CheckUpdate,
     ApplyUpdate,
+    OpenReleasePage,
     RunDiagnostics,
     CopyLogs,
     ClearLogs,
@@ -78,7 +79,6 @@ pub enum PageAction {
     AccountCopyRecovery,
     AccountDismissRecovery,
     AccountRedeemCoupon,
-    AccountGoExternalSub,
     AccountFetchConfig,
     AccountSetWarp(bool),
 }
@@ -624,8 +624,12 @@ pub struct SettingsViewState<'a> {
     pub repair_msg: Option<&'a str>,
     pub app_version: &'a str,
     pub update_info: Option<&'a UpdateInfo>,
+    pub checking_update: bool,
     pub updating: bool,
     pub update_status: Option<&'a str>,
+    pub update_error: Option<&'a str>,
+    pub update_checked_at: Option<&'a str>,
+    pub update_progress: (u64, u64),
 }
 
 pub struct AccountViewState<'a> {
@@ -1128,31 +1132,18 @@ pub fn draw_account_page(
                                 }
 
                                 ui.add_space(10.0);
-                                ui.horizontal(|ui| {
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if ghost_btn(
                                         ui,
-                                        t.auth_ext_link_hint,
-                                        pal.sub,
-                                        pal.accent,
+                                        t.auth_server_toggle,
+                                        pal.muted,
+                                        pal.text,
                                         pal.well_hover,
                                     )
                                     .clicked()
                                     {
-                                        actions.push(PageAction::AccountGoExternalSub);
+                                        *state.server_open = !*state.server_open;
                                     }
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if ghost_btn(
-                                            ui,
-                                            t.auth_server_toggle,
-                                            pal.muted,
-                                            pal.text,
-                                            pal.well_hover,
-                                        )
-                                        .clicked()
-                                        {
-                                            *state.server_open = !*state.server_open;
-                                        }
-                                    });
                                 });
 
                                 if *state.server_open {
@@ -2426,56 +2417,238 @@ pub fn draw_settings_page(
             ui.add_space(12.0);
 
             // ================================================================
-            // 5. UPDATES & NETWORK RECOVERY
+            // 5. UPDATES & ABOUT (Independent of Account sign-in)
             // ================================================================
-            settings_card(ui, card_w, t.sec_update, pal, |ui, inner_w| {
-                let ver_text = format!("{}: v{}", t.update_current, state.app_version);
-                let sub_text = if let Some(msg) = state.update_status {
-                    msg.to_string()
-                } else if let Some(upd) = state.update_info {
-                    format!("v{} → v{}", upd.current, upd.latest)
-                } else {
-                    t.update_latest_ok.to_string()
-                };
-                settings_row_lr(ui, inner_w, &ver_text, Some(&sub_text), pal, |ui| {
-                    if state.update_info.is_some() {
+            settings_card(ui, card_w, "", pal, |ui, inner_w| {
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(t.sec_update)
+                            .font(font_semi(13.2))
+                            .color(pal.text),
+                    );
+                    ui.add_space(6.0);
+                    meta_badge_pill(
+                        ui,
+                        &format!("v{}", state.app_version),
+                        None,
+                        pal.well,
+                        pal.border,
+                        pal.sub,
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let (badge_txt, badge_col) = if state.checking_update {
+                            (t.update_checking, pal.warn)
+                        } else if state.update_info.is_some() {
+                            (t.update_found_badge, pal.accent)
+                        } else if state.update_error.is_some() {
+                            (t.update_err_badge, pal.err)
+                        } else {
+                            (t.update_ok_badge, pal.ok)
+                        };
+                        meta_badge_pill(
+                            ui,
+                            badge_txt,
+                            Some(badge_col),
+                            with_alpha(badge_col, 20),
+                            with_alpha(badge_col, 85),
+                            badge_col,
+                        );
+                    });
+                });
+
+                ui.add_space(10.0);
+
+                if let Some(upd) = state.update_info {
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 4.0);
+                        ui.label(
+                            RichText::new(format!("v{}  →  v{}", upd.current, upd.latest))
+                                .font(font_mono(13.5))
+                                .color(pal.accent),
+                        );
+                        if !upd.asset_name.is_empty() {
+                            meta_badge_pill(
+                                ui,
+                                &upd.asset_name,
+                                None,
+                                pal.well,
+                                pal.border,
+                                pal.sub,
+                            );
+                        }
+                    });
+
+                    if !upd.notes.trim().is_empty() {
+                        ui.add_space(8.0);
+                        egui::Frame::NONE
+                            .fill(pal.well)
+                            .stroke(st(1.0, pal.border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(12, 9))
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 24.0).max(120.0));
+                                ui.label(
+                                    RichText::new(upd.notes.trim())
+                                        .font(font_reg(11.2))
+                                        .color(pal.sub),
+                                );
+                            });
+                    }
+
+                    if state.updating {
+                        ui.add_space(10.0);
+                        let (dl, tot) = state.update_progress;
+                        let pct = if tot > 0 {
+                            (dl as f32 / tot as f32).clamp(0.0, 1.0)
+                        } else {
+                            0.0
+                        };
+                        let prog_lbl = if tot > 0 {
+                            format!(
+                                "{:.1} / {:.1} MB ({:.0}%)",
+                                dl as f64 / 1_048_576.0,
+                                tot as f64 / 1_048_576.0,
+                                pct * 100.0
+                            )
+                        } else if dl > 0 {
+                            format!("{:.1} MB…", dl as f64 / 1_048_576.0)
+                        } else {
+                            t.update_busy.to_string()
+                        };
+                        ui.label(RichText::new(prog_lbl).font(font_mono(11.0)).color(pal.accent));
+                        ui.add_space(5.0);
+                        let (tr, _) =
+                            ui.allocate_exact_size(Vec2::new(inner_w, 6.0), Sense::hover());
+                        ui.painter().rect_filled(tr, CornerRadius::same(3), pal.well);
+                        ui.painter().rect_stroke(
+                            tr,
+                            CornerRadius::same(3),
+                            st(1.0, pal.border),
+                            StrokeKind::Inside,
+                        );
+                        let fill_w = if tot > 0 {
+                            (tr.width() * pct).max(6.0)
+                        } else {
+                            tr.width() * 0.25
+                        };
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(tr.min, Vec2::new(fill_w, 6.0)),
+                            CornerRadius::same(3),
+                            pal.accent,
+                        );
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
                         let lbl = if state.updating {
                             t.update_busy
                         } else {
-                            t.update_available_btn
+                            t.update_download_btn
                         };
-                        if pill_btn(ui, lbl, pal.accent, pal.on_accent, None).clicked()
-                            && !state.updating
-                        {
+                        if primary_btn(ui, lbl, None, !state.updating, pal).clicked() {
                             actions.push(PageAction::ApplyUpdate);
                         }
-                    } else if pill_btn(
-                        ui,
-                        t.check_update_btn,
-                        pal.well_hover,
-                        pal.text,
-                        Some(pal.border_strong),
-                    )
-                    .clicked()
-                    {
-                        actions.push(PageAction::CheckUpdate);
+                        if pill_btn(
+                            ui,
+                            t.update_open_page,
+                            pal.well,
+                            pal.text,
+                            Some(pal.border_strong),
+                        )
+                        .clicked()
+                        {
+                            actions.push(PageAction::OpenReleasePage);
+                        }
+                    });
+                } else {
+                    if let Some(err) = state.update_error {
+                        let eresp = egui::Frame::NONE
+                            .fill(pal.err_bg)
+                            .stroke(st(1.0, pal.err_border))
+                            .corner_radius(CornerRadius::same(8))
+                            .inner_margin(egui::Margin {
+                                left: 14,
+                                right: 11,
+                                top: 8,
+                                bottom: 8,
+                            })
+                            .show(ui, |ui| {
+                                ui.set_width((inner_w - 25.0).max(120.0));
+                                ui.label(RichText::new(err).font(font_reg(11.2)).color(pal.err));
+                            });
+                        let er = eresp.response.rect;
+                        ui.painter().rect_filled(
+                            Rect::from_min_max(
+                                Pos2::new(er.left() + 4.0, er.top() + 5.0),
+                                Pos2::new(er.left() + 6.5, er.bottom() - 5.0),
+                            ),
+                            CornerRadius::same(2),
+                            pal.err,
+                        );
+                        ui.add_space(10.0);
+                    } else {
+                        let status_line = if let Some(msg) = state.update_status {
+                            msg.to_string()
+                        } else if let Some(at) = state.update_checked_at {
+                            format!("{} · {}: {at}", t.update_latest_ok, t.update_last_check)
+                        } else {
+                            t.update_latest_ok.to_string()
+                        };
+                        ui.label(RichText::new(status_line).font(font_reg(11.5)).color(pal.sub));
+                        ui.add_space(10.0);
                     }
-                });
 
-                card_divider(ui, inner_w, pal);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(8.0, 6.0);
+                        let chk_lbl = if state.checking_update {
+                            t.update_checking
+                        } else {
+                            t.update_check_now
+                        };
+                        if pill_btn(
+                            ui,
+                            chk_lbl,
+                            pal.well_hover,
+                            if state.checking_update {
+                                pal.muted
+                            } else {
+                                pal.text
+                            },
+                            Some(pal.border_strong),
+                        )
+                        .clicked()
+                            && !state.checking_update
+                        {
+                            actions.push(PageAction::CheckUpdate);
+                        }
+                        if pill_btn(
+                            ui,
+                            t.update_open_page,
+                            pal.well,
+                            pal.sub,
+                            Some(pal.border),
+                        )
+                        .clicked()
+                        {
+                            actions.push(PageAction::OpenReleasePage);
+                        }
+                    });
+                }
+            });
 
-                ui.label(
-                    RichText::new(t.sec_recovery)
-                        .font(font_semi(10.0))
-                        .color(pal.muted),
-                );
-                ui.add_space(4.0);
+            ui.add_space(12.0);
+
+            // ================================================================
+            // 6. NETWORK RECOVERY
+            // ================================================================
+            settings_card(ui, card_w, t.sec_recovery, pal, |ui, inner_w| {
                 ui.label(
                     RichText::new(t.repair_desc)
                         .font(font_reg(11.2))
                         .color(pal.sub),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 let btn_lbl = if state.repairing {
                     t.repair_busy
                 } else {

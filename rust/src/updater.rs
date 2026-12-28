@@ -6,6 +6,7 @@ use std::fs::{self, File};
 use std::io::{BufWriter, Read, Write};
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
@@ -18,15 +19,37 @@ use crate::models::UpdateInfo;
 
 const RELEASES_LATEST_URL: &str =
     "https://api.github.com/repos/MuhammeDTayyiP0/aether-client/releases/latest";
+pub const RELEASES_PAGE_URL: &str =
+    "https://github.com/MuhammeDTayyiP0/aether-client/releases/latest";
 const USER_AGENT: &str = "Aether-VPN-Client";
 const MAX_REDIRECTS: usize = 5;
 const MAX_META_BYTES: usize = 1024 * 1024;
 const MAX_HEADER_BYTES: usize = 32 * 1024;
 const MAX_DOWNLOAD_BYTES: u64 = 200 * 1024 * 1024;
-const CHECK_TIMEOUT: Duration = Duration::from_secs(8);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(90);
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(7);
-const NOTES_MAX_CHARS: usize = 280;
+const CHECK_TIMEOUT: Duration = Duration::from_secs(10);
+const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(120);
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(8);
+const NOTES_MAX_CHARS: usize = 420;
+
+#[derive(Debug, Default)]
+pub struct UpdateProgress {
+    pub downloaded: AtomicU64,
+    pub total: AtomicU64,
+}
+
+impl UpdateProgress {
+    pub fn snapshot(&self) -> (u64, u64) {
+        (
+            self.downloaded.load(Ordering::Relaxed),
+            self.total.load(Ordering::Relaxed),
+        )
+    }
+
+    pub fn reset(&self) {
+        self.downloaded.store(0, Ordering::Relaxed);
+        self.total.store(0, Ordering::Relaxed);
+    }
+}
 
 static TLS_CONFIG: OnceLock<Arc<ClientConfig>> = OnceLock::new();
 
@@ -406,6 +429,7 @@ async fn stream_chunked_to_writer<R: AsyncRead + Unpin, W: Write>(
     stream: &mut R,
     leftover: Vec<u8>,
     writer: &mut W,
+    progress: Option<&UpdateProgress>,
 ) -> Result<u64, String> {
     let mut buf = leftover;
     let mut written: u64 = 0;
@@ -433,6 +457,9 @@ async fn stream_chunked_to_writer<R: AsyncRead + Unpin, W: Write>(
             writer
                 .write_all(&buf[..take])
                 .map_err(|e| format!("dosyaya yazılamadı: {e}"))?;
+            if let Some(pr) = progress {
+                pr.downloaded.store(written, Ordering::Relaxed);
+            }
             buf.drain(..take);
             remaining -= take;
         }
@@ -453,6 +480,9 @@ async fn stream_chunked_to_writer<R: AsyncRead + Unpin, W: Write>(
             writer
                 .write_all(&io_buf[..n])
                 .map_err(|e| format!("dosyaya yazılamadı: {e}"))?;
+            if let Some(pr) = progress {
+                pr.downloaded.store(written, Ordering::Relaxed);
+            }
             remaining -= n;
         }
 
@@ -469,9 +499,13 @@ async fn download_to_file(
     url_str: &str,
     dest: &Path,
     proxy_port: Option<u16>,
+    progress: Option<&UpdateProgress>,
 ) -> Result<u64, String> {
     if !is_allowed_download_url(url_str) {
         return Err("güvenli olmayan indirme bağlantısı reddedildi".to_string());
+    }
+    if let Some(pr) = progress {
+        pr.reset();
     }
 
     let res = timeout(DOWNLOAD_TIMEOUT, async {
@@ -521,6 +555,9 @@ async fn download_to_file(
                 if cl > MAX_DOWNLOAD_BYTES {
                     return Err("dosya boyut sınırını aştı (200 MB)".to_string());
                 }
+                if let Some(pr) = progress {
+                    pr.total.store(cl, Ordering::Relaxed);
+                }
             }
             let is_chunked = parsed
                 .headers
@@ -533,7 +570,7 @@ async fn download_to_file(
             let mut writer = BufWriter::with_capacity(64 * 1024, file);
 
             let total_written = if is_chunked {
-                stream_chunked_to_writer(&mut tls, parsed.leftover, &mut writer).await?
+                stream_chunked_to_writer(&mut tls, parsed.leftover, &mut writer, progress).await?
             } else {
                 let mut written: u64 = 0;
                 if !parsed.leftover.is_empty() {
@@ -548,6 +585,9 @@ async fn download_to_file(
                     writer
                         .write_all(&parsed.leftover[..take])
                         .map_err(|e| format!("dosyaya yazılamadı: {e}"))?;
+                    if let Some(pr) = progress {
+                        pr.downloaded.store(written, Ordering::Relaxed);
+                    }
                 }
 
                 let mut buf = [0u8; 64 * 1024];
@@ -575,6 +615,9 @@ async fn download_to_file(
                     writer
                         .write_all(&buf[..to_write])
                         .map_err(|e| format!("dosyaya yazılamadı: {e}"))?;
+                    if let Some(pr) = progress {
+                        pr.downloaded.store(written, Ordering::Relaxed);
+                    }
                 }
 
                 if let Some(cl) = content_len {
@@ -707,36 +750,60 @@ fn verify_file_magic(path: &Path, expected: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-pub async fn check_for_update(current_ver: &str, proxy_port: Option<u16>) -> Option<UpdateInfo> {
-    let body = timeout(
+pub async fn check_for_update_detailed(
+    current_ver: &str,
+    proxy_port: Option<u16>,
+) -> Result<Option<UpdateInfo>, String> {
+    let first = timeout(
         CHECK_TIMEOUT,
         fetch_json_https(RELEASES_LATEST_URL, proxy_port),
     )
     .await
-    .ok()?
-    .ok()?;
+    .map_err(|_| "GitHub bağlantısı zaman aşımına uğradı".to_string())
+    .and_then(|r| r);
 
-    let json: Value = serde_json::from_slice(&body).ok()?;
-    let tag = json.get("tag_name")?.as_str()?.trim().to_string();
-    if tag.is_empty() {
-        return None;
-    }
+    let body = match first {
+        Ok(b) => b,
+        Err(first_err) if proxy_port.is_some() => timeout(
+            CHECK_TIMEOUT,
+            fetch_json_https(RELEASES_LATEST_URL, None),
+        )
+        .await
+        .map_err(|_| first_err.clone())
+        .and_then(|r| r)
+        .map_err(|_| first_err)?,
+        Err(e) => {
+            if e.contains("HTTP 403") {
+                return Err("GitHub API hız sınırı aşıldı — birazdan tekrar deneyin".into());
+            }
+            return Err(format!("Güncelleme kontrol edilemedi: {e}"));
+        }
+    };
+
+    let json: Value =
+        serde_json::from_slice(&body).map_err(|_| "GitHub sürüm yanıtı okunamadı".to_string())?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Yayınlanmış sürüm bulunamadı".to_string())?;
     let latest = tag.trim_start_matches(['v', 'V']).to_string();
     let current = current_ver.trim().trim_start_matches(['v', 'V']).to_string();
 
     // Dev fallback guard: Cargo.toml defaults to 2.0.0 when AETHER_VERSION is unset.
     if current == "2.0.0" && option_env!("AETHER_VERSION").is_none() {
         if !is_newer_version("2.0.0", &latest) {
-            return None;
+            return Ok(None);
         }
     } else if !is_newer_version(&current, &latest) {
-        return None;
+        return Ok(None);
     }
 
     let release_url = json
         .get("html_url")
         .and_then(|v| v.as_str())
-        .unwrap_or("https://github.com/MuhammeDTayyiP0/aether-client/releases/latest")
+        .unwrap_or(RELEASES_PAGE_URL)
         .trim()
         .to_string();
     let notes = json
@@ -777,7 +844,7 @@ pub async fn check_for_update(current_ver: &str, proxy_port: Option<u16>) -> Opt
         None => (String::new(), String::new()),
     };
 
-    Some(UpdateInfo {
+    Ok(Some(UpdateInfo {
         current,
         latest,
         tag,
@@ -786,10 +853,22 @@ pub async fn check_for_update(current_ver: &str, proxy_port: Option<u16>) -> Opt
         asset_name,
         notes,
         can_self_update,
-    })
+    }))
 }
 
-pub async fn apply_update(info: &UpdateInfo, proxy_port: Option<u16>) -> Result<String, String> {
+#[allow(dead_code)]
+pub async fn check_for_update(current_ver: &str, proxy_port: Option<u16>) -> Option<UpdateInfo> {
+    check_for_update_detailed(current_ver, proxy_port)
+        .await
+        .ok()
+        .flatten()
+}
+
+pub async fn apply_update_with_progress(
+    info: &UpdateInfo,
+    proxy_port: Option<u16>,
+    progress: Option<Arc<UpdateProgress>>,
+) -> Result<String, String> {
     if !info.can_self_update || info.download_url.is_empty() {
         open_release_page(&info.release_url);
         return Ok("İndirme sayfası açıldı.".into());
@@ -814,7 +893,7 @@ pub async fn apply_update(info: &UpdateInfo, proxy_port: Option<u16>) -> Result<
         new_os.push(".new");
         let new_path = PathBuf::from(new_os);
 
-        download_to_file(&info.download_url, &new_path, proxy_port).await?;
+        download_to_file(&info.download_url, &new_path, proxy_port, progress.as_deref()).await?;
 
         if let Err(e) = verify_file_magic(&new_path, b"\x7fELF") {
             let _ = fs::remove_file(&new_path);
@@ -853,7 +932,7 @@ pub async fn apply_update(info: &UpdateInfo, proxy_port: Option<u16>) -> Result<
         use std::os::windows::process::CommandExt;
 
         let setup_path = std::env::temp_dir().join("aether-rs-update-setup.exe");
-        download_to_file(&info.download_url, &setup_path, proxy_port).await?;
+        download_to_file(&info.download_url, &setup_path, proxy_port, progress.as_deref()).await?;
 
         if let Err(e) = verify_file_magic(&setup_path, b"MZ") {
             let _ = fs::remove_file(&setup_path);
@@ -875,10 +954,15 @@ pub async fn apply_update(info: &UpdateInfo, proxy_port: Option<u16>) -> Result<
 
     #[cfg(not(any(target_os = "linux", target_os = "windows")))]
     {
-        let _ = proxy_port;
+        let _ = (proxy_port, progress);
         open_release_page(&info.release_url);
         Ok("İndirme sayfası açıldı.".into())
     }
+}
+
+#[allow(dead_code)]
+pub async fn apply_update(info: &UpdateInfo, proxy_port: Option<u16>) -> Result<String, String> {
+    apply_update_with_progress(info, proxy_port, None).await
 }
 
 pub fn open_release_page(url: &str) {

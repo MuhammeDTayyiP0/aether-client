@@ -2357,14 +2357,17 @@ function addFromText(raw) {
   if (!text) throw new Error("Boş");
   const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
   if (lines.length === 1 && isCouponCode(text)) {
+    const store = loadStore();
+    if (!store.auth || !store.auth.accessToken) {
+      throw new Error("Kupon kodunu Hesabım sekmesinden hesap oluştururken veya giriş yaptıktan sonra kullanabilirsiniz.");
+    }
     return redeemCoupon(text).then((r) => r.profiles);
   }
   if (lines.length === 1) {
     const deep = parseDeepLink(text);
-    if (deep) return setSubscription(deep).then((r) => r.profiles);
-  }
-  if (lines.length === 1 && (/^https?:\/\//i.test(text) || /^(sub\/)?[A-Za-z0-9_-]{8,64}$/.test(text))) {
-    return setSubscription(text).then((r) => r.profiles);
+    if (deep || /^https?:\/\//i.test(text) || /^(sub\/)?[A-Za-z0-9_-]{8,64}$/.test(text)) {
+      throw new Error("Aether hesapları için lütfen Hesabım sekmesinden kullanıcı adı ve şifrenizle giriş yapın.");
+    }
   }
   const store = loadStore();
   const linkLines = lines.filter((l) => hasLinkScheme(l));
@@ -2378,7 +2381,7 @@ function addFromText(raw) {
     return Promise.resolve(store.profiles);
   }
   const ob = proxyOutboundFromConfig(JSON.parse(text));
-  if (!ob) throw new Error("sing-box JSON içinde sunucu bulunamadı");
+  if (!ob) throw new Error("Geçerli vless://, trojan://, vmess://, ss://, hy2:// veya wg:// linki girin.");
   const profile = makeProfile(ob, ob.server, "local");
   store.profiles = store.profiles.filter((p) => p.id !== profile.id).concat(profile);
   saveStore(store);
@@ -4022,6 +4025,82 @@ ipcMain.handle("account-set-warp", async (_e, enabled) => {
     subInfo: subInfo || store.subInfo,
     sessions: Array.isArray(data && data.sessions) ? data.sessions : [],
   };
+});
+
+const RELEASES_API_URL = "https://api.github.com/repos/MuhammeDTayyiP0/aether-client/releases/latest";
+const RELEASES_PAGE_URL = "https://github.com/MuhammeDTayyiP0/aether-client/releases/latest";
+
+function parseSemverTuple(ver) {
+  const clean = String(ver || "").trim().replace(/^[vV]/, "").split(/[-+]/)[0];
+  if (!clean) return null;
+  const parts = clean.split(".").map((n) => Number(n));
+  if (parts.some((n) => !Number.isInteger(n) || n < 0)) return null;
+  return [parts[0] || 0, parts[1] || 0, parts[2] || 0];
+}
+function isNewerSemver(current, latest) {
+  const a = parseSemverTuple(current);
+  const b = parseSemverTuple(latest);
+  if (!a || !b) return false;
+  for (let i = 0; i < 3; i += 1) {
+    if (b[i] > a[i]) return true;
+    if (b[i] < a[i]) return false;
+  }
+  return false;
+}
+
+async function checkForUpdateElectron() {
+  const current = app.getVersion();
+  const res = await fetchText(RELEASES_API_URL, 10000, 0, {
+    extraHeaders: { Accept: "application/vnd.github+json", "User-Agent": "Aether-VPN-Client" },
+    allowStatus: true,
+    skipNetworkRecord: true,
+  });
+  if (res.statusCode === 403) {
+    throw new Error("GitHub API hız sınırı aşıldı — birazdan tekrar deneyin");
+  }
+  if (res.statusCode !== 200) {
+    throw new Error(`GitHub yanıt hatası (HTTP ${res.statusCode})`);
+  }
+  const json = JSON.parse(res.body || "{}");
+  const tag = String(json.tag_name || "").trim();
+  if (!tag) throw new Error("Yayınlanmış sürüm bulunamadı");
+  const latest = tag.replace(/^[vV]/, "");
+  const releaseUrl = String(json.html_url || RELEASES_PAGE_URL).trim();
+  const notes = String(json.body || "").replace(/\r\n/g, "\n").trim().slice(0, 420);
+  const assets = Array.isArray(json.assets) ? json.assets : [];
+  const wantExt = process.platform === "win32" ? ".exe" : (process.platform === "darwin" ? ".dmg" : ".AppImage");
+  const asset = assets.find((a) => String(a && a.name || "").endsWith(wantExt)) || assets[0] || null;
+  const update = isNewerSemver(current, latest)
+    ? {
+        current,
+        latest,
+        tag,
+        releaseUrl,
+        notes,
+        assetName: asset ? String(asset.name || "") : "",
+        downloadUrl: asset ? String(asset.browser_download_url || "") : "",
+      }
+    : null;
+  return { current, update, releaseUrl };
+}
+
+ipcMain.handle("check-update", async () => {
+  try {
+    const r = await checkForUpdateElectron();
+    return { ok: true, ...r };
+  } catch (e) {
+    return { ok: false, current: app.getVersion(), update: null, releaseUrl: RELEASES_PAGE_URL, error: e.message || String(e) };
+  }
+});
+
+ipcMain.handle("open-release-page", (_e, url) => {
+  const target = String(url || RELEASES_PAGE_URL).trim();
+  if (/^https:\/\/(github\.com|objects\.githubusercontent\.com|release-assets\.githubusercontent\.com)\//i.test(target)) {
+    shell.openExternal(target);
+    return true;
+  }
+  shell.openExternal(RELEASES_PAGE_URL);
+  return true;
 });
 
 ipcMain.handle("copy", (_e, text) => {

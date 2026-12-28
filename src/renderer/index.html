@@ -77,6 +77,11 @@
         </nav>
 
         <div class="sidebar-footer">
+          <button type="button" class="sidebar-update" id="sidebarUpdateBtn" hidden>Yeni sürüm</button>
+          <button type="button" class="sidebar-signin" id="sidebarSigninBtn" hidden>
+            <span class="signin-dot" aria-hidden="true"></span>
+            <span id="sidebarSigninTxt">Giriş yapılmadı</span>
+          </button>
           <button type="button" class="sidebar-quota" id="sidebarQuota" hidden>
             <span class="sq-user" id="sqUser" hidden></span>
             <span class="sq-line mono" id="sqText">—</span>
@@ -410,8 +415,7 @@
 
                 <button type="submit" class="btn-primary-full" id="authSubmitBtn">Giriş Yap</button>
 
-                <div class="acct-actions-row">
-                  <button type="button" class="acct-link-btn" id="authGoExternalBtn">Harici abonelik linki veya profil ekle</button>
+                <div class="acct-actions-row" style="justify-content:flex-end">
                   <button type="button" class="acct-link-btn" id="authServerToggleBtn">Sunucu adresini değiştir</button>
                 </div>
 
@@ -705,7 +709,39 @@
               </label>
             </div>
 
-            <!-- 5. Network Recovery -->
+            <!-- 5. Updates & About (Independent of Account sign-in) -->
+            <div class="settings-card" id="updateCard">
+              <div class="acct-head">
+                <div class="acct-title-row">
+                  <h2 class="card-sec" id="secUpdate" style="margin-bottom:0">Güncelleme ve hakkında</h2>
+                  <span class="nav-badge mono" id="updVerBadge">v1.2.0</span>
+                </div>
+                <span class="acct-status-pill" id="updStatePill">Güncel</span>
+              </div>
+
+              <div id="updNewWrap" class="mt-8" hidden>
+                <div class="acct-title-row">
+                  <span class="mono" id="updVerDiff" style="font-size:13px;font-weight:600;color:var(--accent)">—</span>
+                  <span class="nav-badge mono" id="updAssetBadge" hidden></span>
+                </div>
+                <div class="upd-notes" id="updNotesBox" hidden></div>
+                <div class="acct-actions-row mt-8" style="justify-content:flex-start">
+                  <button type="button" class="btn-accent-sm" id="updDownloadBtn">İndir ve güncelle</button>
+                  <button type="button" class="btn-soft-sm" id="updReleaseBtn">Sürüm sayfası</button>
+                </div>
+              </div>
+
+              <div id="updIdleWrap" class="mt-8">
+                <div class="upd-err" id="updErrBox" hidden></div>
+                <p class="set-desc" id="updStatusText">Güncel sürüm kullanılıyor</p>
+                <div class="acct-actions-row mt-8" style="justify-content:flex-start">
+                  <button type="button" class="btn-soft-sm" id="updCheckBtn">Güncellemeleri kontrol et</button>
+                  <button type="button" class="btn-soft-sm" id="updOpenPageBtn">Sürüm sayfası</button>
+                </div>
+              </div>
+            </div>
+
+            <!-- 6. Network Recovery -->
             <div class="settings-card">
               <h2 class="card-sec" id="secRecovery">ACİL KURTARMA</h2>
               <p class="set-desc" id="repairDesc">Takılı kalan sistem proxy veya TUN ayarlarını normal interneti bozmadan temizler.</p>

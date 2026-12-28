@@ -17,13 +17,13 @@ use crate::drawer_panels::{
 };
 use crate::i18n::{mitm_desc, strings};
 use crate::links::{
-    has_link_scheme, is_coupon_code, make_profile, migrate_subscription_url,
-    normalize_subscription, parse_deep_link, parse_link, parse_subscription,
+    has_link_scheme, is_coupon_code, make_profile, normalize_subscription, parse_deep_link,
+    parse_link, parse_subscription,
 };
 use crate::models::{
     AccountMePayload, AccountSession, AuthConfig, DiagnosticReport, ExitGeoInfo, NetworkInfo,
     NodePingResult, Profile, SessionItem, StatusPayload, SubInfo, Subscription, SystemProxyInfo,
-    UpdateInfo, VlistPayload, VpnSettings, DEFAULT_SERVER, LEGACY_SERVERS,
+    UpdateInfo, VlistPayload, VpnSettings, DEFAULT_SERVER,
 };
 use crate::qr::{draw_qr_modal, profile_to_share_uri, QrModalAction};
 use crate::shader::{GpuShaders, SilkUniforms};
@@ -45,7 +45,10 @@ use crate::sysproxy::{
     clear_system_proxy_async, is_autostart_enabled, launch_isolated_browser, set_autostart,
 };
 use crate::tray::{spawn_tray, TrayGuard, TraySnapshot};
-use crate::updater::{apply_update, check_for_update};
+use crate::updater::{
+    apply_update_with_progress, check_for_update_detailed, open_release_page, UpdateProgress,
+    RELEASES_PAGE_URL,
+};
 
 const HIST_LEN: usize = 36;
 const SIDEBAR_W: f32 = 200.0;
@@ -67,7 +70,7 @@ enum UiResult {
     DiagDone(DiagnosticReport),
     RepairDone(String),
     AutostartErr(String),
-    UpdateChecked(Option<UpdateInfo>),
+    UpdateChecked(Result<Option<UpdateInfo>, String>),
     UpdateApplied(Result<String, String>),
     ExtraSubRemoved(Vec<Profile>, Vec<Subscription>),
     MetaRefreshDone(Option<VlistPayload>),
@@ -129,8 +132,12 @@ pub struct AetherApp {
 
     // Auto-updater & periodic subscription refresh state
     update_info: Option<UpdateInfo>,
+    checking_update: bool,
     updating: bool,
     update_status: Option<(String, Instant)>,
+    update_error: Option<String>,
+    update_checked_at: Option<String>,
+    update_progress: Arc<UpdateProgress>,
     last_sub_refresh: Instant,
     last_meta_refresh: Instant,
     meta_refreshing: bool,
@@ -305,7 +312,16 @@ impl AetherApp {
         };
         let tun_mode = store.tun_mode;
 
-        // Background startup: reap orphaned cores, clear stale proxy, warm TLS/caps, refresh sub/account, check updates
+        // Independent immediate background update check (never waits for login or server!)
+        let res_tx_init_upd = res_tx.clone();
+        let ctx_init_upd = cc.egui_ctx.clone();
+        rt.spawn(async move {
+            let upd = check_for_update_detailed(app_version(), None).await;
+            let _ = res_tx_init_upd.send(UiResult::UpdateChecked(upd));
+            ctx_init_upd.request_repaint();
+        });
+
+        // Background startup: reap orphaned cores, clear stale proxy, warm TLS/caps, refresh account/sub
         let mgr_bg = mgr.clone();
         let has_auth = store.auth.is_some();
         let has_sub =
@@ -336,9 +352,6 @@ impl AetherApp {
                 let _ = res_tx_upd.send(UiResult::AuthConfigDone(cfg));
                 ctx_upd.request_repaint();
             }
-            let upd = check_for_update(app_version(), None).await;
-            let _ = res_tx_upd.send(UiResult::UpdateChecked(upd));
-            ctx_upd.request_repaint();
         });
 
         let mut hist_down = VecDeque::with_capacity(HIST_LEN);
@@ -352,6 +365,12 @@ impl AetherApp {
         settings.autostart = is_autostart_enabled();
         let port_input = settings.local_port.to_string();
         let auto_connect_pending = settings.auto_connect && !store.profiles.is_empty();
+
+        let initial_page = if store.auth.is_none() && store.profiles.is_empty() {
+            AppPage::Account
+        } else {
+            AppPage::Connect
+        };
 
         let app = Self {
             rt,
@@ -396,8 +415,12 @@ impl AetherApp {
             error_need_admin: false,
             toggle_seq: 0,
             update_info: None,
+            checking_update: true,
             updating: false,
             update_status: None,
+            update_error: None,
+            update_checked_at: None,
+            update_progress: Arc::new(UpdateProgress::default()),
             last_sub_refresh: Instant::now(),
             last_meta_refresh: Instant::now(),
             meta_refreshing: false,
@@ -431,7 +454,7 @@ impl AetherApp {
             pw_revoke_others: true,
             pw_busy: false,
             warp_busy: false,
-            page: AppPage::Connect,
+            page: initial_page,
             server_filter: ServerFilter::All,
             focus_server_search: false,
             node_search: String::new(),
@@ -660,9 +683,16 @@ impl AetherApp {
 
     fn connect_current_target(&mut self, ctx: &egui::Context) {
         if self.profiles.is_empty() {
-            self.page = AppPage::Servers;
-            self.import_open = true;
-            self.set_error(strings(&self.locale).no_node);
+            self.page = if self.auth.is_none() {
+                AppPage::Account
+            } else {
+                AppPage::Servers
+            };
+            self.set_error(if self.auth.is_none() {
+                strings(&self.locale).empty
+            } else {
+                strings(&self.locale).no_node
+            });
             return;
         }
         if self.auto_node {
@@ -775,7 +805,38 @@ impl AetherApp {
         }
         let raw = parse_deep_link(trimmed).unwrap_or_else(|| trimmed.to_string());
         if is_coupon_code(&raw) {
-            self.trigger_redeem_coupon_code(ctx, raw);
+            if self.auth.is_some() {
+                self.trigger_redeem_coupon_code(ctx, raw);
+            } else {
+                self.auth_coupon = raw;
+                self.auth_tab = AuthTab::Register;
+                self.page = AppPage::Account;
+                self.import_open = false;
+                if self.auth_config.is_none() {
+                    self.trigger_fetch_auth_config(ctx);
+                }
+            }
+            return;
+        }
+        let lines: Vec<&str> = raw
+            .lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty())
+            .collect();
+        let looks_like_sub_url_or_token = lines.len() == 1
+            && !has_link_scheme(&raw)
+            && !raw.starts_with('{')
+            && !raw.starts_with('[')
+            && normalize_subscription(&raw, DEFAULT_SERVER).is_ok();
+        if looks_like_sub_url_or_token {
+            let msg = strings(&self.locale).acct_required_import.to_string();
+            self.import_open = false;
+            if self.auth.is_none() {
+                self.page = AppPage::Account;
+                self.auth_feedback = Some((msg, false, Instant::now() + Duration::from_secs(7)));
+            } else {
+                self.set_error(&msg);
+            }
             return;
         }
         if self.importing {
@@ -783,130 +844,69 @@ impl AetherApp {
         }
         self.clear_error();
         self.importing = true;
-        let mgr = self.mgr.clone();
         let tx = self.res_tx.clone();
         let c = ctx.clone();
         self.rt.spawn(async move {
-            let lines: Vec<&str> = raw
+            let lines_owned: Vec<String> = raw
                 .lines()
-                .map(|l| l.trim())
+                .map(|l| l.trim().to_string())
                 .filter(|l| !l.is_empty())
                 .collect();
-            let looks_like_sub_url_or_token = lines.len() == 1
-                && !has_link_scheme(&raw)
-                && !raw.starts_with('{')
-                && !raw.starts_with('[')
-                && normalize_subscription(&raw, DEFAULT_SERVER).is_ok();
-            let res = if looks_like_sub_url_or_token {
-                match normalize_subscription(&raw, DEFAULT_SERVER) {
-                    Ok(norm) => {
-                        let url = migrate_subscription_url(&norm, DEFAULT_SERVER, LEGACY_SERVERS);
-                        let cur_store = load_store();
-                        let prev_sub = cur_store.subscription.clone();
-                        let prev_extra = cur_store.extra_subscriptions.clone();
-                        let save_res = update_store(|st| {
-                            if let Some(ref primary) = st.subscription {
-                                if primary.url.eq_ignore_ascii_case(&url) {
-                                    // Refresh primary
-                                } else if !st
-                                    .extra_subscriptions
-                                    .iter()
-                                    .any(|e| e.url.eq_ignore_ascii_case(&url))
-                                {
-                                    st.extra_subscriptions.push(Subscription {
-                                        url: url.clone(),
-                                        name: String::new(),
-                                    });
-                                }
-                            } else {
-                                st.subscription = Some(Subscription {
-                                    url: url.clone(),
-                                    name: String::new(),
-                                });
-                            }
-                        });
-                        if let Err(e) = save_res {
-                            Err(e)
-                        } else {
-                            let primary_masked = load_store()
-                                .subscription
-                                .as_ref()
-                                .map(|s| mask_subscription(&s.url))
-                                .unwrap_or_else(|| mask_subscription(&url));
-                            match mgr.pull_subscription().await {
-                                Ok(v) => Ok((
-                                    v.profiles,
-                                    primary_masked,
-                                    v.sub_info,
-                                    v.remote_at,
-                                    v.network,
-                                )),
-                                Err(e) => {
-                                    let _ = update_store(|rev| {
-                                        rev.subscription = prev_sub;
-                                        rev.extra_subscriptions = prev_extra;
-                                    });
-                                    Err(e)
-                                }
-                            }
+            let link_lines: Vec<&str> = lines_owned
+                .iter()
+                .map(|s| s.as_str())
+                .filter(|l| has_link_scheme(l))
+                .collect();
+            let parsed_locals: Result<Vec<Profile>, String> = if !link_lines.is_empty() {
+                let mut out = Vec::new();
+                let mut err = None;
+                for l in link_lines {
+                    match parse_link(l) {
+                        Ok((name, ob)) => {
+                            let mut prof = make_profile(ob, name, "local", None);
+                            prof.raw_uri = l.trim().to_string();
+                            out.push(prof);
+                        }
+                        Err(e) => {
+                            err = Some(e);
+                            break;
                         }
                     }
-                    Err(e) => Err(e),
                 }
+                match err {
+                    Some(e) => Err(e),
+                    None => Ok(out),
+                }
+            } else if let Ok(sub_profiles) = parse_subscription(&raw) {
+                Ok(sub_profiles
+                    .into_iter()
+                    .map(|mut p| {
+                        p.source = "local".into();
+                        p
+                    })
+                    .collect())
             } else {
-                let link_lines: Vec<&str> =
-                    lines.into_iter().filter(|l| has_link_scheme(l)).collect();
-                let parsed_locals: Result<Vec<Profile>, String> = if !link_lines.is_empty() {
-                    let mut out = Vec::new();
-                    let mut err = None;
-                    for l in link_lines {
-                        match parse_link(l) {
-                            Ok((name, ob)) => {
-                                let mut prof = make_profile(ob, name, "local", None);
-                                prof.raw_uri = l.trim().to_string();
-                                out.push(prof);
-                            }
-                            Err(e) => {
-                                err = Some(e);
-                                break;
-                            }
-                        }
-                    }
-                    match err {
-                        Some(e) => Err(e),
-                        None => Ok(out),
-                    }
-                } else if let Ok(sub_profiles) = parse_subscription(&raw) {
-                    Ok(sub_profiles
-                        .into_iter()
-                        .map(|mut p| {
-                            p.source = "local".into();
-                            p
-                        })
-                        .collect())
-                } else {
-                    Err("Geçerli abonelik kodu veya vless/trojan/vmess linki girin.".into())
-                };
+                Err("Geçerli vless://, trojan://, vmess://, ss://, hy2:// veya wg:// linki girin.".into())
+            };
 
-                match parsed_locals {
+            let res = match parsed_locals {
+                Err(e) => Err(e),
+                Ok(new_profiles) => match update_store(|st| {
+                    for p in new_profiles {
+                        st.profiles.retain(|x| x.id != p.id);
+                        st.profiles.push(p);
+                    }
+                }) {
                     Err(e) => Err(e),
-                    Ok(new_profiles) => match update_store(|st| {
-                        for p in new_profiles {
-                            st.profiles.retain(|x| x.id != p.id);
-                            st.profiles.push(p);
-                        }
-                    }) {
-                        Err(e) => Err(e),
-                        Ok(st) => {
-                            let sub = st
-                                .subscription
-                                .as_ref()
-                                .map(|s| mask_subscription(&s.url))
-                                .unwrap_or_default();
-                            Ok((st.profiles, sub, st.sub_info, st.remote_at, st.network))
-                        }
-                    },
-                }
+                    Ok(st) => {
+                        let sub = st
+                            .subscription
+                            .as_ref()
+                            .map(|s| mask_subscription(&s.url))
+                            .unwrap_or_default();
+                        Ok((st.profiles, sub, st.sub_info, st.remote_at, st.network))
+                    }
+                },
             };
             let _ = tx.send(UiResult::ImportDone(res));
             c.request_repaint();
@@ -1444,6 +1444,11 @@ impl AetherApp {
     }
 
     fn trigger_check_update(&mut self, ctx: &egui::Context) {
+        if self.checking_update {
+            return;
+        }
+        self.checking_update = true;
+        self.update_error = None;
         let proxy_port = if self.running {
             Some(effective_local_port())
         } else {
@@ -1452,7 +1457,7 @@ impl AetherApp {
         let tx = self.res_tx.clone();
         let c = ctx.clone();
         self.rt.spawn(async move {
-            let upd = check_for_update(app_version(), proxy_port).await;
+            let upd = check_for_update_detailed(app_version(), proxy_port).await;
             let _ = tx.send(UiResult::UpdateChecked(upd));
             c.request_repaint();
         });
@@ -1466,16 +1471,19 @@ impl AetherApp {
             return;
         };
         self.updating = true;
+        self.update_error = None;
+        self.update_progress.reset();
         self.clear_error();
         let proxy_port = if self.running {
             Some(effective_local_port())
         } else {
             None
         };
+        let progress = Arc::clone(&self.update_progress);
         let tx = self.res_tx.clone();
         let c = ctx.clone();
         self.rt.spawn(async move {
-            let res = apply_update(&info, proxy_port).await;
+            let res = apply_update_with_progress(&info, proxy_port, Some(progress)).await;
             let _ = tx.send(UiResult::UpdateApplied(res));
             c.request_repaint();
         });
@@ -1762,8 +1770,18 @@ impl AetherApp {
                     self.settings.autostart = is_autostart_enabled();
                     self.set_error(&err);
                 }
-                UiResult::UpdateChecked(info) => {
-                    self.update_info = info;
+                UiResult::UpdateChecked(res) => {
+                    self.checking_update = false;
+                    self.update_checked_at = Some(Local::now().format("%H:%M").to_string());
+                    match res {
+                        Ok(info) => {
+                            self.update_info = info;
+                            self.update_error = None;
+                        }
+                        Err(e) => {
+                            self.update_error = Some(e);
+                        }
+                    }
                 }
                 UiResult::UpdateApplied(res) => {
                     self.updating = false;
@@ -1782,7 +1800,10 @@ impl AetherApp {
                                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                             }
                         }
-                        Err(e) => self.set_error(&e),
+                        Err(e) => {
+                            self.update_error = Some(e.clone());
+                            self.set_error(&e);
+                        }
                     }
                 }
                 UiResult::ExtraSubRemoved(profiles, extras) => {
@@ -1859,6 +1880,8 @@ impl AetherApp {
                             self.auth_sessions = me.sessions;
                             if let Some(rc) = me.recovery_code {
                                 self.recovery_banner = Some(rc);
+                            } else {
+                                self.page = AppPage::Connect;
                             }
                             self.profiles = v.profiles;
                             self.sub_info = v.sub_info.or(Some(me.sub_info));
@@ -2531,35 +2554,71 @@ impl AetherApp {
             }
         }
 
-        // Update available pill (if new release exists)
-        if let Some(ref upd) = self.update_info.clone() {
-            let u_h = 28.0;
-            let u_rect = Rect::from_min_size(Pos2::new(inner.left(), foot_y - u_h), Vec2::new(inner.width(), u_h));
-            let u_resp = s_ui
-                .interact(u_rect, Id::new("sidebar_update_pill"), Sense::click())
-                .on_hover_text(t.update_tip);
-            if u_resp.hovered() && !self.updating {
+        // Signed-out Account Status Pill (when neither logged in nor legacy subscribed)
+        if self.auth.is_none() && self.subscription.is_empty() {
+            let a_h = 34.0;
+            let a_rect = Rect::from_min_size(Pos2::new(inner.left(), foot_y - a_h), Vec2::new(inner.width(), a_h));
+            foot_y = a_rect.top() - 8.0;
+            let a_resp = s_ui.interact(a_rect, Id::new("sidebar_signin_card"), Sense::click());
+            if a_resp.hovered() {
                 s_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             {
                 let p = s_ui.painter();
-                p.rect_filled(u_rect, CornerRadius::same(9), with_alpha(pal.accent, 22));
-                p.rect_stroke(u_rect, CornerRadius::same(9), st(1.0, with_alpha(pal.accent, 115)), StrokeKind::Inside);
+                p.rect_filled(a_rect, CornerRadius::same(9), pal.well);
+                p.rect_stroke(
+                    a_rect,
+                    CornerRadius::same(9),
+                    st(1.0, if a_resp.hovered() { pal.accent } else { pal.border }),
+                    StrokeKind::Inside,
+                );
+                p.circle_filled(Pos2::new(a_rect.left() + 13.0, a_rect.center().y), 3.0, pal.warn);
+                let g = layout_single_line_ellipsis(
+                    p,
+                    t.acct_not_signed_in,
+                    font_semi(10.8),
+                    if a_resp.hovered() { pal.text } else { pal.sub },
+                    a_rect.width() - 30.0,
+                );
+                p.galley(
+                    Pos2::new(a_rect.left() + 24.0, a_rect.center().y - g.size().y * 0.5),
+                    g,
+                    if a_resp.hovered() { pal.text } else { pal.sub },
+                );
+            }
+            if a_resp.clicked() {
+                self.page = AppPage::Account;
+            }
+        }
+
+        // Update available pill (works even BEFORE signing in!)
+        if let Some(ref upd) = self.update_info.clone() {
+            let u_h = 30.0;
+            let u_rect = Rect::from_min_size(Pos2::new(inner.left(), foot_y - u_h), Vec2::new(inner.width(), u_h));
+            let u_resp = s_ui
+                .interact(u_rect, Id::new("sidebar_update_pill"), Sense::click())
+                .on_hover_text(t.update_tip);
+            if u_resp.hovered() {
+                s_ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            {
+                let p = s_ui.painter();
+                p.rect_filled(u_rect, CornerRadius::same(8), with_alpha(pal.accent, 22));
+                p.rect_stroke(u_rect, CornerRadius::same(8), st(1.0, with_alpha(pal.accent, 115)), StrokeKind::Inside);
                 let lbl = if self.updating {
                     t.update_busy.to_string()
                 } else {
-                    format!("↑ v{}", upd.latest)
+                    format!("{} · v{}", t.update_found_badge, upd.latest)
                 };
-                let gal = layout_single_line_ellipsis(p, &lbl, font_mono(10.5), pal.accent, u_rect.width() - 14.0);
+                let gal = layout_single_line_ellipsis(p, &lbl, font_semi(10.4), pal.accent, u_rect.width() - 14.0);
                 p.galley(
                     Pos2::new(u_rect.center().x - gal.size().x * 0.5, u_rect.center().y - gal.size().y * 0.5),
                     gal,
                     pal.accent,
                 );
             }
-            if u_resp.clicked() && !self.updating {
-                let c = s_ui.ctx().clone();
-                self.trigger_apply_update(&c);
+            if u_resp.clicked() {
+                self.page = AppPage::Settings;
             }
         }
     }
@@ -3490,247 +3549,46 @@ impl AetherApp {
 
         ui.add_space(10.0);
 
-        // 2. Subscription Package Summary Card (when subscribed)
-        if !self.subscription.is_empty() {
-            if let Some(ref info) = self.sub_info.clone() {
-                let (q_str, e_str, pct, has_total) = format_quota_info(info, t);
-                let (spd_str, has_spd) = format_speed_limit(info, t);
-                let reset_lbl = format_quota_reset(info, t);
-                let card_h = match (has_total, reset_lbl.is_some()) {
-                    (true, true) => 102.0,
-                    (true, false) | (false, true) => 90.0,
-                    (false, false) => 80.0,
-                };
-                let (card_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, card_h), Sense::hover());
-
-                let armed = self.confirm_clear_until.is_some();
-                let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
-                let lbl_gal = ui.painter().layout_no_wrap(lbl.into(), font_reg(10.8), if armed { pal.err } else { pal.muted });
-                let link_rect = Rect::from_min_size(
-                    Pos2::new(card_rect.right() - 12.0 - lbl_gal.size().x, card_rect.top() + 8.0),
-                    Vec2::new(lbl_gal.size().x, 16.0),
-                );
-                let lresp = ui.interact(link_rect, Id::new("clear_sub_link"), Sense::click());
-                if lresp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-
-                {
-                    let p = ui.painter();
-                    p.rect_filled(card_rect, CornerRadius::same(12), pal.card_bg);
-                    p.rect_stroke(card_rect, CornerRadius::same(12), st(1.0, pal.border), StrokeKind::Inside);
-
-                    // Top row: Account name (or masked sub) + Plan pill + Devices pill | Unlink
-                    let acct = if !info.user_name.trim().is_empty() {
-                        info.user_name.trim()
-                    } else {
-                        self.subscription.as_str()
-                    };
-                    let plan_lbl = info.plan.trim();
-                    let dev_lbl = if info.max_devices > 0 {
-                        format!("{}/{} {}", info.devices_used, info.max_devices, t.pkg_devices_unit)
-                    } else if info.devices_used > 0 {
-                        format!("{} {}", info.devices_used, t.pkg_devices_unit)
-                    } else {
-                        String::new()
-                    };
-                    let mut badges_w = 0.0;
-                    if !plan_lbl.is_empty() {
-                        let pg = p.layout_no_wrap(plan_lbl.into(), font_mono(9.5), pal.accent);
-                        badges_w += pg.size().x + 18.0;
-                    }
-                    if !dev_lbl.is_empty() {
-                        let dg = p.layout_no_wrap(dev_lbl.clone(), font_mono(9.5), pal.sub);
-                        badges_w += dg.size().x + 18.0;
-                    }
-                    let acct_max_w = (box_w - lbl_gal.size().x - badges_w - 42.0).max(70.0);
-                    let agal = layout_single_line_ellipsis(p, acct, font_semi(11.6), pal.text, acct_max_w);
-                    let mut pill_x = card_rect.left() + 13.0 + agal.size().x + 8.0;
-                    p.galley(Pos2::new(card_rect.left() + 13.0, card_rect.top() + 8.5), agal, pal.text);
-
-                    if !plan_lbl.is_empty() {
-                        let pg = p.layout_no_wrap(plan_lbl.into(), font_mono(9.4), pal.accent);
-                        let pw = pg.size().x + 12.0;
-                        let pr = Rect::from_min_size(Pos2::new(pill_x, card_rect.top() + 7.5), Vec2::new(pw, 17.0));
-                        p.rect_filled(pr, CornerRadius::same(7), with_alpha(pal.accent, 24));
-                        p.rect_stroke(pr, CornerRadius::same(7), st(1.0, with_alpha(pal.accent, 80)), StrokeKind::Inside);
-                        p.galley(Pos2::new(pr.left() + 6.0, pr.center().y - pg.size().y * 0.5), pg, pal.accent);
-                        pill_x += pw + 6.0;
-                    }
-                    if !dev_lbl.is_empty() {
-                        let dev_full = info.max_devices > 0 && info.devices_used >= info.max_devices;
-                        let dc = if dev_full { pal.err } else { pal.sub };
-                        let dg = p.layout_no_wrap(dev_lbl, font_mono(9.4), dc);
-                        let dw = dg.size().x + 12.0;
-                        let dr = Rect::from_min_size(Pos2::new(pill_x, card_rect.top() + 7.5), Vec2::new(dw, 17.0));
-                        let bg = if dev_full { pal.err_bg } else { pal.well };
-                        let bd = if dev_full { pal.err_border } else { pal.border };
-                        p.rect_filled(dr, CornerRadius::same(7), bg);
-                        p.rect_stroke(dr, CornerRadius::same(7), st(1.0, bd), StrokeKind::Inside);
-                        p.galley(Pos2::new(dr.left() + 6.0, dr.center().y - dg.size().y * 0.5), dg, dc);
-                    }
-
-                    p.text(
-                        Pos2::new(link_rect.right(), link_rect.center().y),
-                        Align2::RIGHT_CENTER,
-                        lbl,
-                        font_reg(10.8),
-                        if armed || lresp.hovered() { pal.err } else { pal.muted },
-                    );
-
-                    // Divider under header
-                    let div_y = card_rect.top() + 31.0;
-                    p.line_segment(
-                        [Pos2::new(card_rect.left() + 12.0, div_y), Pos2::new(card_rect.right() - 12.0, div_y)],
-                        st(1.0, pal.border),
-                    );
-
-                    // 3-column stat grid: Quota | Speed Limit | Expiry
-                    let inner_l = card_rect.left() + 13.0;
-                    let inner_w = (box_w - 26.0).max(150.0);
-                    let col_w = inner_w / 3.0;
-                    let lbl_y = div_y + 8.0;
-                    let val_y = div_y + 23.0;
-
-                    // Vertical subtle separators
-                    for i in 1..3 {
-                        let sx = inner_l + col_w * (i as f32) - 6.0;
-                        p.line_segment(
-                            [Pos2::new(sx, div_y + 8.0), Pos2::new(sx, card_rect.bottom() - 10.0)],
-                            st(1.0, pal.border),
-                        );
-                    }
-
-                    // Col 1: Quota (+ progress bar + reset period)
-                    let c1_x = inner_l;
-                    let c1_w = (col_w - 14.0).max(50.0);
-                    p.text(Pos2::new(c1_x, lbl_y), Align2::LEFT_TOP, t.pkg_quota, font_mono(9.0), pal.muted);
-                    let qg = layout_single_line_ellipsis(p, &q_str, font_semi(12.0), pal.text, c1_w);
-                    p.galley(Pos2::new(c1_x, val_y), qg, pal.text);
-                    let mut extra_y = val_y + 18.0;
-                    if has_total {
-                        let tr = Rect::from_min_size(Pos2::new(c1_x, extra_y), Vec2::new(c1_w, 4.0));
-                        p.rect_filled(tr, CornerRadius::same(2), pal.border);
-                        let (cl, cr) = if pct >= 0.90 {
-                            (pal.err, pal.err)
-                        } else if pct >= 0.75 {
-                            (pal.warn, pal.err)
-                        } else {
-                            (pal.c1, pal.c2)
-                        };
-                        let fr = Rect::from_min_size(tr.min, Vec2::new((tr.width() * pct).max(4.0), 4.0));
-                        paint_gradient_bar(p, fr, 2.0, cl, cr);
-                        extra_y += 8.0;
-                    }
-                    if let Some(rl) = reset_lbl {
-                        let rg = layout_single_line_ellipsis(p, rl, font_reg(9.3), pal.muted, c1_w);
-                        p.galley(Pos2::new(c1_x, extra_y), rg, pal.muted);
-                    }
-
-                    // Col 2: Speed Limit
-                    let c2_x = inner_l + col_w + 4.0;
-                    let c2_w = (col_w - 14.0).max(50.0);
-                    let spd_col = if has_spd { pal.warn } else { pal.ok };
-                    p.text(Pos2::new(c2_x, lbl_y), Align2::LEFT_TOP, t.pkg_speed, font_mono(9.0), pal.muted);
-                    let sg = layout_single_line_ellipsis(p, &spd_str, font_semi(12.2), spd_col, c2_w);
-                    p.galley(Pos2::new(c2_x, val_y), sg, spd_col);
-
-                    // Col 3: Expiry
-                    let c3_x = inner_l + col_w * 2.0 + 4.0;
-                    let c3_w = (col_w - 8.0).max(50.0);
-                    let exp_col = if e_str == t.expired { pal.err } else { pal.text };
-                    p.text(Pos2::new(c3_x, lbl_y), Align2::LEFT_TOP, t.pkg_expiry, font_mono(9.0), pal.muted);
-                    let eg = layout_single_line_ellipsis(p, &e_str, font_semi(12.0), exp_col, c3_w);
-                    p.galley(Pos2::new(c3_x, val_y), eg, exp_col);
-                }
-
-                if lresp.clicked() {
-                    if armed {
-                        let c = ui.ctx().clone();
-                        self.trigger_clear_sub(&c);
-                    } else {
-                        self.confirm_clear_until = Some(Instant::now() + Duration::from_secs(3));
-                    }
-                }
-            } else {
-                let (card_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, 34.0), Sense::hover());
-                {
-                    let p = ui.painter();
-                    p.rect_filled(card_rect, CornerRadius::same(10), pal.card_bg);
-                    p.rect_stroke(card_rect, CornerRadius::same(10), st(1.0, pal.border), StrokeKind::Inside);
-                    let left_info = format!("{} · {}", t.nodes_pill, self.profiles.len());
-                    let gal = layout_single_line_ellipsis(p, &left_info, font_mono(11.0), pal.sub, (box_w - 150.0).max(80.0));
-                    p.galley(Pos2::new(card_rect.left() + 12.0, card_rect.center().y - gal.size().y * 0.5), gal, pal.sub);
-                }
-                let armed = self.confirm_clear_until.is_some();
-                let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
-                let lbl_gal = ui.painter().layout_no_wrap(lbl.into(), font_reg(11.0), if armed { pal.err } else { pal.muted });
-                let link_rect = Rect::from_min_size(
-                    Pos2::new(card_rect.right() - 12.0 - lbl_gal.size().x, card_rect.center().y - 8.0),
-                    Vec2::new(lbl_gal.size().x, 16.0),
-                );
-                let lresp = ui.interact(link_rect, Id::new("clear_sub_link"), Sense::click());
-                if lresp.hovered() {
-                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                }
-                ui.painter().text(
-                    Pos2::new(link_rect.right(), link_rect.center().y),
-                    Align2::RIGHT_CENTER,
-                    lbl,
-                    font_reg(11.0),
-                    if armed || lresp.hovered() { pal.err } else { pal.muted },
-                );
-                if lresp.clicked() {
-                    if armed {
-                        let c = ui.ctx().clone();
-                        self.trigger_clear_sub(&c);
-                    } else {
-                        self.confirm_clear_until = Some(Instant::now() + Duration::from_secs(3));
-                    }
-                }
-            }
-            ui.add_space(6.0);
-
-            // Compact inline Coupon Redeem bar (top-up / plan upgrade)
+        // 2. Legacy Subscription Migration Notice (only if an older client had a raw /sub link without Account sign-in)
+        if self.auth.is_none() && !self.subscription.is_empty() {
+            let armed = self.confirm_clear_until.is_some();
+            let lbl = if armed { t.clear_sub_confirm } else { t.clear_sub };
             egui::Frame::NONE
                 .fill(pal.card_bg)
-                .stroke(st(1.0, pal.border))
+                .stroke(st(1.0, pal.warn_border))
                 .corner_radius(CornerRadius::same(10))
-                .inner_margin(egui::Margin::symmetric(10, 6))
+                .inner_margin(egui::Margin::symmetric(12, 8))
                 .show(ui, |ui| {
-                    let inner_w = (box_w - 20.0).max(160.0);
-                    ui.set_width(inner_w);
+                    ui.set_width((box_w - 24.0).max(160.0));
                     ui.horizontal(|ui| {
-                        let btn_lbl = if self.coupon_busy { t.coupon_busy } else { t.coupon_btn };
-                        let te_w = (inner_w - 92.0).max(110.0);
-                        let resp = ui.add(
-                            TextEdit::singleline(&mut self.coupon_input)
-                                .desired_width(te_w)
-                                .font(font_mono(11.0))
-                                .hint_text(t.coupon_placeholder),
-                        );
-                        let enter_hit = resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter));
-                        let clicked = pill_btn(
-                            ui,
-                            btn_lbl,
-                            if self.coupon_busy { pal.well } else { pal.accent },
-                            if self.coupon_busy { pal.muted } else { pal.on_accent },
-                            None,
-                        )
-                        .clicked();
-                        if (clicked || enter_hit) && !self.coupon_busy {
-                            let c = ui.ctx().clone();
-                            self.trigger_redeem_coupon(&c);
-                        }
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if pill_btn(
+                                ui,
+                                lbl,
+                                if armed { pal.err_bg } else { pal.well },
+                                if armed { pal.err } else { pal.sub },
+                                Some(if armed { pal.err_border } else { pal.border_strong }),
+                            )
+                            .clicked()
+                            {
+                                if armed {
+                                    let c = ui.ctx().clone();
+                                    self.trigger_clear_sub(&c);
+                                } else {
+                                    self.confirm_clear_until =
+                                        Some(Instant::now() + Duration::from_secs(3));
+                                }
+                            }
+                            ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
+                                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                                ui.label(
+                                    RichText::new(t.legacy_sub_migrate)
+                                        .font(font_reg(11.0))
+                                        .color(pal.warn),
+                                );
+                            });
+                        });
                     });
-                    if let Some((ref msg, ok, _)) = self.coupon_feedback {
-                        ui.add_space(3.0);
-                        ui.label(
-                            RichText::new(msg)
-                                .font(font_reg(10.6))
-                                .color(if ok { pal.ok } else { pal.err }),
-                        );
-                    }
                 });
             ui.add_space(8.0);
         }
@@ -3910,8 +3768,8 @@ impl AetherApp {
                     ui.vertical_centered(|ui| {
                         ui.label(RichText::new(t.empty).font(font_reg(12.5)).color(pal.sub));
                         ui.add_space(12.0);
-                        if pill_btn(ui, t.empty_cta, pal.accent, pal.on_accent, None).clicked() {
-                            self.import_open = true;
+                        if pill_btn(ui, t.account_empty_cta, pal.accent, pal.on_accent, None).clicked() {
+                            self.page = AppPage::Account;
                         }
                     });
                     return;
@@ -4190,6 +4048,14 @@ impl AetherApp {
                 PageAction::RepairNetwork => self.trigger_repair_network(ctx),
                 PageAction::CheckUpdate => self.trigger_check_update(ctx),
                 PageAction::ApplyUpdate => self.trigger_apply_update(ctx),
+                PageAction::OpenReleasePage => {
+                    let url = self
+                        .update_info
+                        .as_ref()
+                        .map(|u| u.release_url.as_str())
+                        .unwrap_or(RELEASES_PAGE_URL);
+                    open_release_page(url);
+                }
                 PageAction::RunDiagnostics => self.trigger_run_diagnostics(ctx),
                 PageAction::CopyLogs => {
                     self.copy_text(ctx, self.mgr.dump_logs());
@@ -4245,10 +4111,6 @@ impl AetherApp {
                     self.recovery_banner = None;
                 }
                 PageAction::AccountRedeemCoupon => self.trigger_redeem_coupon(ctx),
-                PageAction::AccountGoExternalSub => {
-                    self.page = AppPage::Servers;
-                    self.import_open = true;
-                }
                 PageAction::AccountFetchConfig => self.trigger_fetch_auth_config(ctx),
                 PageAction::AccountSetWarp(enabled) => self.trigger_account_set_warp(ctx, enabled),
             }
@@ -4493,8 +4355,12 @@ impl eframe::App for AetherApp {
                                 repair_msg: self.repair_msg.as_deref(),
                                 app_version: app_version(),
                                 update_info: self.update_info.as_ref(),
+                                checking_update: self.checking_update,
                                 updating: self.updating,
                                 update_status: update_msg,
+                                update_error: self.update_error.as_deref(),
+                                update_checked_at: self.update_checked_at.as_deref(),
+                                update_progress: self.update_progress.snapshot(),
                             },
                             &pal,
                             t,
@@ -4571,6 +4437,7 @@ impl eframe::App for AetherApp {
             || self.pinging_all
             || self.diag_running
             || self.repairing_net
+            || self.checking_update
             || self.updating
             || self.coupon_busy
             || self.auth_busy
@@ -4736,14 +4603,6 @@ fn format_speed_limit(info: &SubInfo, t: &crate::i18n::Strings) -> (String, bool
         }
     } else {
         (t.pkg_speed_unlimited.to_string(), false)
-    }
-}
-
-fn format_quota_reset(info: &SubInfo, t: &crate::i18n::Strings) -> Option<&'static str> {
-    match info.quota_reset.trim().to_ascii_lowercase().as_str() {
-        "daily" => Some(t.pkg_reset_daily),
-        "monthly" => Some(t.pkg_reset_monthly),
-        _ => None,
     }
 }
 

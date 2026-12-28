@@ -146,6 +146,33 @@ button { cursor: pointer; border: none; background: transparent; }
 .sidebar-footer {
   margin-top: auto; display: flex; flex-direction: column; gap: 8px;
 }
+.sidebar-update {
+  width: 100%; height: 30px; padding: 0 10px; border-radius: 8px;
+  background: color-mix(in srgb, var(--accent) 14%, var(--well));
+  border: 1px solid color-mix(in srgb, var(--accent) 45%, transparent);
+  color: var(--accent); font-size: 10.6px; font-weight: 600;
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.sidebar-update:hover { filter: brightness(1.08); }
+.sidebar-signin {
+  display: flex; align-items: center; gap: 8px;
+  height: 34px; padding: 0 11px; border-radius: 9px;
+  background: var(--well); border: 1px solid var(--border);
+  font-size: 11px; font-weight: 600; color: var(--sub); text-align: left;
+}
+.sidebar-signin:hover { border-color: var(--accent); color: var(--text); }
+.signin-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--warn); flex-shrink: 0; }
+.upd-notes {
+  margin-top: 8px; padding: 9px 11px; border-radius: 8px;
+  background: var(--inset-bg); border: 1px solid var(--border);
+  font-size: 11.2px; color: var(--sub); white-space: pre-wrap; line-height: 1.45;
+  max-height: 120px; overflow-y: auto;
+}
+.upd-err {
+  margin-bottom: 8px; padding: 8px 11px; border-radius: 8px;
+  background: var(--err-bg); border: 1px solid var(--err-border); border-left: 3px solid var(--err);
+  font-size: 11.2px; color: var(--err);
+}
 .sidebar-quota {
   display: flex; flex-direction: column; gap: 4px; text-align: left;
   padding: 8px 10px; border-radius: 10px;

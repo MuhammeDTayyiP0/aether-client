@@ -28,7 +28,7 @@ const copy = {
     authRegisterBtn: "Hesap Oluştur",
     authRecoverBtn: "Şifreyi Sıfırla & Giriş Yap",
     authBusy: "İşleniyor…",
-    authExtLink: "Harici abonelik linki veya profil ekle",
+    acctNotSignedIn: "Giriş yapılmadı",
     authModeInvite: "Davet modu etkin — hesap oluşturmak için aktivasyon kodu (AETH-XXXX-XXXX) gerekir.",
     authModeOpen: "Açık kayıt etkin — yeni hesaplar otomatik deneme paketiyle başlar (kupon isteğe bağlı).",
     authModeClosed: "Yeni hesap kaydı şu anda kapalı. Yalnızca yönetici hesaplarıyla giriş yapılabilir.",
@@ -81,16 +81,16 @@ const copy = {
     diagTitle: "Tanılama",
     diagSub: "Bağlantı, DNS/IPv6 sızıntı testi ve canlı loglar",
     refresh: "Yenile",
-    addBtn: "+ Ekle",
+    addBtn: "+ Özel düğüm",
     fetching: "güncelleniyor…",
-    importLabel: "Abonelik kodu veya profil linki",
-    importPlaceholder: "Abonelik kodu, AETH-XXXX-XXXX kupon, https://…/sub/… veya vless:// / trojan:// / vmess://",
+    importLabel: "Özel düğüm linki (vless / trojan / vmess / ss)",
+    importPlaceholder: "vless://, trojan://, vmess:// veya ss:// — Aether hesabınız için Hesabım sekmesini kullanın",
     importAction: "İçe Aktar",
     cancelBtn: "İptal",
-    clearSub: "Aboneliği Kaldır",
+    clearSub: "Eski aboneliği kaldır",
     clearSubConfirm: "Emin misin? Tekrar tıkla",
-    empty: "Henüz düğüm yok. Başlamak için abonelik kodunuzu veya profil linkinizi ekleyin.",
-    emptyCta: "Abonelik Kodu Gir",
+    empty: "Henüz sunucu yok. Başlamak için Aether hesabınıza giriş yapın.",
+    emptyCta: "Aether Hesabına Giriş Yap",
     noMatch: "Aramayla eşleşen düğüm bulunamadı.",
     searchHint: "Düğüm ara…",
     pingAll: "Ping testi",
@@ -155,7 +155,19 @@ const copy = {
     secTunnel: "Tünel ve ağ",
     secRouting: "Yönlendirme",
     secDns: "DNS ve gizlilik",
+    secUpdate: "Güncelleme ve hakkında",
     secRecovery: "Acil kurtarma",
+    updateChecking: "Güncellemeler kontrol ediliyor…",
+    updateLatestOk: "Güncel sürüm kullanılıyor",
+    updateOpenPage: "Sürüm sayfası",
+    updateDownloadBtn: "İndir ve güncelle",
+    updateCheckNow: "Güncellemeleri kontrol et",
+    updateRetry: "Tekrar dene",
+    updateLastCheck: "Son kontrol",
+    updateFoundBadge: "Yeni sürüm",
+    updateOkBadge: "Güncel",
+    updateErrBadge: "Kontrol hatası",
+    updateSidebarNew: "Yeni sürüm",
     langLabel: "Dil",
     themeLabel: "Tema",
     themeDark: "Koyu",
@@ -229,7 +241,7 @@ const copy = {
     authRegisterBtn: "Create Account",
     authRecoverBtn: "Reset Password & Sign In",
     authBusy: "Working…",
-    authExtLink: "Add external subscription link or node URI",
+    acctNotSignedIn: "Not signed in",
     authModeInvite: "Invite-only mode — an activation coupon (AETH-XXXX-XXXX) is required to register.",
     authModeOpen: "Open registration — new accounts start with a trial plan automatically (coupon optional).",
     authModeClosed: "Registration is currently closed. Sign in with an existing account.",
@@ -282,16 +294,16 @@ const copy = {
     diagTitle: "Diagnostics",
     diagSub: "Connection test, DNS/IPv6 leak check & live logs",
     refresh: "Refresh",
-    addBtn: "+ Add",
+    addBtn: "+ Custom node",
     fetching: "updating…",
-    importLabel: "Subscription code or profile links",
-    importPlaceholder: "Subscription code, AETH-XXXX-XXXX coupon, https://…/sub/… or vless:// / trojan:// / vmess://",
+    importLabel: "Custom node URI (vless / trojan / vmess / ss)",
+    importPlaceholder: "vless://, trojan://, vmess:// or ss:// — use the Account tab for your Aether account",
     importAction: "Import",
     cancelBtn: "Cancel",
-    clearSub: "Unlink Subscription",
+    clearSub: "Unlink legacy sub",
     clearSubConfirm: "Sure? Click again",
-    empty: "No nodes yet. Add your subscription code or profile link to begin.",
-    emptyCta: "Enter Subscription Code",
+    empty: "No servers yet. Sign in to your Aether account to get started.",
+    emptyCta: "Sign in to Aether Account",
     noMatch: "No nodes match your search.",
     searchHint: "Search nodes…",
     pingAll: "Ping all",
@@ -356,7 +368,19 @@ const copy = {
     secTunnel: "Tunnel & network",
     secRouting: "Routing",
     secDns: "DNS & privacy",
+    secUpdate: "Updates & about",
     secRecovery: "Network recovery",
+    updateChecking: "Checking for updates…",
+    updateLatestOk: "You're on the latest version",
+    updateOpenPage: "Release page",
+    updateDownloadBtn: "Download update",
+    updateCheckNow: "Check for updates",
+    updateRetry: "Try again",
+    updateLastCheck: "Last checked",
+    updateFoundBadge: "Update available",
+    updateOkBadge: "Up to date",
+    updateErrBadge: "Check failed",
+    updateSidebarNew: "New version",
     langLabel: "Language",
     themeLabel: "Theme",
     themeDark: "Dark",
@@ -464,6 +488,13 @@ let mitmExpanded = false;
 let ipCopied = false;
 let toggleSeq = 0;
 let confirmClearAt = 0;
+let appVersionStr = "";
+let initialRouted = false;
+let updateInfo = null;
+let updateReleaseUrl = "";
+let checkingUpdate = false;
+let updateError = "";
+let updateCheckedAt = "";
 
 let nodeSearch = "";
 let serverFilter = "all";
@@ -665,7 +696,7 @@ function renderQuota(T) {
     if (alertBanner) alertBanner.hidden = true;
     return;
   }
-  strip.hidden = !subscription;
+  strip.hidden = Boolean(auth) || !subscription;
   if ($("couponBtn") && !$("couponBtn").disabled) $("couponBtn").textContent = T.couponBtn;
   if (!subInfo) {
     sq.hidden = true;
@@ -772,8 +803,12 @@ function renderServers(T) {
   if (!profiles.length) {
     const empty = document.createElement("div");
     empty.className = "empty-state";
-    empty.innerHTML = `<p>${T.empty}</p><button type="button" class="btn-accent-sm">${T.emptyCta}</button>`;
+    empty.innerHTML = `<p>${T.empty}</p><button type="button" class="btn-accent-sm">${auth ? T.addBtn : T.emptyCta}</button>`;
     empty.querySelector("button").addEventListener("click", () => {
+      if (!auth) {
+        setPage("account");
+        return;
+      }
       $("manual").hidden = false;
       $("paste").focus();
     });
@@ -1078,7 +1113,6 @@ function paintAccount(T) {
     $("authServerToggleBtn").textContent = T.authServerToggle;
     $("authTogglePwBtn").textContent = authShowPw ? T.authHidePw : T.authShowPw;
     $("authPassIn").type = authShowPw ? "text" : "password";
-    $("authGoExternalBtn").textContent = T.authExtLink;
     $("authSubmitBtn").disabled = authBusy || regClosed;
     $("authSubmitBtn").textContent = authBusy
       ? T.authBusy
@@ -1278,6 +1312,88 @@ async function loadAccountMe() {
   } catch { /* sessiz */ }
 }
 
+async function runCheckUpdate() {
+  if (checkingUpdate) return;
+  checkingUpdate = true;
+  updateError = "";
+  paint();
+  try {
+    const res = await window.aether.checkUpdate();
+    if (res && res.current) appVersionStr = res.current;
+    if (res && res.releaseUrl) updateReleaseUrl = res.releaseUrl;
+    if (res && res.ok) {
+      updateInfo = res.update || null;
+      updateError = "";
+    } else {
+      updateInfo = null;
+      updateError = (res && res.error) || "Güncelleme sunucusuna ulaşılamadı";
+    }
+    updateCheckedAt = new Date().toLocaleTimeString(locale === "en" ? "en-GB" : "tr-TR", {
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  } catch (e) {
+    updateInfo = null;
+    updateError = String((e && e.message) || e).replace(/^Error invoking remote method '[^']+': (Error: )?/, "");
+  } finally {
+    checkingUpdate = false;
+    paint();
+  }
+}
+
+function paintUpdate(T) {
+  const sbBtn = $("sidebarUpdateBtn");
+  if (sbBtn) {
+    sbBtn.hidden = !updateInfo;
+    if (updateInfo) sbBtn.textContent = `${T.updateSidebarNew} · v${updateInfo.latest}`;
+  }
+
+  $("secUpdate").textContent = T.secUpdate;
+  $("updVerBadge").textContent = appVersionStr ? `v${appVersionStr}` : "";
+
+  const pill = $("updStatePill");
+  if (checkingUpdate) {
+    pill.textContent = T.updateChecking;
+    pill.className = "acct-status-pill warn";
+  } else if (updateInfo) {
+    pill.textContent = T.updateFoundBadge;
+    pill.className = "acct-status-pill";
+  } else if (updateError) {
+    pill.textContent = T.updateErrBadge;
+    pill.className = "acct-status-pill err";
+  } else {
+    pill.textContent = T.updateOkBadge;
+    pill.className = "acct-status-pill";
+  }
+
+  $("updNewWrap").hidden = !updateInfo;
+  $("updIdleWrap").hidden = Boolean(updateInfo);
+
+  if (updateInfo) {
+    $("updVerDiff").textContent = `v${updateInfo.current || appVersionStr} → v${updateInfo.latest}`;
+    const hasAsset = Boolean(updateInfo.assetName);
+    $("updAssetBadge").hidden = !hasAsset;
+    if (hasAsset) $("updAssetBadge").textContent = updateInfo.assetName;
+    const notes = String(updateInfo.notes || "").trim();
+    $("updNotesBox").hidden = !notes;
+    $("updNotesBox").textContent = notes;
+    $("updDownloadBtn").textContent = T.updateDownloadBtn;
+    $("updReleaseBtn").textContent = T.updateOpenPage;
+  } else {
+    $("updErrBox").hidden = !updateError;
+    $("updErrBox").textContent = updateError;
+    $("updStatusText").hidden = Boolean(updateError);
+    $("updStatusText").textContent = checkingUpdate
+      ? T.updateChecking
+      : (updateCheckedAt ? `${T.updateLatestOk} · ${T.updateLastCheck}: ${updateCheckedAt}` : T.updateLatestOk);
+    $("updCheckBtn").disabled = checkingUpdate;
+    $("updCheckBtn").textContent = checkingUpdate
+      ? T.updateChecking
+      : (updateError ? T.updateRetry : T.updateCheckNow);
+    $("updOpenPageBtn").textContent = T.updateOpenPage;
+  }
+}
+
 function paintTraffic() {
   if (page !== "connect") return;
   $("downSpeed").textContent = fmtSpeed(downBps);
@@ -1304,6 +1420,8 @@ function paint() {
   $("navSettings").textContent = T.navSettings;
   $("navDiagnostics").textContent = T.navDiagnostics;
   $("accountSignedDot").hidden = !auth;
+  $("sidebarSigninBtn").hidden = Boolean(auth || subscription);
+  $("sidebarSigninTxt").textContent = T.acctNotSignedIn;
   $("serverCount").textContent = String(profiles.length);
   $("serverCount").hidden = profiles.length === 0;
   $("sidebarStatusTxt").textContent = busy ? T.busy : (running ? T.protected : T.unprotected);
@@ -1438,6 +1556,7 @@ function paint() {
   if (page === "servers") renderServers(T);
   if (page === "account") paintAccount(T);
   paintSettings(T);
+  paintUpdate(T);
 
   // Page 4: Diagnostics
   $("diagTitle").textContent = T.diagTitle;
@@ -1579,7 +1698,12 @@ async function refresh() {
   else if (!selectedId && profiles[0]) selectedId = profiles[0].id;
   applyState(s);
   if (s.platform) document.documentElement.dataset.os = s.platform;
-  $("versionTag").textContent = s.version ? `v${s.version}` : "";
+  if (s.version) appVersionStr = s.version;
+  $("versionTag").textContent = appVersionStr ? `v${appVersionStr}` : "";
+  if (!initialRouted) {
+    initialRouted = true;
+    if (!auth && !profiles.length) setPage("account");
+  }
   paint();
 }
 
@@ -1660,6 +1784,19 @@ $("ipBadge").addEventListener("click", async () => {
   setTimeout(() => { ipCopied = false; $("ipValue").textContent = exitIp || "—"; }, 1300);
 });
 $("sidebarQuota").addEventListener("click", () => setPage(auth ? "account" : "servers"));
+$("sidebarSigninBtn").addEventListener("click", () => setPage("account"));
+$("sidebarUpdateBtn").addEventListener("click", () => setPage("settings"));
+$("updCheckBtn").addEventListener("click", () => runCheckUpdate());
+$("updDownloadBtn").addEventListener("click", () => {
+  const url = (updateInfo && (updateInfo.downloadUrl || updateInfo.releaseUrl)) || updateReleaseUrl;
+  window.aether.openReleasePage(url);
+});
+$("updReleaseBtn").addEventListener("click", () => {
+  window.aether.openReleasePage((updateInfo && updateInfo.releaseUrl) || updateReleaseUrl);
+});
+$("updOpenPageBtn").addEventListener("click", () => {
+  window.aether.openReleasePage((updateInfo && updateInfo.releaseUrl) || updateReleaseUrl);
+});
 
 // Banners
 $("releaseKsBtn").addEventListener("click", async () => {
@@ -1691,8 +1828,18 @@ $("manualToggle").addEventListener("click", () => {
 $("cancelImport").addEventListener("click", () => { $("manual").hidden = true; });
 $("add").addEventListener("click", async () => {
   showErr(null);
+  const raw = ($("paste").value || "").trim();
+  if (!auth && /^AETH-[A-Z0-9]{4}-[A-Z0-9]{4}$/i.test(raw)) {
+    $("paste").value = "";
+    $("manual").hidden = true;
+    authTab = "register";
+    $("authCouponIn").value = raw.toUpperCase();
+    setPage("account");
+    showAcctMsg("Kupon kodu kayıt formuna aktarıldı — kullanıcı adı ve şifre belirleyerek hesabınızı oluşturun.", true);
+    return;
+  }
   try {
-    profiles = await window.aether.addProfile($("paste").value);
+    profiles = await window.aether.addProfile(raw);
     $("paste").value = "";
     $("manual").hidden = true;
     await refresh();
@@ -1911,11 +2058,6 @@ $("authServerToggleBtn").addEventListener("click", () => {
   $("authServerWrap").hidden = !$("authServerWrap").hidden;
 });
 $("authRefreshCfgBtn").addEventListener("click", () => loadAuthConfig());
-$("authGoExternalBtn").addEventListener("click", () => {
-  setPage("servers");
-  $("manual").hidden = false;
-  $("paste").focus();
-});
 $("acctAuthForm").addEventListener("submit", async (e) => {
   e.preventDefault();
   if (authBusy) return;
@@ -1955,6 +2097,7 @@ $("acctAuthForm").addEventListener("submit", async (e) => {
       $("authCouponIn").value = "";
       $("authRecIn").value = "";
       await refresh();
+      if (auth && !recoveryBanner) setPage("connect");
     }
   } catch (err) {
     showAcctMsg(err.message || String(err), false);
@@ -2136,3 +2279,4 @@ setInterval(() => {
 }, 1500);
 
 refresh();
+runCheckUpdate();

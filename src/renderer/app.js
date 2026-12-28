@@ -55,6 +55,14 @@ const copy = {
     acctStQuota: "Kota Doldu",
     acctStExpired: "Süresi Doldu",
     acctStSuspended: "Askıda",
+    warpTitle: "Cloudflare WARP çıkışı",
+    warpLbl: "Bu hesap için WARP kullan",
+    warpDescOn: "Trafiğiniz sunucunun WARP hattından çıkıyor. Doğrudan VPS IP'sine geçmek için kapatın.",
+    warpDescOff: "Bu hesap için kapalı — trafiğiniz doğrudan VPS IP'sinden çıkıyor.",
+    warpDescUnavail: "Cloudflare WARP şu anda sunucu genelinde kapalı.",
+    warpPillOn: "WARP: Açık",
+    warpPillOff: "WARP: Kapalı",
+    warpPillBusy: "WARP…",
     go: "Bağlan",
     busy: "Bağlanıyor…",
     up: "Bağlandı",
@@ -248,6 +256,14 @@ const copy = {
     acctStQuota: "Quota Full",
     acctStExpired: "Expired",
     acctStSuspended: "Suspended",
+    warpTitle: "Cloudflare WARP exit",
+    warpLbl: "Use WARP for this account",
+    warpDescOn: "Traffic routes via the server's WARP exit. Turn off for direct VPS IP.",
+    warpDescOff: "Off for this account — traffic exits directly through the VPS IP.",
+    warpDescUnavail: "Cloudflare WARP is currently disabled on the server.",
+    warpPillOn: "WARP: On",
+    warpPillOff: "WARP: Off",
+    warpPillBusy: "WARP…",
     go: "Connect",
     busy: "Connecting…",
     up: "Connected",
@@ -439,6 +455,7 @@ let authSessions = [];
 let authTab = "login";
 let authShowPw = false;
 let authBusy = false;
+let warpBusy = false;
 let recoveryBanner = "";
 let subInfo = null;
 let remoteAt = null;
@@ -1134,6 +1151,33 @@ function paintAccount(T) {
 
   $("acctCouponTitle").textContent = T.acctCouponTitle;
   $("acctCouponBtn").textContent = T.couponBtn;
+
+  const warpAvail = Boolean(
+    (info.serverWarpMode && info.serverWarpMode !== "off")
+    || (info.warpMode && info.warpMode !== "off"),
+  );
+  const warpUserOn = info.warpEnabled !== false;
+  const warpEffOn = warpAvail && warpUserOn;
+  $("acctWarpTitle").textContent = T.warpTitle;
+  $("acctWarpLbl").textContent = T.warpLbl;
+  $("acctWarpToggle").checked = warpUserOn;
+  $("acctWarpToggle").disabled = !warpAvail || warpBusy;
+  if (!warpAvail) {
+    $("acctWarpBadge").textContent = T.warpPillOff;
+    $("acctWarpBadge").className = "acct-status-pill warn";
+    $("acctWarpDesc").textContent = T.warpDescUnavail;
+  } else if (warpBusy) {
+    $("acctWarpBadge").textContent = T.warpPillBusy;
+    $("acctWarpBadge").className = "acct-status-pill warn";
+  } else if (warpEffOn) {
+    $("acctWarpBadge").textContent = T.warpPillOn;
+    $("acctWarpBadge").className = "acct-status-pill";
+    $("acctWarpDesc").textContent = T.warpDescOn;
+  } else {
+    $("acctWarpBadge").textContent = T.warpPillOff;
+    $("acctWarpBadge").className = "acct-status-pill warn";
+    $("acctWarpDesc").textContent = T.warpDescOff;
+  }
   $("acctSessionsTitle").textContent = `${T.acctSessionsTitle} (${authSessions.length})`;
   $("acctLogoutOthersBtn").textContent = T.acctLogoutOthers;
   $("acctLogoutOthersBtn").hidden = !authSessions.some((s) => !s.current);
@@ -1333,6 +1377,26 @@ function paint() {
   $("setupTunBtn").textContent = T.setupTun;
   $("launchBrowserBtn").hidden = !(!tunMode && running);
   $("launchBrowserBtn").textContent = T.browser;
+
+  const cwAvail = Boolean(
+    auth && subInfo && (
+      (subInfo.serverWarpMode && subInfo.serverWarpMode !== "off")
+      || (subInfo.warpMode && subInfo.warpMode !== "off")
+    ),
+  );
+  const cwBtn = $("connectWarpBtn");
+  if (cwBtn) {
+    cwBtn.hidden = !cwAvail;
+    if (cwAvail) {
+      const cwOn = subInfo.warpEnabled !== false;
+      cwBtn.classList.toggle("on", cwOn);
+      cwBtn.setAttribute("aria-pressed", String(cwOn));
+      cwBtn.disabled = warpBusy;
+      $("connectWarpLabel").textContent = warpBusy
+        ? T.warpPillBusy
+        : (cwOn ? T.warpPillOn : T.warpPillOff);
+    }
+  }
 
   // Connected telemetry (ONLY visible while running!)
   $("telemetryCard").hidden = !running;
@@ -1547,6 +1611,38 @@ $("modeProxy").addEventListener("click", async () => {
   if (running) { busy = true; paint(); }
   try { applyState(await window.aether.setTun(false)); } catch (e) { showErr(e.message); }
   finally { busy = false; paint(); }
+});
+async function toggleUserWarp(nextEnabled) {
+  if (warpBusy || !auth) return;
+  warpBusy = true;
+  if (subInfo) subInfo.warpEnabled = Boolean(nextEnabled);
+  paint();
+  try {
+    const res = await window.aether.accountSetWarp(Boolean(nextEnabled));
+    if (res) {
+      if (res.auth) auth = res.auth;
+      if (res.subInfo) subInfo = res.subInfo;
+      if (Array.isArray(res.sessions)) authSessions = res.sessions;
+    }
+    showAcctMsg(
+      nextEnabled ? "Cloudflare WARP açıldı." : "Cloudflare WARP kapatıldı (direkt VPS çıkışı).",
+      true,
+    );
+  } catch (e) {
+    if (subInfo) subInfo.warpEnabled = !nextEnabled;
+    showAcctMsg(e.message || String(e), false);
+    if (page === "connect") showErr(e.message || String(e));
+  } finally {
+    warpBusy = false;
+    paint();
+  }
+}
+$("connectWarpBtn").addEventListener("click", () => {
+  const cur = subInfo ? subInfo.warpEnabled !== false : true;
+  toggleUserWarp(!cur);
+});
+$("acctWarpToggle").addEventListener("change", (e) => {
+  toggleUserWarp(e.target.checked);
 });
 $("setupTunBtn").addEventListener("click", async () => {
   try { applyState(await window.aether.installTunService()); } catch (e) { showErr(e.message); }

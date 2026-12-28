@@ -1188,6 +1188,55 @@ impl CoreManager {
         }
     }
 
+    pub async fn account_set_warp(&self, enabled: bool) -> Result<AccountMePayload, String> {
+        let st = load_store();
+        let auth = st
+            .auth
+            .clone()
+            .ok_or_else(|| "Aktif hesap oturumu yok.".to_string())?;
+        let dev = Self::build_device_headers(&st);
+        let (uplink, running) = self.resolve_net_context().await;
+        let body = serde_json::json!({ "enabled": enabled }).to_string();
+        match account_api_request(
+            "POST",
+            &auth.server,
+            "/api/account/warp",
+            &auth.access_token,
+            Some(&body),
+            &st.mirrors,
+            &dev,
+            uplink.as_ref(),
+            running,
+            app_version(),
+        )
+        .await
+        {
+            Ok(resp) => {
+                let payload = parse_account_me_payload(&auth.server, &auth.access_token, &resp);
+                let sess_clone = payload.session.clone();
+                let info_clone = payload.sub_info.clone();
+                let _ = update_store(|fresh| {
+                    if fresh.auth.is_some() {
+                        fresh.auth = Some(sess_clone);
+                    }
+                    if !info_clone.mirrors.is_empty() {
+                        fresh.mirrors = info_clone.mirrors.clone();
+                    }
+                    fresh.sub_info = Some(info_clone);
+                });
+                Ok(payload)
+            }
+            Err((401, msg)) => {
+                let _ = update_store(|fresh| {
+                    fresh.auth = None;
+                });
+                self.emit(AppEvent::AccountExpired);
+                Err(msg)
+            }
+            Err((_, msg)) => Err(msg),
+        }
+    }
+
     pub async fn account_logout(&self) -> Result<Vec<Profile>, String> {
         let st = load_store();
         if let Some(auth) = st.auth.clone() {

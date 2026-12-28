@@ -198,14 +198,18 @@
 
             <button type="button" class="empty-cta" id="emptyHeroCta" hidden>Abonelik Kodu Gir</button>
 
-            <!-- Tunnel Mode Switch + Contextual Action -->
+            <!-- Tunnel Mode Switch + Quick WARP Toggle + Contextual Action -->
             <div class="mode-row">
               <div class="mode-switch" id="modeSwitch" data-active="proxy" role="group" aria-label="Tünel Modu">
                 <button type="button" class="mode-btn" id="modeTun" aria-pressed="false">Tam VPN (TUN)</button>
                 <button type="button" class="mode-btn" id="modeProxy" aria-pressed="true">Sistem Proxy</button>
               </div>
+              <button type="button" class="warp-quick-btn" id="connectWarpBtn" hidden aria-pressed="true">
+                <span class="warp-dot" aria-hidden="true"></span>
+                <span id="connectWarpLabel">WARP: Açık</span>
+              </button>
               <button type="button" class="btn-soft-md" id="setupTunBtn" hidden>Şifresiz TUN Kur</button>
-              <button type="button" class="btn-outline-md" id="launchBrowserBtn" hidden>↗ İzole Tarayıcıyı Aç</button>
+              <button type="button" class="btn-outline-md" id="launchBrowserBtn" hidden>İzole tarayıcıyı aç</button>
             </div>
 
             <!-- Connected Telemetry Card (HIDDEN when disconnected!) -->
@@ -467,6 +471,21 @@
                     <span class="acct-metric-v mono" id="acctDevicesVal">—</span>
                   </div>
                 </div>
+              </div>
+
+              <!-- 1b. Cloudflare WARP Per-Account Toggle Card -->
+              <div class="settings-card" id="acctWarpCard">
+                <div class="acct-head">
+                  <h2 class="card-sec" id="acctWarpTitle" style="margin-bottom:0">Cloudflare WARP çıkışı</h2>
+                  <span class="acct-status-pill" id="acctWarpBadge">WARP: Açık</span>
+                </div>
+                <label class="set-row toggle-row mt-8">
+                  <span class="set-copy">
+                    <span class="set-lbl" id="acctWarpLbl">Bu hesap için WARP kullan</span>
+                    <span class="set-desc" id="acctWarpDesc">Trafiğiniz sunucunun WARP hattından çıkıyor. Doğrudan VPS IP'sine geçmek için kapatın.</span>
+                  </span>
+                  <input type="checkbox" class="toggle-input" id="acctWarpToggle" checked />
+                </label>
               </div>
 
               <!-- 2. Coupon Card -->

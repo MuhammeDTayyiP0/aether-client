@@ -79,6 +79,7 @@ enum UiResult {
     AccountSessionsDone(Result<Vec<SessionItem>, String>),
     AccountPasswordDone(Result<Vec<SessionItem>, String>),
     AccountRotateMobileDone(Result<String, String>),
+    AccountWarpDone(Result<AccountMePayload, String>),
 }
 
 pub struct AetherApp {
@@ -159,6 +160,7 @@ pub struct AetherApp {
     pw_new: String,
     pw_revoke_others: bool,
     pw_busy: bool,
+    warp_busy: bool,
 
     // Navigation & UI state
     page: AppPage,
@@ -428,6 +430,7 @@ impl AetherApp {
             pw_new: String::new(),
             pw_revoke_others: true,
             pw_busy: false,
+            warp_busy: false,
             page: AppPage::Connect,
             server_filter: ServerFilter::All,
             focus_server_search: false,
@@ -1024,6 +1027,24 @@ impl AetherApp {
             let _ = mgr.pull_subscription().await.map(|v| mgr.emit(AppEvent::Vlist(v)));
             let res = mgr.account_refresh_me().await;
             let _ = tx.send(UiResult::AccountMeDone(res));
+            c.request_repaint();
+        });
+    }
+
+    fn trigger_account_set_warp(&mut self, ctx: &egui::Context, enabled: bool) {
+        if self.warp_busy || self.auth.is_none() {
+            return;
+        }
+        self.warp_busy = true;
+        if let Some(ref mut info) = self.sub_info {
+            info.warp_enabled = enabled;
+        }
+        let mgr = self.mgr.clone();
+        let tx = self.res_tx.clone();
+        let c = ctx.clone();
+        self.rt.spawn(async move {
+            let res = mgr.account_set_warp(enabled).await;
+            let _ = tx.send(UiResult::AccountWarpDone(res));
             c.request_repaint();
         });
     }
@@ -1879,6 +1900,31 @@ impl AetherApp {
                             if self.page == AppPage::Account {
                                 self.auth_feedback =
                                     Some((e, false, Instant::now() + Duration::from_secs(5)));
+                            }
+                        }
+                    }
+                }
+                UiResult::AccountWarpDone(res) => {
+                    self.warp_busy = false;
+                    match res {
+                        Ok(me) => {
+                            let enabled = me.sub_info.warp_enabled;
+                            self.auth = Some(me.session);
+                            self.auth_sessions = me.sessions;
+                            self.sub_info = Some(me.sub_info);
+                            let msg = if enabled {
+                                "Cloudflare WARP açıldı."
+                            } else {
+                                "Cloudflare WARP kapatıldı (direkt VPS çıkışı)."
+                            };
+                            self.auth_feedback =
+                                Some((msg.into(), true, Instant::now() + Duration::from_secs(4)));
+                        }
+                        Err(e) => {
+                            self.auth_feedback =
+                                Some((e.clone(), false, Instant::now() + Duration::from_secs(6)));
+                            if self.page == AppPage::Connect {
+                                self.set_error(&e);
                             }
                         }
                     }
@@ -3058,10 +3104,19 @@ impl AetherApp {
         }
         y += card_h + 16.0;
 
-        // 4. Compact Tunnel Mode Switch + Contextual Assistant Button (centered row)
+        // 4. Compact Tunnel Mode Switch + Contextual Assistant Button + Quick WARP Toggle
         let sw_w = 244.0;
         let show_install = self.can_install_tun_service && !self.tun_passwordless;
         let show_browser = !self.tun_mode && self.running;
+        let show_warp = self.auth.is_some()
+            && self
+                .sub_info
+                .as_ref()
+                .map(|i| {
+                    (!i.server_warp_mode.is_empty() && i.server_warp_mode != "off")
+                        || (!i.warp_mode.is_empty() && i.warp_mode != "off")
+                })
+                .unwrap_or(false);
         let extra_btn_w = if show_install {
             162.0
         } else if show_browser {
@@ -3069,7 +3124,10 @@ impl AetherApp {
         } else {
             0.0
         };
-        let row_total_w = sw_w + if extra_btn_w > 0.0 { 10.0 + extra_btn_w } else { 0.0 };
+        let warp_btn_w = if show_warp { 114.0 } else { 0.0 };
+        let row_total_w = sw_w
+            + if warp_btn_w > 0.0 { 10.0 + warp_btn_w } else { 0.0 }
+            + if extra_btn_w > 0.0 { 10.0 + extra_btn_w } else { 0.0 };
         let row_x = cx - row_total_w * 0.5;
         let row_h = 34.0;
 
@@ -3120,9 +3178,62 @@ impl AetherApp {
             self.trigger_set_tun(&c, false);
         }
 
+        let mut next_x = sw_rect.right() + 10.0;
+
+        if show_warp {
+            let warp_on = self
+                .sub_info
+                .as_ref()
+                .map(|i| i.warp_enabled)
+                .unwrap_or(true);
+            let w_rect = Rect::from_min_size(Pos2::new(next_x, y), Vec2::new(warp_btn_w, row_h));
+            let w_resp = ui.interact(w_rect, Id::new("connect_warp_toggle"), Sense::click());
+            if w_resp.hovered() && !self.warp_busy {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            {
+                let p = ui.painter();
+                let bd = if warp_on {
+                    with_alpha(pal.ok, if w_resp.hovered() { 185 } else { 115 })
+                } else if w_resp.hovered() {
+                    pal.border_strong
+                } else {
+                    pal.border
+                };
+                paint_pillow(p, w_rect, 11.0, pal, Some(bd));
+                let dot_col = if self.warp_busy {
+                    pal.warn
+                } else if warp_on {
+                    pal.ok
+                } else {
+                    pal.muted
+                };
+                p.circle_filled(Pos2::new(w_rect.left() + 14.0, w_rect.center().y), 3.3, dot_col);
+                let lbl = if self.warp_busy {
+                    t.warp_pill_busy
+                } else if warp_on {
+                    t.warp_pill_on
+                } else {
+                    t.warp_pill_off
+                };
+                let fg = if warp_on { pal.text } else { pal.sub };
+                let g = layout_single_line_ellipsis(p, lbl, font_semi(11.2), fg, warp_btn_w - 28.0);
+                p.galley(
+                    Pos2::new(w_rect.left() + 24.0, w_rect.center().y - g.size().y * 0.5),
+                    g,
+                    fg,
+                );
+            }
+            if w_resp.clicked() && !self.warp_busy {
+                let c = ui.ctx().clone();
+                self.trigger_account_set_warp(&c, !warp_on);
+            }
+            next_x = w_rect.right() + 10.0;
+        }
+
         if show_install {
             let lbl = if self.installing_tun { t.setup_tun_busy } else { t.setup_tun };
-            let r_btn = Rect::from_min_size(Pos2::new(sw_rect.right() + 10.0, y), Vec2::new(extra_btn_w, row_h));
+            let r_btn = Rect::from_min_size(Pos2::new(next_x, y), Vec2::new(extra_btn_w, row_h));
             let resp = ui.interact(r_btn, Id::new("connect_setup_tun"), Sense::click());
             if resp.hovered() && !self.installing_tun {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -3141,7 +3252,7 @@ impl AetherApp {
                 .as_ref()
                 .map(|(s, _)| s.as_str())
                 .unwrap_or(t.browser);
-            let r_btn = Rect::from_min_size(Pos2::new(sw_rect.right() + 10.0, y), Vec2::new(extra_btn_w, row_h));
+            let r_btn = Rect::from_min_size(Pos2::new(next_x, y), Vec2::new(extra_btn_w, row_h));
             let resp = ui.interact(r_btn, Id::new("connect_launch_browser"), Sense::click());
             if resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -4139,6 +4250,7 @@ impl AetherApp {
                     self.import_open = true;
                 }
                 PageAction::AccountFetchConfig => self.trigger_fetch_auth_config(ctx),
+                PageAction::AccountSetWarp(enabled) => self.trigger_account_set_warp(ctx, enabled),
             }
         }
     }
@@ -4337,6 +4449,7 @@ impl eframe::App for AetherApp {
                                 pw_new: &mut self.pw_new,
                                 pw_revoke_others: &mut self.pw_revoke_others,
                                 pw_busy: self.pw_busy,
+                                warp_busy: self.warp_busy,
                             },
                             &pal,
                             t,
@@ -4462,6 +4575,7 @@ impl eframe::App for AetherApp {
             || self.coupon_busy
             || self.auth_busy
             || self.pw_busy
+            || self.warp_busy
             || has_timed_feedback
         {
             ctx.request_repaint_after(Duration::from_millis(250));

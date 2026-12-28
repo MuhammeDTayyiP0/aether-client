@@ -708,6 +708,8 @@ pub fn extract_sub_info(headers: &HashMap<String, String>, body: &str) -> Option
             low.as_str(),
             "x-aether-speedlimit"
                 | "x-aether-warp"
+                | "x-aether-warp-server"
+                | "x-aether-warp-user"
                 | "x-aether-user"
                 | "x-aether-notice"
                 | "x-aether-status"
@@ -977,6 +979,16 @@ pub fn parse_account_json_sub_info(v: &serde_json::Value) -> SubInfo {
         speed_limit_mbps,
         warp_mode: a
             .get("warpMode")
+            .and_then(|x| x.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string(),
+        warp_enabled: a
+            .get("warpEnabled")
+            .and_then(|x| x.as_bool())
+            .unwrap_or(true),
+        server_warp_mode: a
+            .get("serverWarpMode")
             .and_then(|x| x.as_str())
             .unwrap_or("")
             .trim()

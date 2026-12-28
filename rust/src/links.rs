@@ -1247,6 +1247,20 @@ pub fn parse_aether_headers(headers: &HashMap<String, String>, info: &mut SubInf
                     info.warp_mode = m;
                 }
             }
+            "x-aether-warp-server" => {
+                let m = val.to_ascii_lowercase();
+                if matches!(m.as_str(), "off" | "domains" | "all" | "cloudflare") {
+                    info.server_warp_mode = m;
+                }
+            }
+            "x-aether-warp-user" => {
+                let m = val.to_ascii_lowercase();
+                if m == "off" || m == "false" || m == "0" {
+                    info.warp_enabled = false;
+                } else if m == "on" || m == "true" || m == "1" {
+                    info.warp_enabled = true;
+                }
+            }
             "x-aether-user" => {
                 if val.is_empty() {
                     info.user_name.clear();

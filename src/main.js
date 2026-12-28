@@ -1906,7 +1906,12 @@ function extractSubInfo(headers, body) {
   const spdHdr = Number(getHeaderCI(headers, "x-aether-speedlimit"));
   if (Number.isFinite(spdHdr) && spdHdr > 0) ensure().speedLimitMbps = Math.round(spdHdr);
   const warpHdr = getHeaderCI(headers, "x-aether-warp").trim().toLowerCase();
-  if (warpHdr === "domains" || warpHdr === "all" || warpHdr === "cloudflare") ensure().warpMode = warpHdr;
+  if (warpHdr === "off" || warpHdr === "domains" || warpHdr === "all" || warpHdr === "cloudflare") ensure().warpMode = warpHdr;
+  const warpSrvHdr = getHeaderCI(headers, "x-aether-warp-server").trim().toLowerCase();
+  if (warpSrvHdr === "off" || warpSrvHdr === "domains" || warpSrvHdr === "all" || warpSrvHdr === "cloudflare") ensure().serverWarpMode = warpSrvHdr;
+  const warpUsrHdr = getHeaderCI(headers, "x-aether-warp-user").trim().toLowerCase();
+  if (warpUsrHdr === "off" || warpUsrHdr === "false" || warpUsrHdr === "0") ensure().warpEnabled = false;
+  else if (warpUsrHdr === "on" || warpUsrHdr === "true" || warpUsrHdr === "1") ensure().warpEnabled = true;
   const userHdr = decodeHeaderB64(getHeaderCI(headers, "x-aether-user"));
   if (userHdr) ensure().userName = userHdr;
   const noticeHdr = decodeHeaderB64(getHeaderCI(headers, "x-aether-notice"));
@@ -1975,6 +1980,8 @@ function extractSubInfo(headers, body) {
     expire: Math.max(0, Number(info.expire) || 0),
     speedLimitMbps: Math.max(0, Number(info.speedLimitMbps) || 0),
     warpMode: info.warpMode || "",
+    warpEnabled: info.warpEnabled !== false,
+    serverWarpMode: info.serverWarpMode || "",
     userName: info.userName || "",
     notice: info.notice || "",
     status: info.status || "",
@@ -2000,6 +2007,8 @@ function accountJsonToSubInfo(a) {
     expire,
     speedLimitMbps: Math.max(0, Math.round(Number(a.speedLimitMbps) || 0)),
     warpMode: String(a.warpMode || "").trim().toLowerCase(),
+    warpEnabled: a.warpEnabled !== false,
+    serverWarpMode: String(a.serverWarpMode || "").trim().toLowerCase(),
     userName: String(a.name || a.username || "").trim(),
     notice: String(a.notice || "").trim(),
     status: String(a.status || "active").trim().toLowerCase(),
@@ -3998,6 +4007,21 @@ ipcMain.handle("account-rotate-mobile", async () => {
     }
   }
   return { subUrl };
+});
+ipcMain.handle("account-set-warp", async (_e, enabled) => {
+  const data = await accountApiCall("POST", "/api/account/warp", { enabled: Boolean(enabled) });
+  const store = loadStore();
+  const subInfo = accountJsonToSubInfo(data && data.account);
+  if (store.auth && subInfo) {
+    store.subInfo = subInfo;
+    if (subInfo.mirrors && subInfo.mirrors.length) store.mirrors = subInfo.mirrors;
+    saveStore(store);
+  }
+  return {
+    auth: publicAuth(store.auth),
+    subInfo: subInfo || store.subInfo,
+    sessions: Array.isArray(data && data.sessions) ? data.sessions : [],
+  };
 });
 
 ipcMain.handle("copy", (_e, text) => {

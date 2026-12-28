@@ -283,6 +283,14 @@ pub struct Strings {
     pub acct_status_quota: &'static str,
     pub acct_status_expired: &'static str,
     pub acct_status_suspended: &'static str,
+    pub warp_toggle_title: &'static str,
+    pub warp_toggle_lbl: &'static str,
+    pub warp_toggle_desc_on: &'static str,
+    pub warp_toggle_desc_off: &'static str,
+    pub warp_toggle_desc_unavail: &'static str,
+    pub warp_pill_on: &'static str,
+    pub warp_pill_off: &'static str,
+    pub warp_pill_busy: &'static str,
 }
 
 pub const TR: Strings = Strings {
@@ -545,6 +553,14 @@ pub const TR: Strings = Strings {
     acct_status_quota: "Kota Doldu",
     acct_status_expired: "Süresi Doldu",
     acct_status_suspended: "Askıda",
+    warp_toggle_title: "Cloudflare WARP çıkışı",
+    warp_toggle_lbl: "Bu hesap için WARP kullan",
+    warp_toggle_desc_on: "Trafiğiniz sunucunun WARP hattından çıkıyor. Doğrudan VPS IP'sine geçmek için kapatın.",
+    warp_toggle_desc_off: "Bu hesap için kapalı — trafiğiniz doğrudan VPS IP'sinden çıkıyor.",
+    warp_toggle_desc_unavail: "Cloudflare WARP şu anda sunucu genelinde kapalı.",
+    warp_pill_on: "WARP: Açık",
+    warp_pill_off: "WARP: Kapalı",
+    warp_pill_busy: "WARP…",
 };
 
 pub const EN: Strings = Strings {
@@ -807,6 +823,14 @@ pub const EN: Strings = Strings {
     acct_status_quota: "Quota Full",
     acct_status_expired: "Expired",
     acct_status_suspended: "Suspended",
+    warp_toggle_title: "Cloudflare WARP exit",
+    warp_toggle_lbl: "Use WARP for this account",
+    warp_toggle_desc_on: "Traffic routes via the server's WARP exit. Turn off for direct VPS IP.",
+    warp_toggle_desc_off: "Off for this account — traffic exits directly through the VPS IP.",
+    warp_toggle_desc_unavail: "Cloudflare WARP is currently disabled on the server.",
+    warp_pill_on: "WARP: On",
+    warp_pill_off: "WARP: Off",
+    warp_pill_busy: "WARP…",
 };
 
 pub fn strings(locale: &str) -> &'static Strings {

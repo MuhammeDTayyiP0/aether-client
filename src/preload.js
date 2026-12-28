@@ -28,6 +28,7 @@ contextBridge.exposeInMainWorld("aether", {
   accountRevokeSession: (id) => ipcRenderer.invoke("account-revoke-session", id),
   accountChangePassword: (payload) => ipcRenderer.invoke("account-change-password", payload),
   accountRotateMobile: () => ipcRenderer.invoke("account-rotate-mobile"),
+  accountSetWarp: (enabled) => ipcRenderer.invoke("account-set-warp", enabled),
   pingAll: () => ipcRenderer.invoke("ping-all"),
   pingOne: (id) => ipcRenderer.invoke("ping-one", id),
   runDiagnostics: () => ipcRenderer.invoke("run-diagnostics"),

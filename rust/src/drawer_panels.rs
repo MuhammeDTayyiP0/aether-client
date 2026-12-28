@@ -80,6 +80,7 @@ pub enum PageAction {
     AccountRedeemCoupon,
     AccountGoExternalSub,
     AccountFetchConfig,
+    AccountSetWarp(bool),
 }
 
 /// Compact node-list action toolbar: `Ping All`, `⚡ Fastest`, and `↕ ms` sort toggle chip.
@@ -653,6 +654,7 @@ pub struct AccountViewState<'a> {
     pub pw_new: &'a mut String,
     pub pw_revoke_others: &'a mut bool,
     pub pw_busy: bool,
+    pub warp_busy: bool,
 }
 
 fn fmt_acct_bytes(n: u64) -> String {
@@ -1484,6 +1486,75 @@ pub fn draw_account_page(
                     16.0,
                     with_alpha(Color32::WHITE, if pal.light > 0.5 { 160 } else { 20 }),
                 );
+            }
+
+            ui.add_space(14.0);
+
+            // 1b. Cloudflare WARP Per-Account Toggle Card
+            {
+                let warp_avail = state
+                    .sub_info
+                    .map(|i| {
+                        (!i.server_warp_mode.is_empty() && i.server_warp_mode != "off")
+                            || (!i.warp_mode.is_empty() && i.warp_mode != "off")
+                    })
+                    .unwrap_or(false);
+                let mut warp_on = state.sub_info.map(|i| i.warp_enabled).unwrap_or(true);
+                let effective_on = warp_avail && warp_on;
+                settings_card(ui, full_w, "", pal, |ui, inner_w| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(t.warp_toggle_title)
+                                .font(font_semi(13.2))
+                                .color(pal.text),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let (badge_txt, badge_col) = if state.warp_busy {
+                                (t.warp_pill_busy, pal.muted)
+                            } else if !warp_avail {
+                                (t.warp_pill_off, pal.muted)
+                            } else if effective_on {
+                                (t.warp_pill_on, pal.ok)
+                            } else {
+                                (t.warp_pill_off, pal.warn)
+                            };
+                            meta_badge_pill(
+                                ui,
+                                badge_txt,
+                                Some(badge_col),
+                                with_alpha(badge_col, 20),
+                                with_alpha(badge_col, 80),
+                                badge_col,
+                            );
+                        });
+                    });
+                    ui.add_space(6.0);
+                    let desc = if !warp_avail {
+                        t.warp_toggle_desc_unavail
+                    } else if effective_on {
+                        t.warp_toggle_desc_on
+                    } else {
+                        t.warp_toggle_desc_off
+                    };
+                    if warp_avail {
+                        let prev = warp_on;
+                        if settings_toggle_row(
+                            ui,
+                            inner_w,
+                            Id::new("acct_warp_toggle"),
+                            t.warp_toggle_lbl,
+                            Some(desc),
+                            &mut warp_on,
+                            pal,
+                        ) && !state.warp_busy
+                            && warp_on != prev
+                        {
+                            actions.push(PageAction::AccountSetWarp(warp_on));
+                        }
+                    } else {
+                        ui.label(RichText::new(desc).font(font_reg(11.0)).color(pal.muted));
+                    }
+                });
             }
 
             ui.add_space(14.0);

@@ -111,7 +111,7 @@ pub struct AccountMePayload {
     pub recovery_code: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct SubInfo {
     #[serde(default)]
@@ -126,6 +126,10 @@ pub struct SubInfo {
     pub speed_limit_mbps: u64,
     #[serde(default)]
     pub warp_mode: String,
+    #[serde(default = "default_true")]
+    pub warp_enabled: bool,
+    #[serde(default)]
+    pub server_warp_mode: String,
     #[serde(default)]
     pub notice: String,
     #[serde(default)]
@@ -142,6 +146,29 @@ pub struct SubInfo {
     pub max_devices: u32,
     #[serde(default)]
     pub mirrors: Vec<String>,
+}
+
+impl Default for SubInfo {
+    fn default() -> Self {
+        Self {
+            upload: 0,
+            download: 0,
+            total: 0,
+            expire: 0,
+            speed_limit_mbps: 0,
+            warp_mode: String::new(),
+            warp_enabled: true,
+            server_warp_mode: String::new(),
+            notice: String::new(),
+            user_name: String::new(),
+            status: String::new(),
+            quota_reset: String::new(),
+            plan: String::new(),
+            devices_used: 0,
+            max_devices: 0,
+            mirrors: Vec::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]

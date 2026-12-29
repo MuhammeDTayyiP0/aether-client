@@ -271,6 +271,8 @@ pub struct VpnSettings {
     pub local_port: u16,
     #[serde(default)]
     pub ambient_bg: bool,
+    #[serde(default)]
+    pub reduce_motion: bool,
     #[serde(default = "default_sub_refresh_hours")]
     pub sub_refresh_hours: u16,
 }
@@ -301,6 +303,7 @@ impl Default for VpnSettings {
             allow_lan: false,
             local_port: default_local_port(),
             ambient_bg: false,
+            reduce_motion: false,
             sub_refresh_hours: default_sub_refresh_hours(),
         }
     }

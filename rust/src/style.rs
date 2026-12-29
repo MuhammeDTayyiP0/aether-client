@@ -36,7 +36,7 @@ pub fn mood_def(id: &str) -> MoodDef {
             c3: hex_rgb(0xfde68a),
             accent_dark: hex_rgb(0xfba465),
             on_accent_dark: hex_rgb(0x2c1104),
-            accent_light: hex_rgb(0xd95d24),
+            accent_light: hex_rgb(0xb74112),
             on_accent_light: hex_rgb(0xffffff),
         },
         "pearl" => MoodDef {
@@ -45,7 +45,7 @@ pub fn mood_def(id: &str) -> MoodDef {
             c3: hex_rgb(0x99f6e4),
             accent_dark: hex_rgb(0x7dd3fc),
             on_accent_dark: hex_rgb(0x062030),
-            accent_light: hex_rgb(0x0284c7),
+            accent_light: hex_rgb(0x036499),
             on_accent_light: hex_rgb(0xffffff),
         },
         "rose" => MoodDef {
@@ -58,12 +58,12 @@ pub fn mood_def(id: &str) -> MoodDef {
             on_accent_light: hex_rgb(0xffffff),
         },
         _ => MoodDef {
-            c1: hex_rgb(0x34d399),
+            c1: hex_rgb(0x59f2ce),
             c2: hex_rgb(0xf59e0b),
             c3: hex_rgb(0x6ee7b7),
-            accent_dark: hex_rgb(0x34d399),
+            accent_dark: hex_rgb(0x59f2ce),
             on_accent_dark: hex_rgb(0x042419),
-            accent_light: hex_rgb(0x0d7a66),
+            accent_light: hex_rgb(0x056e60),
             on_accent_light: hex_rgb(0xffffff),
         },
     }
@@ -111,9 +111,9 @@ pub fn build_palette(
     cur_on_accent: [f32; 3],
 ) -> Palette {
     let l = light.clamp(0.0, 1.0);
-    // Obsidian Instrument (#090b0e) & Porcelain Studio (#f5f4f0)
-    let bg_dark = hex_rgb(0x090b0e);
-    let bg_light = hex_rgb(0xf5f4f0);
+    // Midnight and ice surfaces
+    let bg_dark = hex_rgb(0x090d1c);
+    let bg_light = hex_rgb(0xf2f5fc);
     let bg_rgb = [
         bg_dark[0] + (bg_light[0] - bg_dark[0]) * l,
         bg_dark[1] + (bg_light[1] - bg_dark[1]) * l,
@@ -132,13 +132,13 @@ pub fn build_palette(
             l,
         ),
         sub: lerp_color(
-            Color32::from_rgb(150, 160, 176),
+            Color32::from_rgb(180, 191, 214),
             Color32::from_rgb(74, 82, 96),
             l,
         ),
         muted: lerp_color(
-            Color32::from_rgb(101, 112, 130),
-            Color32::from_rgb(102, 112, 128),
+            Color32::from_rgb(149, 163, 192),
+            Color32::from_rgb(82, 94, 119),
             l,
         ),
         border: lerp_color(
@@ -152,17 +152,17 @@ pub fn build_palette(
             l,
         ),
         well: lerp_color(
-            Color32::from_rgb(13, 17, 23),
-            Color32::from_rgb(240, 239, 234),
+            Color32::from_rgb(15, 21, 39),
+            Color32::from_rgb(232, 237, 249),
             l,
         ),
         well_hover: lerp_color(
-            Color32::from_rgb(24, 30, 40),
-            Color32::from_rgb(230, 228, 221),
+            Color32::from_rgb(34, 43, 69),
+            Color32::from_rgb(219, 227, 246),
             l,
         ),
         pillow_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(19, 24, 32, 244),
+            Color32::from_rgba_unmultiplied(23, 31, 54, 246),
             Color32::from_rgba_unmultiplied(255, 255, 255, 250),
             l,
         ),
@@ -172,17 +172,17 @@ pub fn build_palette(
             l,
         ),
         sidebar_bg: lerp_color(
-            Color32::from_rgb(13, 16, 20),
-            Color32::from_rgb(236, 234, 228),
+            Color32::from_rgb(14, 19, 36),
+            Color32::from_rgb(230, 235, 248),
             l,
         ),
         card_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(18, 22, 29, 246),
+            Color32::from_rgba_unmultiplied(21, 28, 49, 248),
             Color32::from_rgba_unmultiplied(255, 255, 255, 252),
             l,
         ),
         drawer_bg: lerp_color(
-            Color32::from_rgba_unmultiplied(15, 19, 25, 250),
+            Color32::from_rgba_unmultiplied(14, 20, 38, 250),
             Color32::from_rgba_unmultiplied(252, 252, 250, 250),
             l,
         ),
@@ -814,7 +814,7 @@ pub fn primary_btn(
     let gal = ui.painter().layout_no_wrap(label.into(), font_semi(12.6), fg);
     let w = width.unwrap_or(gal.size().x + 32.0).max(80.0);
     let sense = if enabled { Sense::click() } else { Sense::hover() };
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), sense);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 40.0), sense);
     if enabled && resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
@@ -861,7 +861,7 @@ pub fn styled_input(
     pal: &Palette,
 ) -> egui::Response {
     let w = width.max(80.0);
-    let h = 36.0;
+    let h = 40.0;
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, h), Sense::hover());
     let cr = CornerRadius::same(8);
     // Paint recessed inset fill behind the TextEdit before creating child UI
@@ -1165,12 +1165,13 @@ pub fn draw_account_icon(painter: &egui::Painter, center: Pos2, size: f32, col: 
 
 /// Crisp geometric Aether shield + reticle brand emblem
 pub fn draw_brand_mark(painter: &egui::Painter, rect: Rect, pal: &Palette) {
-    let cr = CornerRadius::same(8);
-    painter.rect_filled(rect, cr, pal.card_bg);
-    painter.rect_stroke(rect, cr, st(1.0, pal.border_strong), StrokeKind::Inside);
     let c = rect.center();
-    draw_shield_icon(painter, c, rect.width() * 0.58, pal.accent);
-    painter.circle_filled(c + Vec2::new(0.0, -0.4), 2.0, pal.accent);
+    let u = rect.width() / 28.0;
+    for (i, (a, b)) in [((-12.,10.),(-2.,-10.)), ((-3.,10.),(3.,-2.)), ((3.,-2.),(10.,10.))].into_iter().enumerate() {
+        let col = if i == 1 { pal.sub } else { pal.accent };
+        painter.line_segment([c+Vec2::new(a.0,a.1)*u,c+Vec2::new(b.0,b.1)*u],st(4.2*u,col));
+    }
+    painter.circle_filled(c+Vec2::new(9.,-9.)*u,2.5*u,pal.accent);
 }
 
 /// Crisp vector device icon for active session rows (`desktop`, `web`, `mobile`)

@@ -1,7 +1,7 @@
 use chrono::{DateTime, Local, Utc};
 use egui::{
     Align, Align2, Color32, CornerRadius, CursorIcon, Id, Key, Layout, PaintCallback, Pos2, Rect,
-    RichText, Sense, Shadow, StrokeKind, TextEdit, Ui, Vec2,
+    RichText, Sense, StrokeKind, TextEdit, Ui, Vec2,
 };
 use std::collections::{HashMap, VecDeque};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -35,7 +35,7 @@ use crate::store::{
 };
 use crate::style::{
     build_palette, draw_account_icon, draw_brand_mark, draw_chevron_right, draw_copy_glyph,
-    draw_diag_icon, draw_power_icon, draw_rounded_arc, draw_servers_icon, draw_settings_icon,
+    draw_diag_icon, draw_power_icon, draw_servers_icon, draw_settings_icon,
     draw_shield_icon, draw_sparkline, font_light, font_mono, font_reg, font_semi, icon_x_btn,
     install_fonts, layout_single_line_ellipsis, mood_def, paint_accent_pill, paint_gradient_bar,
     paint_pillow, paint_vertical_fade_rect, pill_btn, seg_btn, silk_target_intensity,
@@ -51,7 +51,7 @@ use crate::updater::{
 };
 
 const HIST_LEN: usize = 36;
-const SIDEBAR_W: f32 = 200.0;
+const SIDEBAR_W: f32 = 190.0;
 
 enum UiResult {
     ConnectDone { seq: u64, res: Result<StatusPayload, String> },
@@ -214,6 +214,7 @@ pub struct AetherApp {
     last_frame: Instant,
     last_dt: f32,
     anim_time: f32,
+    tide_time: f32,
     silk_time: f32,
     smooth_energy: f32,
     smooth_intensity: f32,
@@ -366,12 +367,6 @@ impl AetherApp {
         let port_input = settings.local_port.to_string();
         let auto_connect_pending = settings.auto_connect && !store.profiles.is_empty();
 
-        let initial_page = if store.auth.is_none() && store.profiles.is_empty() {
-            AppPage::Account
-        } else {
-            AppPage::Connect
-        };
-
         let app = Self {
             rt,
             mgr,
@@ -454,7 +449,7 @@ impl AetherApp {
             pw_revoke_others: true,
             pw_busy: false,
             warp_busy: false,
-            page: initial_page,
+            page: AppPage::Connect,
             server_filter: ServerFilter::All,
             focus_server_search: false,
             node_search: String::new(),
@@ -492,6 +487,7 @@ impl AetherApp {
             last_frame: Instant::now(),
             last_dt: 1.0 / 60.0,
             anim_time: 0.0,
+            tide_time: 0.0,
             silk_time: 0.0,
             smooth_energy: 0.28,
             smooth_intensity: silk_target_intensity(false, false, is_light),
@@ -729,8 +725,18 @@ impl AetherApp {
 
     fn trigger_toggle(&mut self, ctx: &egui::Context) {
         self.clear_error();
-        if self.busy || self.running || self.kill_switch_active {
+        if self.busy || self.running {
             self.trigger_disconnect(ctx);
+            return;
+        }
+        if self.profiles.is_empty() {
+            if self.auth.is_none() {
+                self.page = AppPage::Account;
+                if self.auth_config.is_none() { self.trigger_fetch_auth_config(ctx); }
+            } else {
+                self.page = AppPage::Servers;
+                self.import_open = true;
+            }
             return;
         }
         self.connect_current_target(ctx);
@@ -2141,6 +2147,10 @@ impl AetherApp {
 
         const TIME_WRAP: f32 = 6283.1855;
         self.silk_time = (self.silk_time + dt * 0.45 * self.smooth_energy).rem_euclid(TIME_WRAP);
+        if !self.settings.reduce_motion {
+            let speed = 0.65 + self.smooth_up * 0.65 + self.smooth_busy * 2.5;
+            self.tide_time = (self.tide_time + dt * speed).rem_euclid(TIME_WRAP);
+        }
         self.anim_time = (self.anim_time + dt).rem_euclid(TIME_WRAP);
 
         self.mode_spring
@@ -2204,7 +2214,7 @@ impl AetherApp {
     }
 
     fn paint_background(&self, painter: &egui::Painter, rect: Rect, pal: &Palette) {
-        if self.settings.ambient_bg {
+        if self.settings.ambient_bg && !self.settings.reduce_motion {
             if let Some(ref shaders) = self.shaders {
                 let shaders = shaders.clone();
                 let uniforms = SilkUniforms {
@@ -2239,7 +2249,7 @@ impl AetherApp {
                 return;
             }
         }
-        // Calm, clean solid VPN surface by default
+        // Opaque base also works when no OpenGL shader is available.
         painter.rect_filled(rect, 0.0, rgb_to_color32(pal.bg_rgb, 255));
     }
 
@@ -2279,14 +2289,14 @@ impl AetherApp {
                 Pos2::new(icon_r.right() + 10.0, brand_rect.center().y),
                 Align2::LEFT_CENTER,
                 "Aether",
-                font_semi(15.2),
+                font_semi(20.0),
                 pal.text,
             );
             p.text(
                 Pos2::new(brand_rect.right(), brand_rect.center().y),
                 Align2::RIGHT_CENTER,
                 format!("v{}", app_version()),
-                font_mono(9.6),
+                font_mono(10.0),
                 pal.muted,
             );
         }
@@ -2313,37 +2323,15 @@ impl AetherApp {
 
             {
                 let p = s_ui.painter();
-                if active {
-                    let fill = blend_tint(
-                        pal.well_hover,
-                        pal.accent,
-                        if pal.light > 0.5 { 0.10 } else { 0.12 },
-                    );
-                    p.rect_filled(r, CornerRadius::same(8), fill);
-                    let bar = Rect::from_min_size(
-                        Pos2::new(r.left() + 3.0, r.top() + 9.0),
-                        Vec2::new(2.5, r.height() - 18.0),
-                    );
-                    p.rect_filled(bar, CornerRadius::same(2), pal.accent);
-                } else if h > 0.01 {
-                    p.rect_filled(
-                        r,
-                        CornerRadius::same(8),
-                        with_alpha(pal.well_hover, (h * 220.0) as u8),
-                    );
+                let weight = s_ui.ctx().animate_bool_with_time(nid.with("selected"), active, 0.22);
+                if weight > 0.0 || h > 0.0 {
+                    let fill = lerp_color(pal.well_hover,pal.accent,weight*0.20);
+                    p.rect_filled(r,CornerRadius::same(12),with_alpha(fill,(255.0*weight.max(h)) as u8));
+                    let mark = Rect::from_center_size(r.left_center()+Vec2::new(1.0,0.0),Vec2::new(3.0,20.0*weight));
+                    p.rect_filled(mark,2.0,with_alpha(pal.accent,(255.0*weight) as u8));
                 }
-
-                let icon_col = if active {
-                    pal.accent
-                } else {
-                    lerp_color(pal.muted, pal.text, h)
-                };
-                let text_col = if active {
-                    pal.text
-                } else {
-                    lerp_color(pal.sub, pal.text, h)
-                };
-
+                let icon_col = lerp_color(pal.sub,pal.accent,weight.max(h));
+                let text_col = lerp_color(pal.sub,pal.text,weight.max(h));
                 let ic = Pos2::new(r.left() + 20.0, r.center().y);
                 match target_page {
                     AppPage::Connect => draw_shield_icon(p, ic, 14.0, icon_col),
@@ -2354,10 +2342,10 @@ impl AetherApp {
                 }
 
                 p.text(
-                    Pos2::new(r.left() + 36.0, r.center().y),
+                    Pos2::new(r.left() + 38.0 + 3.0*weight, r.center().y),
                     Align2::LEFT_CENTER,
                     label,
-                    if active { font_semi(12.5) } else { font_reg(12.5) },
+                    if active { font_semi(13.5) } else { font_reg(13.5) },
                     text_col,
                 );
 
@@ -2420,7 +2408,7 @@ impl AetherApp {
             } else if self.busy {
                 (pal.warn, t.busy)
             } else if self.running {
-                (pal.ok, t.status_protected)
+                (pal.ok, if self.tun_armed { t.tun_btn } else { t.proxy_btn })
             } else {
                 (pal.muted, t.status_unprotected)
             };
@@ -2794,8 +2782,8 @@ impl AetherApp {
     // ========================================================================
 
     fn draw_connect_page(&mut self, ui: &mut Ui, rect: Rect, pal: &Palette) {
-        let telemetry_h = if self.running { 118.0 } else { 0.0 };
-        let stack_h = 28.0 + 18.0 + 172.0 + 24.0 + 62.0 + 16.0 + 36.0 + if self.running { 20.0 + telemetry_h } else { 0.0 };
+        let stack_h = 48.0 + 232.0 + 18.0 + 66.0 + 14.0 + 38.0
+            + if self.running { 128.0 } else { 0.0 };
         if rect.height() < stack_h + 16.0 {
             egui::ScrollArea::vertical()
                 .id_salt("page_connect_scroll")
@@ -2820,73 +2808,36 @@ impl AetherApp {
         // Calculate clean vertical stack height so everything sits balanced in center
         let mut y = (rect.center().y - stack_h * 0.5).max(rect.top() + 8.0);
 
-        // 1. Clean Top Context Pill (Status + Encryption)
-        let ap = self.active_profile();
-        let is_enc = ap.map(|x| x.meta.encrypted).unwrap_or(false);
-        let is_real = ap.map(|x| x.meta.net == "reality").unwrap_or(false);
-        let status_txt = if self.busy {
-            if self.connecting_note.is_empty() {
-                t.busy.to_string()
-            } else {
-                self.connecting_note.clone()
-            }
-        } else if self.running {
-            let enc_lbl = if is_real {
-                t.priv_direct
-            } else if is_enc {
-                t.priv_e2e
-            } else {
-                t.priv_tls
-            };
-            format!("{}  —  {}", t.status_protected, enc_lbl)
-        } else {
-            t.status_unprotected.to_string()
-        };
-
-        {
-            let p = ui.painter();
-            let gal = layout_single_line_ellipsis(
-                p,
-                &status_txt,
-                font_semi(11.4),
-                if self.running { pal.text } else { pal.sub },
-                (rect.width() - 64.0).max(160.0),
-            );
-            let pw = gal.size().x + 34.0;
-            let pr = Rect::from_center_size(Pos2::new(cx, y + 14.0), Vec2::new(pw, 28.0));
-            let bd = if self.running {
-                with_alpha(pal.ok, 110)
-            } else {
-                pal.border
-            };
-            p.rect_filled(pr, CornerRadius::same(14), pal.card_bg);
-            p.rect_stroke(pr, CornerRadius::same(14), st(1.0, bd), StrokeKind::Inside);
-
-            let dot_col = if self.running {
-                pal.ok
-            } else if self.busy {
-                pal.warn
-            } else {
-                pal.muted
-            };
-            let dot_c = Pos2::new(pr.left() + 14.0, pr.center().y);
-            if self.running || self.busy {
-                let pulse = 0.5 + 0.5 * (self.anim_time * 2.8).sin();
-                p.circle_filled(dot_c, 5.0 + pulse * 1.4, with_alpha(dot_col, 44));
-            }
-            p.circle_filled(dot_c, 3.1, dot_col);
-            p.galley(
-                Pos2::new(pr.left() + 24.0, pr.center().y - gal.size().y * 0.5),
-                gal,
-                if self.running { pal.text } else { pal.sub },
-            );
-        }
-        y += 46.0;
-
-        // 2. SIGNATURE PRECISION AETHER SHIELD DIAL (Calibrated 24-tick outer ring + tactile inner instrument)
-        let dial_size = 172.0;
+        let tr = self.locale == "tr";
+        let setup = self.profiles.is_empty() && !self.running && !self.busy;
+        let title = if self.busy { t.busy }
+            else if self.kill_switch_active { if tr { "Proxy beklemede" } else { "Proxy on hold" } }
+            else if self.running { t.up }
+            else if setup { if tr { "Aether’e hoş geldin" } else { "Welcome to Aether" } }
+            else if tr { "Bağlantı kapalı" } else { "Disconnected" };
+        let p = ui.painter();
+        let full_tunnel = if self.running { self.tun_armed } else { self.tun_mode };
+        let mode = if full_tunnel { t.tun_btn } else { t.proxy_btn };
+        let shade = if self.busy || self.kill_switch_active { pal.warn }
+            else if self.running { pal.ok } else { pal.muted };
+        let left = rect.left()+8.0;
+        p.text(Pos2::new(left,y+14.0),Align2::LEFT_CENTER,title,font_semi(24.0),pal.text);
+        let note = if self.busy { self.connecting_note.as_str() }
+            else if setup && self.auth.is_none() {
+                if tr { "Hesabınla giriş yap veya kendi sunucunu ekle." } else { "Sign in or add your own server." }
+            } else if self.running && !full_tunnel {
+                if tr { "Yalnızca sistem proxy’sini kullanan uygulamalar" } else { "Only apps using the system proxy" }
+            } else { "" };
+        let desc = layout_single_line_ellipsis(p,note,font_reg(12.5),pal.sub,rect.width()-24.0);
+        p.galley(Pos2::new(left,y+31.0),desc,pal.sub);
+        let mode_gal = p.layout_no_wrap(mode.into(),font_semi(12.0),pal.sub);
+        let mode_x = rect.right()-8.0-mode_gal.size().x;
+        p.circle_filled(Pos2::new(mode_x-12.0,y+15.0),3.5,shade);
+        p.galley(Pos2::new(mode_x,y+15.0-mode_gal.size().y*0.5),mode_gal,pal.sub);
+        y += 48.0;
+        let dial_size = 232.0;
         let btn_center = Pos2::new(cx, y + dial_size * 0.5);
-        let btn_hit = Rect::from_center_size(btn_center, Vec2::splat(dial_size));
+        let btn_hit = Rect::from_center_size(btn_center, Vec2::splat(146.0));
         let btn_resp = ui.interact(btn_hit, Id::new("vpn_power_btn"), Sense::click());
         let hovered = btn_resp.hovered();
         let pressed = btn_resp.is_pointer_button_down_on();
@@ -2901,178 +2852,56 @@ impl AetherApp {
             1.0
         });
         let bh = self.hover_t(Id::new("vpn_power_btn_h"), hovered);
-        let s = self.btn_scale.value;
-        let r_inner = 67.0 * s;
-        let r_ticks_in = 76.0;
-        let r_ticks_out = 82.0;
-
-        {
-            let p = ui.painter();
-            let ring_col = if self.running {
-                pal.accent
-            } else if self.busy {
-                pal.warn
-            } else {
-                lerp_color(pal.border_strong, pal.accent, bh * 0.72)
-            };
-
-            // Calibrated 24-tick instrument ring
-            for i in 0..24 {
-                let a = (i as f32 / 24.0) * std::f32::consts::TAU - std::f32::consts::FRAC_PI_2;
-                let is_cardinal = i % 6 == 0;
-                let r0 = r_ticks_in;
-                let r1 = if is_cardinal { r_ticks_out + 2.5 } else { r_ticks_out };
-                let tick_col = if self.running {
-                    with_alpha(pal.accent, if is_cardinal { 205 } else { 105 })
-                } else if self.busy {
-                    let phase = ((self.anim_time * 3.2 - a).cos() * 0.5 + 0.5).powf(3.0);
-                    lerp_color(with_alpha(pal.border_strong, 120), pal.warn, phase)
-                } else {
-                    let base_a = if is_cardinal { 115 } else { 52 };
-                    lerp_color(
-                        with_alpha(pal.text, base_a),
-                        with_alpha(pal.accent, if is_cardinal { 170 } else { 95 }),
-                        bh * 0.65,
-                    )
-                };
-                p.line_segment(
-                    [
-                        Pos2::new(btn_center.x + a.cos() * r0, btn_center.y + a.sin() * r0),
-                        Pos2::new(btn_center.x + a.cos() * r1, btn_center.y + a.sin() * r1),
-                    ],
-                    st(if is_cardinal { 1.5 } else { 1.0 }, tick_col),
-                );
-            }
-
-            // Quiet radial aura only when protected or connecting
-            let glow_k = self.smooth_up.max(self.smooth_busy * 0.75);
-            if glow_k > 0.02 {
-                let glow_col = if self.busy && !self.running { pal.warn } else { pal.accent };
-                p.circle_filled(btn_center, r_inner + 12.0, with_alpha(glow_col, (18.0 * glow_k) as u8));
-            }
-
-            // Elevation contact shadow
-            let shadow = Shadow {
-                offset: [0, 10],
-                blur: 28,
-                spread: 0,
-                color: with_alpha(pal.shadow_tint, if pal.light > 0.5 { 24 } else { 115 }),
-            };
-            p.add(shadow.as_shape(
-                Rect::from_center_size(btn_center, Vec2::splat(r_inner * 2.0)),
-                CornerRadius::same(r_inner.round().clamp(0.0, 255.0) as u8),
-            ));
-
-            // Tactile circular surface + crisp recessed inner bezel
-            let fill = if self.running {
-                blend_tint(pal.card_bg, pal.accent, if pal.light > 0.5 { 0.11 } else { 0.13 })
-            } else {
-                lerp_color(pal.card_bg, pal.well_hover, bh * 0.45)
-            };
-            p.circle_filled(btn_center, r_inner, fill);
-            p.circle_stroke(btn_center, r_inner, st(if self.running { 2.0 } else { 1.25 }, ring_col));
-            p.circle_stroke(
-                btn_center,
-                r_inner - 6.0,
-                st(1.0, with_alpha(if self.running { pal.accent } else { pal.text }, if pal.light > 0.5 { 22 } else { 18 })),
-            );
-
-            // Sweeping arc while connecting
-            if self.smooth_busy > 0.03 {
-                let a = self.anim_time * 3.1;
-                draw_rounded_arc(
-                    p,
-                    btn_center,
-                    r_inner + 0.5,
-                    a,
-                    std::f32::consts::PI * 0.72,
-                    28,
-                    2.5,
-                    with_alpha(pal.warn, (235.0 * self.smooth_busy) as u8),
-                );
-            }
-
-            // Crisp power glyph
-            let icon_col = if self.running {
-                pal.accent
-            } else if self.busy {
-                pal.warn
-            } else {
-                lerp_color(pal.text, pal.accent, bh * 0.65)
-            };
-            draw_power_icon(p, btn_center + Vec2::new(0.0, -16.0 * s), 15.5 * s, 2.2, icon_col);
-
-            // Primary dial label + live elapsed clock when protected
-            let main_lbl = if self.busy {
-                t.busy
-            } else if self.running {
-                if hovered { t.disconnect_btn } else { t.up }
-            } else {
-                t.go
-            };
-            p.text(
-                btn_center + Vec2::new(0.0, 17.0 * s),
-                Align2::CENTER_CENTER,
-                main_lbl,
-                font_semi(13.2),
-                pal.text,
-            );
-            if self.busy {
-                p.text(
-                    btn_center + Vec2::new(0.0, 33.0 * s),
-                    Align2::CENTER_CENTER,
-                    t.cancel_connect_btn,
-                    font_reg(10.0),
-                    pal.muted,
-                );
-            } else if self.running {
-                p.text(
-                    btn_center + Vec2::new(0.0, 33.0 * s),
-                    Align2::CENTER_CENTER,
-                    fmt_duration(true, self.connected_at),
-                    font_mono(10.2),
-                    pal.sub,
-                );
-            }
+        let s = if self.settings.reduce_motion { 1.0 } else { self.btn_scale.value };
+        let p = ui.painter();
+        let art_rect = Rect::from_center_size(btn_center, Vec2::new(rect.width(),dial_size));
+        let color = crate::tide::Dial {
+            time: self.tide_time, connected: self.smooth_up, busy: self.smooth_busy, hover: bh, scale: s,
+        }.paint(p,art_rect,pal);
+        if btn_resp.has_focus() {
+            p.circle_stroke(btn_center,70.0,st(2.0,pal.text));
+        }
+        draw_power_icon(p,btn_center-Vec2::new(0.0,15.0*s),17.0*s,2.6,color);
+        let label = if self.busy { t.cancel_connect_btn }
+            else if self.running { t.disconnect_btn }
+            else if setup && self.auth.is_none() { t.auth_login_btn }
+            else if setup { if tr { "Hat ekle" } else { "Add server" } }
+            else { t.go };
+        p.text(btn_center+Vec2::new(0.0,18.0*s),Align2::CENTER_CENTER,label,
+            font_semi(if self.running { 13.0 } else { 15.0 }),pal.text);
+        if self.running && !self.busy {
+            p.text(btn_center+Vec2::new(0.0,37.0*s),Align2::CENTER_CENTER,
+                fmt_duration(true,self.connected_at),font_mono(11.5),pal.sub);
         }
         if btn_resp.clicked() {
             let c = ui.ctx().clone();
             self.trigger_toggle(&c);
         }
-        y += dial_size + 24.0;
+        y += dial_size + 18.0;
 
         // 3. SINGLE ACTIVE SERVER SELECTOR CARD (Zero confusion — replaces 6-proto ribbon!)
-        let card_w = (rect.width() - 32.0).min(460.0).max(260.0);
-        let card_h = 62.0;
+        let card_w = (rect.width() - 32.0).min(520.0).max(260.0);
+        let card_h = 66.0;
         let card_rect = Rect::from_center_size(Pos2::new(cx, y + card_h * 0.5), Vec2::new(card_w, card_h));
 
         if self.profiles.is_empty() {
-            // Clean empty state CTA (points directly to Aether Account Sign-In!)
             let cta_resp = ui.interact(card_rect, Id::new("empty_server_card"), Sense::click());
             if cta_resp.hovered() {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
             let p = ui.painter();
-            paint_accent_pill(p, card_rect, 13.0, pal);
-            let cta_label = if self.auth.is_none() {
-                t.account_empty_cta
-            } else {
-                t.empty_cta
-            };
-            p.text(
-                card_rect.center(),
-                Align2::CENTER_CENTER,
-                cta_label,
-                font_semi(13.5),
-                pal.on_accent,
-            );
+            paint_pillow(p,card_rect,16.0,pal,Some(if cta_resp.hovered() { pal.accent } else { pal.border_strong }));
+            let ic = card_rect.left_center()+Vec2::new(32.0,0.0);
+            p.circle_filled(ic,18.0,with_alpha(pal.accent,26));
+            draw_servers_icon(p,ic,18.0,pal.accent);
+            let title = if tr { "Sunucu ekle" } else { "Add server" };
+            let hint = if tr { "Sunucu bağlantısını içe aktar" } else { "Import a server link" };
+            p.text(ic+Vec2::new(32.0,-9.0),Align2::LEFT_CENTER,title,font_semi(14.0),pal.text);
+            p.text(ic+Vec2::new(32.0,10.0),Align2::LEFT_CENTER,hint,font_reg(12.0),pal.sub);
+            draw_chevron_right(p,card_rect.right_center()-Vec2::new(24.0,0.0),13.0,pal.accent);
             if cta_resp.clicked() {
-                if self.auth.is_none() {
-                    self.page = AppPage::Account;
-                } else {
-                    self.page = AppPage::Servers;
-                    self.import_open = true;
-                }
+                self.page = AppPage::Servers;
+                self.import_open = true;
             }
         } else {
             let srv_resp = ui.interact(card_rect, Id::new("active_server_card"), Sense::click());
@@ -3133,7 +2962,7 @@ impl AetherApp {
                 // Optional small badge left of Change
                 let mut badge_w = 0.0;
                 if let Some(ref btxt) = badge_opt {
-                    let bgal = p.layout_no_wrap(btxt.clone(), font_mono(9.8), pal.accent);
+                    let bgal = p.layout_no_wrap(btxt.clone(), font_mono(11.0), pal.accent);
                     let bw = bgal.size().x + 12.0;
                     let br = Rect::from_min_size(
                         Pos2::new(card_rect.right() - right_reserve - bw - 4.0, card_rect.center().y - 10.0),
@@ -3151,22 +2980,22 @@ impl AetherApp {
                 let text_x = card_rect.left() + 34.0;
                 let max_tx = (card_rect.width() - 34.0 - right_reserve - badge_w - 8.0).max(80.0);
                 let t_gal = layout_single_line_ellipsis(p, &title, font_semi(13.0), pal.text, max_tx);
-                p.galley(Pos2::new(text_x, card_rect.top() + 12.0), t_gal, pal.text);
+                p.galley(Pos2::new(text_x, card_rect.top() + 14.0), t_gal, pal.text);
 
-                let s_gal = layout_single_line_ellipsis(p, &subtitle, font_reg(11.0), pal.muted, max_tx);
-                p.galley(Pos2::new(text_x, card_rect.bottom() - 24.0), s_gal, pal.muted);
+                let s_gal = layout_single_line_ellipsis(p, &subtitle, font_reg(12.0), pal.sub, max_tx);
+                p.galley(Pos2::new(text_x, card_rect.bottom() - 28.0), s_gal, pal.muted);
             }
 
             if srv_resp.clicked() {
                 self.page = AppPage::Servers;
             }
         }
-        y += card_h + 16.0;
+        y += card_h + 14.0;
 
         // 4. Compact Tunnel Mode Switch + Contextual Assistant Button + Quick WARP Toggle
-        let sw_w = 244.0;
+
         let show_install = self.can_install_tun_service && !self.tun_passwordless;
-        let show_browser = !self.tun_mode && self.running;
+        let show_browser = !full_tunnel && self.running;
         let show_warp = self.auth.is_some()
             && self
                 .sub_info
@@ -3184,18 +3013,25 @@ impl AetherApp {
             0.0
         };
         let warp_btn_w = if show_warp { 114.0 } else { 0.0 };
-        let row_total_w = sw_w
-            + if warp_btn_w > 0.0 { 10.0 + warp_btn_w } else { 0.0 }
+        let extra_space = if warp_btn_w > 0.0 { 10.0 + warp_btn_w } else { 0.0 }
             + if extra_btn_w > 0.0 { 10.0 + extra_btn_w } else { 0.0 };
+        let sw_w = (rect.width() - extra_space).clamp(190.0, 268.0);
+        let row_total_w = sw_w + extra_space;
         let row_x = cx - row_total_w * 0.5;
-        let row_h = 34.0;
+        let row_h = 38.0;
 
         let sw_rect = Rect::from_min_size(Pos2::new(row_x, y), Vec2::new(sw_w, row_h));
         paint_pillow(ui.painter(), sw_rect, 11.0, pal, Some(pal.border));
         let sw_inner = sw_rect.shrink(3.0);
         let half_w = sw_inner.width() * 0.5;
+        // During a fallback, show the actual route even if the saved preference differs.
+        let slider = if self.settings.reduce_motion || full_tunnel != self.tun_mode {
+            if full_tunnel { 0.0 } else { 1.0 }
+        } else {
+            self.mode_spring.value.clamp(0.0, 1.0)
+        };
         let sw_slider = Rect::from_min_size(
-            Pos2::new(sw_inner.left() + self.mode_spring.value * half_w, sw_inner.top()),
+            Pos2::new(sw_inner.left() + slider * half_w, sw_inner.top()),
             Vec2::new(half_w, sw_inner.height()),
         );
         let tun_cell = Rect::from_min_size(sw_inner.min, Vec2::new(half_w, sw_inner.height()));
@@ -3210,8 +3046,8 @@ impl AetherApp {
         }
         {
             let p = ui.painter();
-            let tun_prox = (1.0 - self.mode_spring.value).clamp(0.0, 1.0);
-            let proxy_prox = self.mode_spring.value.clamp(0.0, 1.0);
+            let tun_prox = 1.0 - slider;
+            let proxy_prox = slider;
             paint_accent_pill(p, sw_slider, 8.0, pal);
             p.text(
                 tun_cell.center(),
@@ -3414,7 +3250,7 @@ impl AetherApp {
                     right_x -= pw + 10.0;
                 }
                 if let Some(ref cap_txt) = speed_cap_pill {
-                    let cg = p.layout_no_wrap(cap_txt.clone(), font_mono(9.8), pal.warn);
+                    let cg = p.layout_no_wrap(cap_txt.clone(), font_mono(11.0), pal.warn);
                     let pill_w = cg.size().x + 12.0;
                     let pill_r = Rect::from_min_size(
                         Pos2::new(right_x - pill_w, top_y - 9.0),
@@ -3445,7 +3281,7 @@ impl AetherApp {
                     Pos2::new(lx, div_y + 55.0),
                     Align2::LEFT_CENTER,
                     fmt_session_bytes(self.total_down),
-                    font_mono(9.8),
+                    font_mono(11.0),
                     pal.muted,
                 );
 
@@ -3455,7 +3291,7 @@ impl AetherApp {
                     Pos2::new(rx, div_y + 55.0),
                     Align2::RIGHT_CENTER,
                     fmt_session_bytes(self.total_up),
-                    font_mono(9.8),
+                    font_mono(11.0),
                     pal.muted,
                 );
 
@@ -3471,7 +3307,7 @@ impl AetherApp {
                         chart_r_box,
                         pal,
                         true,
-                        self.anim_time,
+                        if self.settings.reduce_motion { 0.0 } else { self.anim_time },
                         &self.hist_down,
                         &self.hist_up,
                     );
@@ -3503,7 +3339,7 @@ impl AetherApp {
         let (hdr_rect, _) = ui.allocate_exact_size(Vec2::new(box_w, 42.0), Sense::hover());
         {
             let p = ui.painter();
-            p.text(Pos2::new(hdr_rect.left(), hdr_rect.top() + 2.0), Align2::LEFT_TOP, t.nav_servers, font_semi(18.0), pal.text);
+            p.text(Pos2::new(hdr_rect.left(), hdr_rect.top() + 2.0), Align2::LEFT_TOP, t.nav_servers, font_semi(21.0), pal.text);
             let sub_txt = if self.refreshing || self.importing {
                 t.fetching.to_string()
             } else if !self.subscription.is_empty() {
@@ -3810,7 +3646,7 @@ impl AetherApp {
                         let dot_col = if is_auto && self.running { pal.ok } else if is_auto { pal.accent } else { pal.muted };
                         p.circle_filled(Pos2::new(auto_rect.left() + 19.0, auto_rect.center().y), 3.6, dot_col);
 
-                        let tag_gal = p.layout_no_wrap("AUTO".into(), font_mono(9.8), pal.accent);
+                        let tag_gal = p.layout_no_wrap("AUTO".into(), font_mono(11.0), pal.accent);
                         let tw = tag_gal.size().x + 14.0;
                         let tr = Rect::from_min_size(
                             Pos2::new(auto_rect.right() - 12.0 - tw, auto_rect.center().y - 10.0),
@@ -3827,7 +3663,7 @@ impl AetherApp {
                         let max_tx = (tr.left() - tx - 10.0).max(80.0);
                         let ng = layout_single_line_ellipsis(p, t.auto_node_title, font_semi(12.6), pal.text, max_tx);
                         p.galley(Pos2::new(tx, auto_rect.top() + 9.0), ng, pal.text);
-                        let dg = layout_single_line_ellipsis(p, t.auto_node_desc, font_reg(10.6), pal.muted, max_tx);
+                        let dg = layout_single_line_ellipsis(p, t.auto_node_desc, font_reg(11.8), pal.sub, max_tx);
                         p.galley(Pos2::new(tx, auto_rect.bottom() - 20.0), dg, pal.muted);
                     }
                     if auto_resp.clicked() && !self.busy {
@@ -3903,7 +3739,7 @@ impl AetherApp {
 
                         let (tag_text, tag_accent) = node_tag_info(prof, t);
                         let tag_col = if tag_accent { pal.accent } else { pal.sub };
-                        let tag_gal = rp.layout_no_wrap(tag_text.into(), font_mono(9.8), tag_col);
+                        let tag_gal = rp.layout_no_wrap(tag_text.into(), font_mono(11.0), tag_col);
                         let tag_w = tag_gal.size().x + 14.0;
                         let tag_rect = Rect::from_min_size(
                             Pos2::new(rect.right() - 10.0 - tag_w, rect.center().y - 10.0),
@@ -4180,11 +4016,7 @@ impl eframe::App for AetherApp {
             }
         });
         if toggle_vpn_shortcut {
-            if self.busy || self.running {
-                self.trigger_disconnect(ctx);
-            } else {
-                self.connect_current_target(ctx);
-            }
+            self.trigger_toggle(ctx);
         }
 
         let minimized = ctx.input(|i| i.viewport().minimized).unwrap_or(false);
@@ -4240,13 +4072,25 @@ impl eframe::App for AetherApp {
                 // Contextual Banners (Kill Switch / MEB / Error)
                 self.draw_banners(&mut main_ui, content_rect.width(), &pal);
 
+                let t = strings(&self.locale);
+                let section = match self.page {
+                    AppPage::Settings => Some(t.nav_settings),
+                    AppPage::Account if self.auth.is_some() => Some(t.nav_account),
+                    AppPage::Diagnostics => Some(t.nav_diagnostics),
+                    _ => None,
+                };
+                if let Some(label) = section {
+                    let (line, _) = main_ui.allocate_exact_size(Vec2::new(content_rect.width(), 42.0),Sense::hover());
+                    main_ui.painter().text(line.left_center(),Align2::LEFT_CENTER,label,font_semi(22.0),pal.text);
+                    let wave = Rect::from_min_size(line.right_top()-Vec2::new(144.0,0.0),Vec2::new(144.0,42.0));
+                    crate::tide::ribbons(main_ui.painter(),wave,&pal,0.7,0.0);
+                    main_ui.add_space(8.0);
+                }
                 let page_top = main_ui.cursor().top();
                 let page_rect = Rect::from_min_max(
                     Pos2::new(content_rect.left(), page_top),
                     content_rect.max,
                 );
-                let t = strings(&self.locale);
-
                 match self.page {
                     AppPage::Connect => {
                         self.draw_connect_page(&mut main_ui, page_rect, &pal);
@@ -4261,17 +4105,6 @@ impl eframe::App for AetherApp {
                         );
                     }
                     AppPage::Account => {
-                        main_ui.label(
-                            RichText::new(t.nav_account)
-                                .font(font_semi(18.0))
-                                .color(pal.text),
-                        );
-                        main_ui.label(
-                            RichText::new(t.account_subtitle)
-                                .font(font_reg(11.2))
-                                .color(pal.muted),
-                        );
-                        main_ui.add_space(12.0);
                         let rem_h = (content_rect.bottom() - main_ui.cursor().top()).max(160.0);
                         let auth_fb = self
                             .auth_feedback
@@ -4286,6 +4119,7 @@ impl eframe::App for AetherApp {
                             content_rect.width(),
                             rem_h,
                             AccountViewState {
+                                tide_time: self.tide_time,
                                 auth: self.auth.as_ref(),
                                 sub_info: self.sub_info.as_ref(),
                                 auth_config: self.auth_config.as_ref(),
@@ -4319,18 +4153,6 @@ impl eframe::App for AetherApp {
                         );
                     }
                     AppPage::Settings => {
-                        // Page title header
-                        main_ui.label(
-                            RichText::new(t.nav_settings)
-                                .font(font_semi(18.0))
-                                .color(pal.text),
-                        );
-                        main_ui.label(
-                            RichText::new(t.settings_subtitle)
-                                .font(font_reg(11.2))
-                                .color(pal.muted),
-                        );
-                        main_ui.add_space(12.0);
                         let rem_h = (content_rect.bottom() - main_ui.cursor().top()).max(160.0);
                         let update_msg = self.update_status.as_ref().map(|(s, _)| s.as_str());
                         // Pass a cloned draft so `self.settings` is NOT mutated in-place;
@@ -4368,17 +4190,6 @@ impl eframe::App for AetherApp {
                         );
                     }
                     AppPage::Diagnostics => {
-                        main_ui.label(
-                            RichText::new(t.nav_diagnostics)
-                                .font(font_semi(18.0))
-                                .color(pal.text),
-                        );
-                        main_ui.label(
-                            RichText::new(t.diag_subtitle)
-                                .font(font_reg(11.2))
-                                .color(pal.muted),
-                        );
-                        main_ui.add_space(12.0);
                         let rem_h = (content_rect.bottom() - main_ui.cursor().top()).max(160.0);
                         let logs_snap = self.mgr.logs_snapshot();
                         draw_diagnostics_page(
@@ -4431,8 +4242,12 @@ impl eframe::App for AetherApp {
             || self.recovery_copied_until.is_some()
             || self.mobile_copied_until.is_some();
         let focused = ctx.input(|i| i.focused);
-        if (self.settings.ambient_bg || self.busy) && focused {
+        let animate = focused && !self.settings.reduce_motion;
+        if (self.settings.ambient_bg || self.busy) && animate {
             ctx.request_repaint_after(Duration::from_millis(16));
+        } else if animate && (self.page == AppPage::Connect ||
+            (self.page == AppPage::Account && self.auth.is_none())) {
+            ctx.request_repaint_after(Duration::from_millis(33));
         } else if self.refreshing
             || self.pinging_all
             || self.diag_running
@@ -4447,8 +4262,7 @@ impl eframe::App for AetherApp {
         {
             ctx.request_repaint_after(Duration::from_millis(250));
         } else if self.running && focused && self.page == AppPage::Connect {
-            // Update session duration clock smoothly while on Connect page
-            ctx.request_repaint_after(Duration::from_millis(1000));
+            ctx.request_repaint_after(Duration::from_secs(1));
         } else if self.auth.is_some() || !self.subscription.is_empty() {
             // Low-frequency wake for 5-min HEAD metadata sync & periodic auto-refresh timer
             ctx.request_repaint_after(Duration::from_secs(60));

@@ -560,7 +560,7 @@ pub fn draw_extra_subs_list(
             p,
             &display,
             if !sub.name.trim().is_empty() {
-                font_reg(11.0)
+                font_reg(12.0)
             } else {
                 font_mono(10.4)
             },
@@ -633,6 +633,7 @@ pub struct SettingsViewState<'a> {
 }
 
 pub struct AccountViewState<'a> {
+    pub tide_time: f32,
     pub auth: Option<&'a AccountSession>,
     pub sub_info: Option<&'a SubInfo>,
     pub auth_config: Option<&'a AuthConfig>,
@@ -748,7 +749,7 @@ pub fn draw_account_page(
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(t.auth_rec_banner_desc)
-                                .font(font_reg(11.4))
+                                .font(font_reg(12.2))
                                 .color(pal.sub),
                         );
                         ui.add_space(10.0);
@@ -857,7 +858,10 @@ pub fn draw_account_page(
                             .show(ui, |ui| {
                                 ui.set_width(inner_w);
 
-                                // Compact studio brand header inside auth sheet
+                                let (wave, _) = ui.allocate_exact_size(Vec2::new(inner_w,62.0),Sense::hover());
+                                let phase = state.tide_time;
+                                crate::tide::ribbons(ui.painter(),wave,pal,phase,0.5);
+                                ui.add_space(8.0);
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 12.0;
                                     let (mrect, _) =
@@ -866,13 +870,13 @@ pub fn draw_account_page(
                                     ui.vertical(|ui| {
                                         ui.spacing_mut().item_spacing.y = 2.0;
                                         ui.label(
-                                            RichText::new("Aether")
-                                                .font(font_semi(15.5))
+                                            RichText::new(t.nav_account)
+                                                .font(font_semi(19.0))
                                                 .color(pal.text),
                                         );
                                         ui.label(
                                             RichText::new(t.account_subtitle)
-                                                .font(font_reg(11.0))
+                                                .font(font_reg(12.0))
                                                 .color(pal.muted),
                                         );
                                     });
@@ -1368,7 +1372,7 @@ pub fn draw_account_page(
                                     if let Some(rt) = reset_txt {
                                         ui.label(
                                             RichText::new(rt)
-                                                .font(font_reg(11.0))
+                                                .font(font_reg(12.0))
                                                 .color(pal.muted),
                                         );
                                     }
@@ -1543,7 +1547,7 @@ pub fn draw_account_page(
                             actions.push(PageAction::AccountSetWarp(warp_on));
                         }
                     } else {
-                        ui.label(RichText::new(desc).font(font_reg(11.0)).color(pal.muted));
+                        ui.label(RichText::new(desc).font(font_reg(12.0)).color(pal.muted));
                     }
                 });
             }
@@ -1621,7 +1625,7 @@ pub fn draw_account_page(
                 });
                 ui.add_space(10.0);
                 if state.sessions.is_empty() {
-                    ui.label(RichText::new("—").font(font_reg(11.4)).color(pal.muted));
+                    ui.label(RichText::new("—").font(font_reg(12.2)).color(pal.muted));
                 } else {
                     for (idx, ses) in state.sessions.iter().enumerate() {
                         if idx > 0 {
@@ -1730,7 +1734,7 @@ pub fn draw_account_page(
             settings_card(ui, full_w, t.acct_mobile_title, pal, |ui, _inner_w| {
                 ui.label(
                     RichText::new(t.acct_mobile_desc)
-                        .font(font_reg(11.4))
+                        .font(font_reg(12.2))
                         .color(pal.sub),
                 );
                 ui.add_space(12.0);
@@ -1995,7 +1999,18 @@ pub fn draw_settings_page(
 
                 card_divider(ui, inner_w, pal);
 
-                // Optional Ambient GPU Shader toggle (off by default for calm minimal VPN feel)
+                let tr = state.locale == "tr";
+                if settings_toggle_row(
+                    ui, inner_w, Id::new("set_reduce_motion"),
+                    if tr { "Hareketi azalt" } else { "Reduce motion" },
+                    Some(if tr { "Sürekli dalgaları ve canlı arka planı durdurur" }
+                        else { "Pause continuous waves and the animated background" }),
+                    &mut state.settings.reduce_motion, pal,
+                ) {
+                    dirty = true;
+                }
+                ui.add_space(9.0);
+
                 if settings_toggle_row(
                     ui,
                     inner_w,
@@ -2715,7 +2730,7 @@ pub fn draw_diagnostics_page(
             |ui| {
                 ui.label(
                     RichText::new(t.diag_title)
-                        .font(font_semi(10.5))
+                        .font(font_semi(11.5))
                         .color(pal.muted),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -2935,7 +2950,7 @@ where
         .show(ui, |ui| {
             ui.set_width(inner_w);
             if !title.is_empty() {
-                ui.label(RichText::new(title).font(font_semi(13.2)).color(pal.text));
+                ui.label(RichText::new(title).font(font_semi(15.0)).color(pal.accent));
                 ui.add_space(10.0);
             }
             body(ui, inner_w);
@@ -3076,7 +3091,7 @@ fn draw_equal_seg_bar<'a>(
         let gal = layout_single_line_ellipsis(
             p,
             label,
-            if active { font_semi(11.4) } else { font_reg(11.4) },
+            if active { font_semi(11.4) } else { font_reg(12.2) },
             fg,
             (r.width() - 8.0).max(14.0),
         );

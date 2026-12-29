@@ -11,6 +11,7 @@ mod shader;
 mod spring;
 mod store;
 mod style;
+mod tide;
 mod sysproxy;
 mod tray;
 mod ui;

@@ -2121,15 +2121,15 @@ pub async fn run_diagnostics_probe(
         });
     }
     parts.push(if dns_ok {
-        format!("DNS OK ({dns_resolver})")
+        format!("DNS çözüldü (ayar: {dns_resolver})")
     } else {
         "DNS başarısız".to_string()
     });
     if running && !ipv6_enabled {
         parts.push(if ipv6_leak {
-            "IPv6 sızıntısı tespit edildi!".to_string()
+            "IPv6 erişilebilir".to_string()
         } else {
-            "IPv6 korumalı".to_string()
+            "IPv6 yanıtı yok".to_string()
         });
     }
 
@@ -2139,6 +2139,7 @@ pub async fn run_diagnostics_probe(
         latency_ms,
         dns_resolver,
         dns_ok,
+        ipv6_checked: running && !ipv6_enabled,
         ipv6_leak,
         summary: parts.join(" · "),
     }

@@ -232,6 +232,7 @@ pub struct DiagnosticReport {
     pub latency_ms: u64,
     pub dns_resolver: String,
     pub dns_ok: bool,
+    pub ipv6_checked: bool,
     pub ipv6_leak: bool,
     pub summary: String,
 }

@@ -41,9 +41,9 @@ const copy = {
     acctSessionsTitle: "Aktif cihazlar ve oturumlar",
     acctThisDevice: "Bu cihaz",
     acctKick: "Çıkar",
-    acctLogoutOthers: "Diğerlerinden çıkış yap",
+    acctLogoutOthers: "Diğer oturumları kapat",
     acctMobileTitle: "Mobil uygulama köprüsü",
-    acctMobileDesc: "Android (v2rayNG / Hiddify) veya iOS (Shadowrocket / Streisand) için mobil linki kopyalayın. Sızarsa masaüstü oturumlarını kesmeden yenileyebilirsiniz.",
+    acctMobileDesc: "Android (v2rayNG / Hiddify) veya iOS (Shadowrocket / Streisand) için mobil linki kopyalayın. Link yenileme veya çıkış, eklenmiş VPN profillerini iptal etmez. Bunun için yönetici UUID’yi yenilemelidir.",
     acctCopyMobile: "Mobil linki kopyala",
     acctRotateMobile: "Linki yenile",
     acctPwTitle: "Şifre değiştir",
@@ -79,7 +79,7 @@ const copy = {
     settingsTitle: "Ayarlar",
     settingsSub: "Görünüm, tünel, yönlendirme ve gizlilik",
     diagTitle: "Tanılama",
-    diagSub: "Bağlantı, DNS/IPv6 sızıntı testi ve canlı loglar",
+    diagSub: "DNS çözümleme, IPv6 erişimi ve canlı günlükler",
     refresh: "Yenile",
     addBtn: "+ Özel düğüm",
     fetching: "güncelleniyor…",
@@ -131,15 +131,15 @@ const copy = {
     serverWarpDomains: "WARP · Bölgesel",
     serverWarpAll: "WARP · Tüm Trafik",
     serverNoticeLabel: "Sunucu Duyurusu",
-    killSwitchActive: "Kill Switch Aktif — Yeniden bağlanana kadar trafik engelleniyor",
+    killSwitchActive: "Yeniden bağlantı sırasında yalnızca sistem proxy’sini kullanan uygulamalar etkilenir",
     releaseKillSwitch: "Durdur & İnterneti Aç",
     localPortLabel: "Yerel Proxy Portu",
     subRefreshLabel: "Abonelik yenileme",
     subRefreshOff: "Kapalı",
     diagOff: "Kapalı",
     diagFail: "Hata",
-    diagLeak: "Sızıntı",
-    diagSafe: "Güvenli",
+    diagLeak: "Erişilebilir",
+    diagSafe: "Yanıt yok",
     mitmDetails: "Detay",
     mitmHide: "Gizle",
     copyPins: "Pin Kopyala",
@@ -176,8 +176,8 @@ const copy = {
     autostartLabel: "Sistem başlangıcında çalıştır",
     autoconnectLabel: "Açılışta otomatik bağlan",
     autoreconnectLabel: "Kopmada otomatik yeniden bağlan",
-    killSwitchLabel: "Kill Switch (Sızıntı Koruması)",
-    killSwitchDesc: "Bağlantı koptuğunda yeniden bağlanana kadar sızıntıyı önler",
+    killSwitchLabel: "Kopunca proxy ayarını koru",
+    killSwitchDesc: "Yalnızca sistem proxy’sini kullanan uygulamaları etkiler. Tüm cihaz trafiğini engellemez.",
     allowLanLabel: "Yerel Ağ Paylaşımı (Allow LAN)",
     allowLanDesc: "Aynı Wi-Fi'deki cihazların bu PC üzerinden proxy kullanmasına izin verir",
     routeGlobal: "Global",
@@ -195,11 +195,11 @@ const copy = {
     ipv6Label: "IPv6 Tüneli",
     repairDesc: "Takılı kalan sistem proxy veya TUN ayarlarını normal interneti bozmadan temizler.",
     repairBtn: "Ağı Onar / Sıfırla",
-    diagBtn: "Bağlantı & Sızıntı Testi",
+    diagBtn: "Bağlantı testi",
     diagBusy: "Test Ediliyor…",
     diagTunnel: "Tünel",
     diagExit: "Çıkış IP",
-    diagDns: "DNS",
+    diagDns: "DNS · Ayar",
     diagIpv6: "IPv6",
     logsEmpty: "Henüz log kaydı yok.",
     logsFilter: "Loglarda ara…",
@@ -254,13 +254,13 @@ const copy = {
     acctSessionsTitle: "Active devices & sessions",
     acctThisDevice: "This device",
     acctKick: "Revoke",
-    acctLogoutOthers: "Sign out others",
+    acctLogoutOthers: "End other sessions",
     acctMobileTitle: "Mobile app bridge",
-    acctMobileDesc: "Copy the mobile link for v2rayNG, Hiddify, or Shadowrocket. Rotate anytime if leaked without signing out desktop devices.",
+    acctMobileDesc: "Copy the mobile link for v2rayNG, Hiddify, or Shadowrocket. Signing out or rotating the link leaves existing VPN profiles valid. Ask the administrator to rotate the UUID to revoke them.",
     acctCopyMobile: "Copy mobile link",
     acctRotateMobile: "Rotate link",
     acctPwTitle: "Change password",
-    acctRevokeOthers: "Sign out all other devices",
+    acctRevokeOthers: "End other account sessions",
     acctPwSubmit: "Update password",
     acctExpiredMsg: "Your session was revoked or expired. Please sign in again.",
     acctStActive: "Active",
@@ -292,7 +292,7 @@ const copy = {
     settingsTitle: "Settings",
     settingsSub: "Appearance, tunnel, routing & privacy",
     diagTitle: "Diagnostics",
-    diagSub: "Connection test, DNS/IPv6 leak check & live logs",
+    diagSub: "DNS resolution, IPv6 connectivity and live logs",
     refresh: "Refresh",
     addBtn: "+ Custom node",
     fetching: "updating…",
@@ -344,15 +344,15 @@ const copy = {
     serverWarpDomains: "WARP · Selective",
     serverWarpAll: "WARP · All Traffic",
     serverNoticeLabel: "Server Notice",
-    killSwitchActive: "Kill Switch Active — Traffic blocked until reconnected",
+    killSwitchActive: "Reconnecting · Only apps using the system proxy are affected",
     releaseKillSwitch: "Stop & Restore Internet",
     localPortLabel: "Local Proxy Port",
     subRefreshLabel: "Auto-refresh subscription",
     subRefreshOff: "Off",
     diagOff: "Off",
     diagFail: "Failed",
-    diagLeak: "Leak",
-    diagSafe: "Safe",
+    diagLeak: "Reachable",
+    diagSafe: "No response",
     mitmDetails: "Details",
     mitmHide: "Hide",
     copyPins: "Copy Pin",
@@ -389,8 +389,8 @@ const copy = {
     autostartLabel: "Launch at system startup",
     autoconnectLabel: "Auto-connect on launch",
     autoreconnectLabel: "Auto-reconnect when dropped",
-    killSwitchLabel: "Kill Switch (Leak Guard)",
-    killSwitchDesc: "Prevents leaks while reconnecting after an unexpected drop",
+    killSwitchLabel: "Keep proxy during reconnect",
+    killSwitchDesc: "Only affects apps using the system proxy. Other traffic can continue.",
     allowLanLabel: "Allow LAN Sharing",
     allowLanDesc: "Allows devices on the same Wi-Fi to use this PC as a VPN proxy",
     routeGlobal: "Global",
@@ -408,11 +408,11 @@ const copy = {
     ipv6Label: "IPv6 Tunnel",
     repairDesc: "Clears stuck system proxy or TUN state without disrupting normal internet.",
     repairBtn: "Repair / Reset Network",
-    diagBtn: "Connection & Leak Test",
+    diagBtn: "Connection test",
     diagBusy: "Testing…",
     diagTunnel: "Tunnel",
     diagExit: "Exit IP",
-    diagDns: "DNS",
+    diagDns: "DNS · Setting",
     diagIpv6: "IPv6",
     logsEmpty: "No log entries yet.",
     logsFilter: "Filter logs…",
@@ -435,6 +435,10 @@ const L = () => copy[locale];
 let page = "connect";
 let locale = "tr";
 let theme = "dark";
+const systemTheme = window.matchMedia("(prefers-color-scheme: light)");
+let followSystem = localStorage.getItem("followSystem")==="1";
+function resolvedTheme(){return systemTheme.matches ? "light" : "dark";}
+systemTheme.addEventListener("change",()=>{ if(followSystem){theme=resolvedTheme();paint();} });
 let mood = "sage";
 let profiles = [];
 let autoNode = true;
@@ -551,6 +555,48 @@ function fmtDuration(startMs) {
   const s = String(sec % 60).padStart(2, "0");
   return `${h}:${m}:${s}`;
 }
+
+// Section changes keep the existing form controls and listeners mounted.
+function workspace(nav, groups, labels) {
+  const container = nav.closest(".settings-scroll") || nav.nextElementSibling;
+  const buttons = groups.map((cards, index) => {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.setAttribute("aria-controls", cards.map((card, n) => {
+      card.id ||= nav.id + "-" + index + "-" + n;
+      return card.id;
+    }).join(" "));
+    button.addEventListener("click", () => {
+      select(index);
+      container.scrollTop = 0;
+    });
+    nav.append(button);
+    return button;
+  });
+  function select(index) {
+    groups.forEach((cards, i) => {
+      buttons[i].setAttribute("aria-pressed", String(i === index));
+      for (const card of cards) card.hidden = i !== index;
+    });
+  }
+  select(0);
+  return { select, translate() {
+    buttons.forEach((button, i) => {
+      const text = labels[locale === "en" ? 1 : 0][i];
+      if (button.textContent !== text) button.textContent = text;
+    });
+  }};
+}
+
+const settingsSections = workspace($("settingsSections"),
+  ["secGeneral", "secTunnel", "secRouting", "secDns", "secUpdate", "secRecovery"]
+    .map(id => [$(id).closest(".settings-card")]),
+  [["Genel", "Tünel", "Yönlendirme", "DNS", "Güncelleme", "Onarım"],
+   ["General", "Tunnel", "Routing", "DNS", "Updates", "Recovery"]]);
+const accountSections = workspace($("accountSections"), [
+  [document.querySelector(".acct-passport"), $("acctWarpCard"), $("acctCouponTitle").closest(".settings-card")],
+  ...["acctSessionsTitle","acctMobileTitle","acctPwTitle"].map(id => [$(id).closest(".settings-card")])
+], [["Genel bakış","Cihazlar","Mobil","Şifre"],["Overview","Devices","Mobile","Password"]]);
 
 function setPage(next) {
   page = next;
@@ -802,7 +848,7 @@ function renderServers(T) {
 
   if (!profiles.length) {
     const empty = document.createElement("div");
-    empty.className = "empty-state";
+    empty.className = "empty-state first-route";
     empty.innerHTML = `<p>${T.empty}</p><button type="button" class="btn-accent-sm">${auth ? T.addBtn : T.emptyCta}</button>`;
     empty.querySelector("button").addEventListener("click", () => {
       if (!auth) {
@@ -822,7 +868,7 @@ function renderServers(T) {
   // Pinned top AUTO card when All filter & empty search
   if (serverFilter === "all" && !q) {
     const li = document.createElement("li");
-    li.className = `node-row${autoNode ? " selected" : ""}${autoNode && running ? " connected" : ""}`;
+    li.className = `node-row auto-route${autoNode ? " selected" : ""}${autoNode && running ? " connected" : ""}`;
     li.innerHTML = `
       <button type="button" class="node-main">
         <span class="node-left">
@@ -1009,8 +1055,13 @@ function paintSettings(T) {
 
   $("langTr").classList.toggle("active", locale !== "en");
   $("langEn").classList.toggle("active", locale === "en");
-  $("themeDark").classList.toggle("active", theme !== "light");
-  $("themeLight").classList.toggle("active", theme === "light");
+  $("themeSystem").textContent=locale==="en"?"System":"Sistem";
+  $("themeSystem").classList.toggle("active",followSystem);
+  $("themeDark").classList.toggle("active", !followSystem && theme !== "light");
+  $("settingsTransfer").textContent=locale==="en"?"Portable settings":"Ayar aktarımı";
+  $("exportPrefs").textContent=locale==="en"?"Export":"Dışa aktar";
+  $("importPrefs").textContent=locale==="en"?"Import":"İçe aktar";
+  $("themeLight").classList.toggle("active", !followSystem && theme === "light");
   document.querySelectorAll("#moodPicker .swatch").forEach((s) => s.classList.toggle("active", s.dataset.mood === mood));
 
   $("setAutostart").checked = Boolean(settings.autostart);
@@ -1073,6 +1124,10 @@ function paintAccount(T) {
   }
 
   const loggedIn = Boolean(auth && auth.username);
+  if (!loggedIn) accountSections.select(0);
+  $("authHeading").textContent = authTab === "login"
+    ? (locale === "en" ? "Welcome back" : "Tekrar hoş geldin")
+    : (authTab === "register" ? T.authTabRegister : T.authTabRecover);
   $("acctAuthCard").hidden = loggedIn;
   $("acctDashWrap").hidden = !loggedIn;
 
@@ -1405,6 +1460,9 @@ function paintTraffic() {
 
 function paint() {
   const T = L();
+  settingsSections.translate();
+  accountSections.translate();
+  $("logsHeading").textContent = locale === "en" ? "Logs" : "Loglar";
   const ap = activeProfile();
   const state = busy ? "busy" : (running ? "up" : "down");
 
@@ -1688,7 +1746,7 @@ async function updateSettings(patch, affectsCore = true) {
 async function refresh() {
   const s = await window.aether.state();
   locale = s.locale || locale;
-  theme = s.theme || theme;
+  theme = followSystem ? resolvedTheme() : s.theme || theme;
   mood = s.mood || mood;
   profiles = s.profiles || [];
   autoNode = s.autoNode !== false;
@@ -1783,9 +1841,12 @@ $("ipBadge").addEventListener("click", async () => {
   $("ipValue").textContent = L().copied;
   setTimeout(() => { ipCopied = false; $("ipValue").textContent = exitIp || "—"; }, 1300);
 });
-$("sidebarQuota").addEventListener("click", () => setPage(auth ? "account" : "servers"));
+$("sidebarQuota").addEventListener("click", () => { accountSections.select(0); setPage(auth ? "account" : "servers"); });
 $("sidebarSigninBtn").addEventListener("click", () => setPage("account"));
-$("sidebarUpdateBtn").addEventListener("click", () => setPage("settings"));
+$("sidebarUpdateBtn").addEventListener("click", () => {
+  setPage("settings");
+  $("settingsSections").children[4].click();
+});
 $("updCheckBtn").addEventListener("click", () => runCheckUpdate());
 $("updDownloadBtn").addEventListener("click", () => {
   const url = (updateInfo && (updateInfo.downloadUrl || updateInfo.releaseUrl)) || updateReleaseUrl;
@@ -1951,8 +2012,35 @@ document.querySelectorAll("#filterRow .seg-chip").forEach((b) => {
 $("reconnectNowBtn").addEventListener("click", () => { if (running && !busy) connectCurrent(); });
 $("langTr").addEventListener("click", async () => { locale = await window.aether.setLocale("tr"); paint(); });
 $("langEn").addEventListener("click", async () => { locale = await window.aether.setLocale("en"); paint(); });
-$("themeDark").addEventListener("click", async () => { theme = await window.aether.setTheme("dark"); paint(); });
-$("themeLight").addEventListener("click", async () => { theme = await window.aether.setTheme("light"); paint(); });
+for(const [id,mode] of [["themeDark","dark"],["themeLight","light"],["themeSystem","system"]]){
+  $(id).addEventListener("click",async()=>{
+    followSystem=mode==="system";
+    localStorage.setItem("followSystem",followSystem?"1":"0");
+    theme=followSystem?resolvedTheme():await window.aether.setTheme(mode);
+    paint();
+  });
+}
+$("exportPrefs").onclick=()=>{
+  try {
+    const data=JSON.stringify(portablePreferences({version:1,settings}),null,2);
+    const a=document.createElement("a");
+    a.href=URL.createObjectURL(new Blob([data],{type:"application/json"}));
+    a.download="aether-preferences.json";
+    a.click();
+    setTimeout(()=>URL.revokeObjectURL(a.href),2000);
+  } catch(e){showErr(e.message);}
+};
+$("importPrefs").onclick=()=>{$("prefsFile").value="";$("prefsFile").click();};
+$("prefsFile").onchange=async()=>{
+  const file=$("prefsFile").files[0];
+  if(!file)return;
+  try {
+    if(file.size>16384)throw Error("16 KiB");
+    const prefs=portablePreferences(JSON.parse(await file.text()));
+    if(window.confirm(locale==="en"?"Replace reconnect, proxy protection, ad blocking, background, MTU and refresh settings?":"Yeniden bağlanma, proxy koruması, reklam engelleme, arka plan, MTU ve yenileme ayarları değiştirilsin mi?"))
+      await updateSettings(prefs.settings);
+  } catch(e){showErr(locale==="en"?"Invalid settings file":"Ayar dosyası geçersiz.");}
+};
 document.querySelectorAll("#moodPicker .swatch").forEach((sw) => {
   sw.addEventListener("click", async () => { mood = await window.aether.setMood(sw.dataset.mood); paint(); });
 });
@@ -2022,8 +2110,8 @@ $("runDiagBtn").addEventListener("click", async () => {
     $("diagExitVal").textContent = rep.exitIp || "—";
     $("diagDnsVal").textContent = rep.dnsOk ? `OK · ${rep.dnsResolver}` : T.diagFail;
     $("diagDnsVal").className = `diag-v mono ${rep.dnsOk ? "ok" : "err"}`;
-    $("diagIpv6Val").textContent = rep.ipv6Leak ? T.diagLeak : T.diagSafe;
-    $("diagIpv6Val").className = `diag-v mono ${rep.ipv6Leak ? "warn" : "ok"}`;
+    $("diagIpv6Val").textContent = !rep.ipv6Checked ? "—" : rep.ipv6Leak ? T.diagLeak : T.diagSafe;
+    $("diagIpv6Val").className = "diag-v mono";
   } finally {
     btn.disabled = false;
     btn.textContent = L().diagBtn;
@@ -2153,7 +2241,7 @@ $("acctLogoutOthersBtn").addEventListener("click", async () => {
   try {
     const res = await window.aether.accountLogoutOthers();
     authSessions = (res && res.sessions) || [];
-    showAcctMsg("Diğer tüm cihazlardan çıkış yapıldı.", true);
+    showAcctMsg("Diğer hesap oturumları kapatıldı. VPN profilleri geçerliliğini koruyor.", true);
     paint();
   } catch (e) {
     showAcctMsg(e.message || String(e), false);

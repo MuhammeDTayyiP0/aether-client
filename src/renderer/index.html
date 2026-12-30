@@ -103,7 +103,7 @@
         <!-- Contextual Banners -->
         <section class="banner err-banner" id="killSwitchBanner" hidden role="alert">
           <div class="banner-row">
-            <span class="err-msg" id="killSwitchText">Kill Switch Aktif — Yeniden bağlanana kadar trafik engelleniyor</span>
+            <span class="err-msg" id="killSwitchText">Yeniden bağlantı sırasında yalnızca sistem proxy’sini kullanan uygulamalar etkilenir</span>
             <div class="banner-actions">
               <button type="button" class="btn-accent-sm" id="releaseKsBtn">Durdur &amp; İnterneti Aç</button>
             </div>
@@ -363,6 +363,7 @@
 
             <!-- Signed-out Auth Card -->
             <div class="acct-auth-stage" id="acctAuthCard">
+              <div class="acct-scene">
               <div class="acct-brand-head">
                 <span class="brand-mark lg" aria-hidden="true">
                   <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.65" stroke-linecap="round" stroke-linejoin="round">
@@ -376,6 +377,9 @@
                 </div>
               </div>
 
+              </div>
+              <div class="auth-body">
+              <h2 id="authHeading"></h2>
               <div class="seg-bar" id="authTabs">
                 <button type="button" class="seg-bar-btn active" data-auth-tab="login" id="authTabLogin">Giriş Yap</button>
                 <button type="button" class="seg-bar-btn" data-auth-tab="register" id="authTabRegister">Hesap Oluştur</button>
@@ -428,10 +432,12 @@
                   </div>
                 </div>
               </form>
+              </div>
             </div>
 
             <!-- Signed-in Account Dashboard -->
             <div id="acctDashWrap" class="acct-dash" hidden>
+              <nav id="accountSections" class="workspace-tabs"></nav>
               <!-- 1. Identity Passport Card -->
               <div class="acct-passport">
                 <div class="acct-passport-body">
@@ -506,7 +512,7 @@
               <div class="settings-card">
                 <div class="acct-head">
                   <h2 class="card-sec" id="acctSessionsTitle" style="margin-bottom:0">Aktif cihazlar ve oturumlar</h2>
-                  <button type="button" class="btn-danger-sm" id="acctLogoutOthersBtn" hidden>Diğerlerinden çıkış yap</button>
+                  <button type="button" class="btn-danger-sm" id="acctLogoutOthersBtn" hidden>Diğer oturumları kapat</button>
                 </div>
                 <div class="acct-sessions" id="acctSessionsList"></div>
               </div>
@@ -514,7 +520,7 @@
               <!-- 4. Mobile App Bridge Card -->
               <div class="settings-card">
                 <h2 class="card-sec" id="acctMobileTitle">Mobil uygulama köprüsü</h2>
-                <p class="set-desc" id="acctMobileDesc">Android (v2rayNG / Hiddify) veya iOS (Shadowrocket / Streisand) için mobil linki kopyalayın. Sızarsa masaüstü oturumlarını kesmeden yenileyebilirsiniz.</p>
+                <p class="set-desc" id="acctMobileDesc">Android (v2rayNG / Hiddify) veya iOS (Shadowrocket / Streisand) için mobil linki kopyalayın. Link yenileme veya çıkış, eklenmiş VPN profillerini iptal etmez. Bunun için yönetici UUID’yi yenilemelidir.</p>
                 <div class="acct-mobile-url mono" id="acctMobileUrl">—</div>
                 <div class="acct-actions-row" style="justify-content:flex-start">
                   <button type="button" class="btn-accent-sm" id="acctCopyMobileBtn">Mobil linki kopyala</button>
@@ -563,6 +569,7 @@
             <button type="button" class="btn-accent-sm" id="reconnectNowBtn">Şimdi Yeniden Bağlan</button>
           </div>
 
+          <nav id="settingsSections" class="workspace-tabs"></nav>
           <div class="settings-scroll">
             <!-- 1. General & Appearance -->
             <div class="settings-card">
@@ -581,11 +588,21 @@
                 <span class="set-lbl" id="themeLabel">Tema</span>
                 <div class="seg-group">
                   <button type="button" class="seg-chip" id="themeDark">Koyu</button>
+                  <button type="button" class="seg-chip" id="themeSystem">Sistem</button>
                   <button type="button" class="seg-chip" id="themeLight">Açık</button>
                 </div>
               </div>
               <div class="set-div"></div>
 
+              <div class="set-row">
+                <span class="set-lbl" id="settingsTransfer">Ayar aktarımı</span>
+                <div>
+                  <button type="button" class="btn-soft-sm" id="exportPrefs">Dışa aktar</button>
+                  <button type="button" class="btn-soft-sm" id="importPrefs">İçe aktar</button>
+                  <input type="file" id="prefsFile" accept=".json,application/json" hidden />
+                </div>
+              </div>
+              <div class="set-div"></div>
               <div class="set-row">
                 <span class="set-lbl" id="accentLabel">Vurgu Rengi</span>
                 <div class="swatch-group" id="moodPicker">
@@ -626,8 +643,8 @@
               </label>
               <label class="set-row toggle-row">
                 <span class="set-copy">
-                  <span class="set-lbl" id="killSwitchLabel">Kill Switch (Sızıntı Koruması)</span>
-                  <span class="set-desc" id="killSwitchDesc">Bağlantı koptuğunda yeniden bağlanana kadar sızıntıyı önler</span>
+                  <span class="set-lbl" id="killSwitchLabel">Kopunca proxy ayarını koru</span>
+                  <span class="set-desc" id="killSwitchDesc">Yalnızca sistem proxy’sini kullanan uygulamaları etkiler. Tüm cihaz trafiğini engellemez.</span>
                 </span>
                 <input type="checkbox" class="toggle-input" id="setKillSwitch" />
               </label>
@@ -758,12 +775,12 @@
           <header class="page-head">
             <div>
               <h1 class="page-title" id="diagTitle">Tanılama</h1>
-              <p class="page-sub" id="diagSub">Bağlantı, DNS/IPv6 sızıntı testi ve canlı loglar</p>
+              <p class="page-sub" id="diagSub">DNS çözümleme, IPv6 erişimi ve canlı günlükler</p>
             </div>
-            <button type="button" class="btn-accent-sm" id="runDiagBtn">Bağlantı &amp; Sızıntı Testi</button>
+            <button type="button" class="btn-accent-sm" id="runDiagBtn">Bağlantı testi</button>
           </header>
 
-          <div class="diag-grid" id="diagGrid" hidden>
+          <div class="diag-grid" id="diagGrid">
             <div class="diag-tile">
               <span class="diag-k" id="diagTunnelLbl">Tünel</span>
               <span class="diag-v mono" id="diagTunnelVal">—</span>
@@ -782,6 +799,7 @@
             </div>
           </div>
 
+          <h2 class="card-sec" id="logsHeading">Loglar</h2>
           <div class="logs-toolbar">
             <input type="search" class="search-input" id="logFilter" placeholder="Loglarda ara…" />
             <button type="button" class="btn-soft-sm" id="clearLogsBtn">Temizle</button>
@@ -793,6 +811,7 @@
       </main>
     </div>
 
+    <script src="preferences.js"></script>
     <script src="app.js"></script>
   </body>
 </html>

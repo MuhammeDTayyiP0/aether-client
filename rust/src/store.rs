@@ -138,7 +138,7 @@ pub fn migrate_store(mut store: Store) -> Store {
     if store.locale != "en" {
         store.locale = "tr".into();
     }
-    if store.theme != "light" {
+    if !matches!(store.theme.as_str(), "light" | "system") {
         store.theme = "dark".into();
     }
     if !matches!(store.mood.as_str(), "sage" | "apricot" | "pearl" | "rose") {

@@ -3804,6 +3804,7 @@ ipcMain.handle("run-diagnostics", async () => {
     latencyMs,
     dnsOk,
     dnsResolver,
+    ipv6Checked: running && !ipv6Enabled,
     ipv6Leak,
     summary,
   };

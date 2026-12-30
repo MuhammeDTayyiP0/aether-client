@@ -1,0 +1,20 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 360 540" preserveAspectRatio="none">
+  <defs>
+    <linearGradient id="sky" x2="0" y2="1">
+      <stop stop-color="#111837"/><stop offset=".36" stop-color="#6463c6"/><stop offset=".61" stop-color="#ffb69f"/>
+    </linearGradient>
+    <radialGradient id="haze"><stop stop-color="#fff0ae"/><stop offset="1" stop-color="#ffa492" stop-opacity="0"/></radialGradient>
+    <pattern id="stars" width="110" height="97" patternUnits="userSpaceOnUse" fill="#fff" opacity=".7">
+      <circle cx="71" cy="16" r="1.2"/><circle cx="40" cy="31" r=".8"/><circle cx="17" cy="84" r="1.2"/><circle cx="86" cy="69" r="1"/><circle cx="49" cy="76" r=".6"/>
+    </pattern>
+  </defs>
+  <path fill="url(#sky)" d="M0 0H360V540H0Z"/>
+  <path fill="url(#stars)" d="M0 0H360V250H0Z"/>
+  <circle cx="220" cy="223" r="117" fill="url(#haze)"/>
+  <circle cx="220" cy="223" r="49" fill="#ffe6bd"/>
+  <path fill="#9b74aa" d="M0 282l46-28 13 7 39-47 34 39 17-8 50 35 46-13 53-63 35 31 27-21V540H0Z"/>
+  <path fill="#615998" d="M0 245l58 35 38-7 50 40 54-30 21-1 40-47 56 38 43-24V540H0Z"/>
+  <path fill="#3d4782" d="M0 330l47-8 38-34 12 7 28-36 42 58 23-1 61 31 54-32 55-6V540H0Z"/>
+  <path fill="#202d59" d="M0 298l63 58 28-1 47 27 45-16 24-31 25-6 42-44 29 37 57 30V540H0Z"/>
+  <path fill="#0b1734" d="M0 333l63 42 32 9 34 23 41-8 42-28 35-6 31-16 82-65V540H0Z"/>
+</svg>
